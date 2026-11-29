@@ -124,6 +124,7 @@ impl Engine {
         Dev {
             k: &self.k,
             st: &self.st,
+            sm_count: self.sm_count,
         }
     }
 

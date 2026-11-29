@@ -18,6 +18,8 @@ _ENV_KV_FP8="${KV_FP8-}"
 _ENV_DCTX="${DCTX-}"
 _ENV_CPUS="${CPUS-}"
 _ENV_DFLASH2_DIR="${DFLASH2_DIR-}"
+_ENV_AUTO_TUNE="${AUTO_TUNE-}"
+_ENV_GEMM_ALGOS="${GEMM_ALGOS-}"
 _ENV_EXTRA_ARGS="${EXTRA_ARGS-}"
 _ENV_IMAGE="${IMAGE-}"
 _ENV_CUDA_IMAGE="${CUDA_IMAGE-}"
@@ -41,6 +43,8 @@ fi
 [ -n "$_ENV_DCTX" ]        && DCTX="$_ENV_DCTX"
 [ -n "$_ENV_CPUS" ]        && CPUS="$_ENV_CPUS"
 [ -n "$_ENV_DFLASH2_DIR" ] && DFLASH2_DIR="$_ENV_DFLASH2_DIR"
+[ -n "$_ENV_AUTO_TUNE" ]   && AUTO_TUNE="$_ENV_AUTO_TUNE"
+[ -n "$_ENV_GEMM_ALGOS" ]  && GEMM_ALGOS="$_ENV_GEMM_ALGOS"
 [ -n "$_ENV_EXTRA_ARGS" ]  && EXTRA_ARGS="$_ENV_EXTRA_ARGS"
 [ -n "$_ENV_IMAGE" ]       && IMAGE="$_ENV_IMAGE"
 [ -n "$_ENV_CUDA_IMAGE" ]  && CUDA_IMAGE="$_ENV_CUDA_IMAGE"
@@ -62,18 +66,16 @@ MAX_RUNNING="${MAX_RUNNING:-8}"
 KV_FP8="${KV_FP8:-0}"
 CHUNK="${CHUNK:-8192}"
 LOOKUP="${LOOKUP:-8}"
-if [ -z "${PAGES:-}" ]; then
-  if [ "$KV_FP8" = "1" ]; then
-    PAGES=1728
-  else
-    PAGES=960
-  fi
-fi
+# PAGES=auto probes each GPU's live VRAM + ECC mode at launch (40G->288, 48G->512, 64G->960, 80G->1408, 96G->1856 BF16).
+PAGES="${PAGES:-auto}"
 DCTX="${DCTX:-262144}"
 CPUS="${CPUS:-6}"
 DFLASH2_DIR="${DFLASH2_DIR:-}"
+# AUTO_TUNE=auto uses hardware-keyed gemm-cache/gemm-algos-sm<SM>-<VRAM>g-m<CHUNK>.json (runs ink-tune once per unseen profile).
+AUTO_TUNE="${AUTO_TUNE:-auto}"
+GEMM_ALGOS="${GEMM_ALGOS:-}"
 EXTRA_ARGS="${EXTRA_ARGS:-}"
 
-IMAGE="${IMAGE:-inkling-cmp-engine:v1.3.0}"
+IMAGE="${IMAGE:-inkling-cmp-engine:v1.4.0}"
 CUDA_IMAGE="${CUDA_IMAGE:-nvidia/cuda:13.0.0-devel-ubuntu24.04}"
 CONTAINER_PREFIX="${CONTAINER_PREFIX:-ink-engine-g}"

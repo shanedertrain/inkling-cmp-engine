@@ -234,9 +234,10 @@ fn splits_for(k: usize) -> usize {
     (256 / (k * KVH)).clamp(4, ATTN_SPLITS)
 }
 
-/// Split-KV partitions for `k` active sessions on global E4M3 layers (Design A: 2 warps/CTA, targets 296 CTAs = 4 CTAs/SM x 74 SMs).
-fn global_splits_for(k: usize) -> usize {
-    let ctas = (296 / (k * KVH)).clamp(4, GLOBAL_ATTN_SPLITS / 2);
+/// Split-KV partitions for `k` active sessions on global E4M3 layers (Design A: 2 warps/CTA, targets 4 CTAs/SM).
+fn global_splits_for(k: usize, sm_count: usize, part_slots: usize) -> usize {
+    let max_ctas = (GLOBAL_ATTN_SPLITS / 2).min(part_slots / (2 * k.max(1))).max(4);
+    let ctas = ((4 * sm_count.max(1)) / (k.max(1) * KVH)).clamp(4, max_ctas);
     ctas * 2
 }
 
@@ -251,6 +252,8 @@ pub struct RustDFlash2 {
     sessions: usize,
     max_ctx: usize,
     num_pages: usize,
+    sm_count: usize,
+    part_slots: usize,
     shared_pages: Option<SharedGlobalPages>,
     pt_gen: Cell<u64>,
     pt_host: RefCell<Vec<i32>>,
@@ -652,6 +655,7 @@ impl RustDFlash2 {
             cos_sin,
             cos_sin_global,
         };
+        let sm_count = usize::try_from(rt(ctx.device())?.sm_count).unwrap_or(74).max(1);
         Ok(Self {
             graphs: (0..sessions).map(|_| None).collect(),
             graph_bytes,
@@ -662,6 +666,8 @@ impl RustDFlash2 {
             sessions,
             max_ctx,
             num_pages,
+            sm_count,
+            part_slots,
             shared_pages,
             pt_gen: Cell::new(u64::MAX),
             pt_host: RefCell::new(pt_host),
@@ -855,7 +861,7 @@ impl RustDFlash2 {
         let rows = k * BLK;
         let drows = k * DRAFTS;
         let splits = splits_for(k);
-        let g_splits = global_splits_for(k);
+        let g_splits = global_splits_for(k, self.sm_count, self.part_slots);
         let mut evs: Vec<(&'static str, ink_cuda::Event)> = Vec::new();
         let mut mark = |name: &'static str| -> Result<(), CudaError> {
             if prof {
@@ -1306,5 +1312,30 @@ impl Drafter for RustDFlash2 {
 
     fn proposal(&self) -> Option<ProposalBufs> {
         self.prop_api
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn global_splits_scale_with_sm_count_within_part_slots() {
+        let slots8 = part_slots_for(8, true);
+        assert_eq!(slots8, 128);
+        assert_eq!(global_splits_for(1, 74, slots8), 74);
+        assert_eq!(global_splits_for(1, 112, slots8), 112);
+        assert_eq!(global_splits_for(1, 128, slots8), 128);
+        for &sm in &[70usize, 74, 106, 112, 124, 128, 256] {
+            for sessions in [1usize, 2, 4, 8] {
+                let ps = part_slots_for(sessions, true);
+                for k in 1..=sessions {
+                    let gs = global_splits_for(k, sm, ps);
+                    assert_eq!(gs % 2, 0);
+                    assert!(gs >= 8);
+                    assert!(k * gs <= ps, "k={k} sm={sm} gs={gs} > ps={ps}");
+                }
+            }
+        }
     }
 }

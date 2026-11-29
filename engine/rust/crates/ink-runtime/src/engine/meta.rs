@@ -21,8 +21,6 @@ const HKV: f64 = 8.0;
 /// decode_attn warps per CTA of design A.
 #[cfg(test)]
 const DA_NW: f64 = 4.0;
-/// SMs of the card (`pick_workers_warp`'s slot count for design A).
-pub const SMS: usize = 148;
 
 /// Refusal of a call or a slot operation (the C++ `INK_REQUIRE` messages).
 #[derive(Debug, Clone, PartialEq, Eq)]

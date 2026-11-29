@@ -75,6 +75,7 @@ fn retarget(
     chunks: (usize, usize),
     r: usize,
     n: usize,
+    sm_count: usize,
     ring_slots: &[usize; 17],
     opart: usize,
 ) -> Res<()> {
@@ -101,7 +102,7 @@ fn retarget(
         let w = u32::try_from(meta::pick_workers_warp_n(
             n,
             gx,
-            meta::SMS,
+            sm_count * 2,
             if r_eff > 8 { 2.0 } else { 4.0 },
         ))
         .rt()?;
@@ -206,6 +207,7 @@ pub struct Engine {
     plan: Vec<Visit>,
     full_index: Vec<Option<usize>>,
     ring_index: Vec<Option<usize>>,
+    sm_count: usize,
     da_ring_slots: [usize; 17],
     slots: Rc<RefCell<Slots>>,
     last: Option<CallMeta>,
@@ -371,6 +373,14 @@ impl Engine {
         };
         // shared with the drafter this engine creates (one context, one stream: specrt.rs)
         let ctx = Rc::new(Context::new(0).rt()?);
+        let dev_info = ctx.device().rt()?;
+        let sm_count = usize::try_from(dev_info.sm_count).unwrap_or(74).max(1);
+        eprintln!(
+            "[engine] device {} sm_count={} vram={:.2} GiB",
+            dev_info.name,
+            sm_count,
+            dev_info.mem_free_total.1 as f64 / 1_073_741_824.0
+        );
         let st = Rc::new(ctx.new_stream().rt()?);
         let mut arena = Arena::new(&ctx, &st, mem.arena_bytes()).rt()?;
         eprintln!(
@@ -425,7 +435,11 @@ impl Engine {
             k.function(id).set_max_dynamic_smem(smem).rt()?;
         }
         // the tensor-core gate tail's weights from the fp32 transposed controllers (engine.cu: mg_tc_weights_kernel)
-        let dev = Dev { k: &k, st: &st };
+        let dev = Dev {
+            k: &k,
+            st: &st,
+            sm_count,
+        };
         for (l, tw) in w.layers.iter().zip(&tc.w) {
             if let (Some(cs), Some(tw)) = (&l.controllers, tw) {
                 for (c, t) in cs.iter().zip(tw) {
@@ -451,7 +465,7 @@ impl Engine {
                 .function(id)
                 .max_active_blocks_per_sm((nw * 32) as u32, da_ring_smem(nw))
                 .rt()?;
-            *slot = 74 * usize::try_from(occ.max(1)).unwrap_or(1);
+            *slot = sm_count * usize::try_from(occ.max(1)).unwrap_or(1);
         }
         let mut lt = LtGemm::new(&st, pins).rt()?;
         lt.set_workspace(a.lt_ws.clone());
@@ -496,6 +510,7 @@ impl Engine {
             plan,
             full_index,
             ring_index,
+            sm_count,
             da_ring_slots,
             last: None,
             committed: true,
@@ -693,6 +708,7 @@ impl Runtime for Engine {
                 dev: Dev {
                     k: &self.k,
                     st: &self.st,
+                    sm_count: self.sm_count,
                 },
                 st: &self.st,
                 ctx: &self.ctx,
@@ -706,6 +722,7 @@ impl Runtime for Engine {
                 plan: &self.plan,
                 full_index: &self.full_index,
                 ring_index: &self.ring_index,
+                sm_count: self.sm_count,
                 da_ring_slots: &self.da_ring_slots,
                 xkv: &self.xkv,
                 reference,
@@ -720,7 +737,15 @@ impl Runtime for Engine {
         let r = meta::decode_r(&m.call);
         if graphed {
             if let Some(e) = self.graphs.entry_mut(&key) {
-                retarget(e, chunks, r, m.call.len(), &self.da_ring_slots, self.a.da_opart_floats)?;
+                retarget(
+                    e,
+                    chunks,
+                    r,
+                    m.call.len(),
+                    self.sm_count,
+                    &self.da_ring_slots,
+                    self.a.da_opart_floats,
+                )?;
                 e.graph.launch().rt()?;
             } else {
                 // capture at first use; a failure inside drops the capture, which ends it. Sticky CUDA device errors
@@ -844,6 +869,7 @@ impl Runtime for Engine {
         Dev {
             k: &self.k,
             st: &self.st,
+            sm_count: self.sm_count,
         }
         .conv_commit(s, &args)
         .rt()?;
@@ -898,6 +924,7 @@ impl Runtime for Engine {
             Dev {
                 k: &self.k,
                 st: &self.st,
+                sm_count: self.sm_count,
             }
             .argmax(nlog, &self.a.logits, &self.a.amax)
             .rt()?;

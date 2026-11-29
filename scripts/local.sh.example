@@ -15,16 +15,23 @@ HF_CACHE="${HOME}/.cache/huggingface"
 # Optional: Hugging Face token (only needed if gated or rate-limited).
 # HF_TOKEN=""
 
-# Serving configuration (matches README v1.3.0 defaults).
+# Serving configuration (matches README v1.4.0 hardware-adaptive defaults).
 SLOTS=8
 MAX_RUNNING=8
-# PAGES defaults to 960 (BF16 lossless, 983K tok/card; max 1,015 / 1.04M) or 1728 when KV_FP8=1 (1.77M tok/card; max 1,789 / 1.83M).
-# PAGES=960
+# PAGES=auto probes each GPU's live VRAM + ECC mode at launch (40G->288, 48G->512, 64G->960, 80G->1408, 96G->1856 BF16;
+# 512..3328 when KV_FP8=1). Set an explicit integer (e.g. PAGES=960) to override per host.
+PAGES=auto
 CHUNK=8192
 LOOKUP=8
 KV_FP8=0
 DCTX=262144
 CPUS=6
+
+# Hardware-keyed cuBLASLt pin cache (build/cfg/gemm-cache/gemm-algos-sm<SM>-<VRAM>g-m<CHUNK>.json).
+# AUTO_TUNE=auto tunes once per unseen (SM, VRAM, CHUNK) profile with safe defaults (--prefill-m CHUNK + G1 split-K=32).
+# Set AUTO_TUNE=0 to skip tuning and use build/cfg/gemm-algos.json, or set GEMM_ALGOS=/path/to/pins.json to override.
+AUTO_TUNE=auto
+# GEMM_ALGOS=""
 
 # Opt-in: path to Inkling-2-Mini-DFlash2-Global-L13 (https://huggingface.co/cambash23/Inkling-2-Mini-DFlash2-Global-L13)
 # or incoai/Inkling-2-Mini-DFlash2 checkpoint directory (replaces DSpark).

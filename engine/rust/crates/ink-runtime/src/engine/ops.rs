@@ -105,15 +105,22 @@ fn cfg(grid: [usize; 3], block: usize, smem: u32) -> LaunchCfg {
     }
 }
 
-/// `grid1`: blocks of 256 for `n` elements, at most 74 x 16 (grid-stride kernels).
-fn grid1(n: usize) -> usize {
-    n.div_ceil(256).min(74 * 16)
+/// `grid1_for`: blocks of 256 for `n` elements, capped at `sm_count * 16` (grid-stride kernels).
+fn grid1_for(n: usize, sm_count: usize) -> usize {
+    n.div_ceil(256).min(sm_count.max(1) * 16)
 }
 
 /// The kernel and engine handles every launch needs.
 pub(super) struct Dev<'a> {
     pub k: &'a Kernels,
     pub st: &'a Stream,
+    pub sm_count: usize,
+}
+
+impl Dev<'_> {
+    fn grid1(&self, n: usize) -> usize {
+        grid1_for(n, self.sm_count)
+    }
 }
 
 /// `glue::Rows` of the call (row metadata buffers of `Engine::alloc`).
@@ -244,7 +251,7 @@ impl Dev<'_> {
         unsafe {
             self.k.glue_feat_copy_kernel(
                 self.st,
-                cfg([grid1(t * H), 1, 1], 256, 0),
+                cfg([self.grid1(t * H), 1, 1], 256, 0),
                 GlueFeatCopyKernelArgs {
                     src: opt(src),
                     src32: opt(src32),
@@ -1449,7 +1456,7 @@ impl Dev<'_> {
         unsafe {
             self.k.glue_mg_out_kernel(
                 self.st,
-                cfg([grid1(t * H), 1, 1], 256, 0),
+                cfg([self.grid1(t * H), 1, 1], 256, 0),
                 GlueMgOutKernelArgs {
                     fp: b(fp),
                     gp: b(gp),
@@ -2402,7 +2409,7 @@ impl Dev<'_> {
         unsafe {
             self.k.glue_attn_conv_partial_kernel(
                 self.st,
-                cfg([grid1(t * H), 1, 1], 256, 0),
+                cfg([self.grid1(t * H), 1, 1], 256, 0),
                 GlueAttnConvPartialKernelArgs {
                     x: b(x),
                     w: b(w),
@@ -2553,7 +2560,7 @@ impl Dev<'_> {
         unsafe {
             self.k.glue_partial_kernel(
                 self.st,
-                cfg([grid1(t * H), 1, 1], 256, 0),
+                cfg([self.grid1(t * H), 1, 1], 256, 0),
                 GluePartialKernelArgs {
                     hidden: b(hidden),
                     y: b(y),
@@ -3355,7 +3362,8 @@ mod tests {
         // Cfg<4, 2, 1, 1>: NT 128, BR 128, TILE 8192, PT 1792, Q 16384, BSCRATCH 4736, MAIN 34560, SMEM 78608
         assert_eq!(PFA_SMEM, 78_608);
         assert_eq!(PFA_FP8_SMEM, 62_224);
-        assert_eq!(grid1(4 * 2304), 36);
-        assert_eq!(grid1(10_000_000), 74 * 16);
+        assert_eq!(grid1_for(4 * 2304, 74), 36);
+        assert_eq!(grid1_for(10_000_000, 74), 74 * 16);
+        assert_eq!(grid1_for(10_000_000, 128), 128 * 16);
     }
 }

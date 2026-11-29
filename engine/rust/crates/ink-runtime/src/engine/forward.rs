@@ -16,7 +16,7 @@ use ink_model::plan::{FUSED_ROWS, PAGE_ELEMS, RING_VISITS};
 use ink_model::{Activations, ExpertFmt, GateTailW, LayerW, MemConfig, Weights};
 use ink_rt_api::{RuntimeError, TapFn, TapType};
 
-use super::meta::{CallMeta, KPT, MAX_DEC_ROWS, RowGroup, SMS, WINDOW, pick_workers, pick_workers_warp_n};
+use super::meta::{CallMeta, KPT, MAX_DEC_ROWS, RowGroup, WINDOW, pick_workers, pick_workers_warp_n};
 use super::ops::{ConvRows, Dev, GateInputs, MgDownGate, MgTcGate, MoeBuild, ProjOut, QkvPost, SLD, res_src, rows};
 use super::{Res, Rt};
 
@@ -37,6 +37,7 @@ pub(super) struct Fwd<'e> {
     pub plan: &'e [Visit],
     pub full_index: &'e [Option<usize>],
     pub ring_index: &'e [Option<usize>],
+    pub sm_count: usize,
     pub da_ring_slots: &'e [usize; 17],
     /// `xk` and `xv` as one buffer (adjacent takes, checked by `Engine::new`): the k / v batch of the D1 projections.
     pub xkv: &'e DevBuf<Bf16>,
@@ -572,7 +573,7 @@ impl Fwd<'_> {
             p.sc = if fp8 { l2s * 256.0 } else { l2s };
             p.vscale = if fp8 { 256.0 } else { 1.0 };
             let gxw = if full {
-                pick_workers_warp_n(n, gx, SMS, if r > 8 { 2.0 } else { 4.0 })
+                pick_workers_warp_n(n, gx, self.sm_count * 2, if r > 8 { 2.0 } else { 4.0 })
             } else {
                 pick_workers(n, gx, self.da_ring_slots[r])
             };

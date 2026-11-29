@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
-# Start 1-8 Inkling-2-Mini replicas on 127.0.0.1:<BASE_PORT+GPU>.
+# Start 1-8 hardware-adaptive Inkling-2-Mini replicas on 127.0.0.1:<BASE_PORT+GPU>.
+# Automatically adapts to heterogeneous CMP 170HX silicon outcomes (40-96 GiB VRAM, 70-128+ SMs):
+#   1. Dynamic SM scheduling runs natively in ink-server (queries CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT).
+#   2. Auto-sizes --kv-pages per GPU from live VRAM + ECC mode + drafter + KV_FP8 (PAGES=auto).
+#   3. Hardware-keyed cuBLASLt pin cache in build/cfg/gemm-cache/gemm-algos-sm<SM>-<VRAM>g-m<CHUNK>.json
+#      (AUTO_TUNE=auto runs ink-tune once per unseen profile with safe defaults: --prefill-m CHUNK + G1 split-K=32).
+#
 # Usage:
 #   ./start.sh              # prepare (first run) + start configured GPUS
 #   ./start.sh restart      # stop existing replicas and start with current settings
@@ -23,16 +29,188 @@ fi
 
 "$ROOT_DIR/scripts/prepare.sh"
 
+CACHE_DIR="$CFG_DIR/gemm-cache"
+mkdir -p "$CACHE_DIR"
+
+probe_gpu() {
+  local gpu_idx="$1"
+  python3 - "$gpu_idx" <<'PY'
+import ctypes, subprocess, sys
+
+gpu_idx = sys.argv[1]
+out = subprocess.check_output(
+    [
+        "nvidia-smi",
+        "--query-gpu=index,uuid,pci.bus_id,memory.total,ecc.mode.current",
+        "--format=csv,noheader,nounits",
+    ],
+    text=True,
+)
+row = None
+for line in out.strip().splitlines():
+    parts = [p.strip() for p in line.split(",")]
+    if parts and parts[0] == gpu_idx:
+        row = parts
+        break
+if row is None:
+    sys.stderr.write(f"ERROR: could not resolve GPU index {gpu_idx} via nvidia-smi\n")
+    sys.exit(1)
+
+_, uuid, bus_id, vram_mib_s, ecc_s = row
+vram_mib = int(float(vram_mib_s))
+vram_gib = max(1, round(vram_mib / 1024.0))
+ecc_on = 1 if ecc_s.lower() in ("enabled", "1", "true") else 0
+
+sm_count = 0
+try:
+    cu = ctypes.CDLL("libcuda.so.1")
+    if cu.cuInit(0) == 0:
+        dev = ctypes.c_int()
+        if cu.cuDeviceGetByPCIBusId(ctypes.byref(dev), bus_id.encode()) == 0:
+            sm = ctypes.c_int()
+            # CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT = 16
+            if cu.cuDeviceGetAttribute(ctypes.byref(sm), 16, dev) == 0:
+                sm_count = sm.value
+except Exception:
+    pass
+
+print(f"{uuid} {vram_mib} {vram_gib} {ecc_on} {sm_count}")
+PY
+}
+
+auto_pages() {
+  local vram_mib="$1" ecc_on="$2"
+  python3 - "$vram_mib" "$ecc_on" "$KV_FP8" "$SLOTS" "$CHUNK" "$DFLASH2_DIR" <<'PY'
+import json, os, sys
+
+vram_mib = int(sys.argv[1])
+ecc_on = int(sys.argv[2])
+kv_fp8 = int(sys.argv[3])
+slots = int(sys.argv[4])
+chunk = int(sys.argv[5])
+df2_dir = sys.argv[6]
+
+# Usable VRAM after ECC (~0.89% overhead measured on 64G/80G GA100 HBM2e).
+usable_mib = vram_mib * 0.9911 if ecc_on else float(vram_mib)
+
+# Keep ~2,200 MiB free headroom (CUDA graph cache + engine HEADROOM + safety margin).
+reserve_mib = 2200.0
+chunk_extra_mib = max(0, chunk - 8192) * 0.25
+
+df2_global_layers = 2
+if df2_dir:
+    cfg_path = os.path.join(df2_dir, "config.json")
+    if os.path.isfile(cfg_path):
+        try:
+            lt = json.load(open(cfg_path)).get("layer_types")
+            if isinstance(lt, list):
+                df2_global_layers = sum(1 for x in lt if x == "full_attention")
+        except Exception:
+            pass
+
+# Empirically measured fixed base at SLOTS=8, CHUNK=8192: 27,939 MiB (64G & 80G, BF16 & FP8).
+# Both DFlash2-Global (s3_l13) and pooled E4M3 DSpark 262K fit cleanly inside this conservative envelope
+# (yielding 40G->288, 48G->512, 64G->960, 80G->1408, 96G->1856 BF16; 512..3328 FP8).
+base_mib = 27940.0 + (slots - 8) * 700.0 + chunk_extra_mib
+per_page_mib = (16.0 if kv_fp8 else 32.0) + df2_global_layers * 2.0625
+
+avail_mib = usable_mib - base_mib - reserve_mib
+if avail_mib < per_page_mib * 64:
+    sys.stderr.write(
+        f"ERROR: insufficient VRAM ({vram_mib} MiB, usable ~{usable_mib:.0f} MiB) for slots={slots} chunk={chunk}\n"
+    )
+    sys.exit(1)
+
+raw_pages = int(avail_mib / per_page_mib)
+pages = max(64, (raw_pages // 16) * 16)
+print(pages)
+PY
+}
+
+tune_profile() {
+  local gpu_idx="$1" uuid="$2" profile_key="$3" cache_file="$4" name="$5"
+  local lock_file="$CACHE_DIR/.lock-${profile_key}"
+  (
+    flock -x 9
+    if [ -s "$cache_file" ]; then
+      exit 0
+    fi
+    docker rm -f "$name" >/dev/null 2>&1 || true
+    local tmp_out="$CACHE_DIR/.tmp-${profile_key}-$$.json"
+    local tmp_rec="$CACHE_DIR/.rec-${profile_key}-$$"
+    rm -rf "$tmp_out" "$tmp_rec"
+    echo "==> Tuning cuBLASLt GEMMs for GPU $gpu_idx ($profile_key, prefill-m=$CHUNK, G1 split-k=32)..." >&2
+    docker run --rm --name "ink-tune-g${gpu_idx}-$$" \
+      --gpus "\"device=$uuid\"" \
+      --network none \
+      --cpus "$CPUS" \
+      --user "$(id -u):$(id -g)" \
+      -e HOME=/tmp \
+      -e CUDA_DEVICE_ORDER=PCI_BUS_ID \
+      -v "$MODEL_DIR:/model:ro" \
+      -v "$BIN_DIR:/bin_ink:ro" \
+      -v "$CACHE_DIR:/cache" \
+      "$IMAGE" \
+      /bin_ink/ink-tune \
+        --model /model \
+        --prefill-m "$CHUNK" \
+        --out "/cache/$(basename "$tmp_out")" \
+        --record-dir "/cache/$(basename "$tmp_rec")" \
+        --gpu "$gpu_idx" \
+        --uuid "$uuid" \
+      >/dev/null
+    mv -f "$tmp_out" "$cache_file"
+    rm -rf "$tmp_rec"
+    echo "==> Cached tuned GEMM pins -> $cache_file" >&2
+  ) 9>"$lock_file"
+}
+
 STARTED_PORTS=()
 for G in $GPUS; do
   PORT=$((BASE_PORT + G))
-  UUID=$(nvidia-smi --query-gpu=index,uuid --format=csv,noheader | awk -F', ' -v g="$G" '$1 == g {print $2}')
+  read -r UUID VRAM_MIB VRAM_GIB ECC_ON SM_COUNT <<<"$(probe_gpu "$G")"
   if [ -z "$UUID" ]; then
     echo "ERROR: could not resolve GPU UUID for index $G (check nvidia-smi)" >&2
     exit 1
   fi
+  if [ "$VRAM_MIB" -lt 32768 ]; then
+    echo "ERROR: GPU $G ($UUID) has only ${VRAM_MIB} MiB (${VRAM_GIB} GiB) VRAM; Inkling-2-Mini needs >= 32 GiB" >&2
+    exit 1
+  fi
+
+  if [ "$PAGES" = "auto" ] || [ -z "$PAGES" ]; then
+    GPU_PAGES="$(auto_pages "$VRAM_MIB" "$ECC_ON")"
+  else
+    GPU_PAGES="$PAGES"
+  fi
 
   NAME="${CONTAINER_PREFIX}${G}"
+  PROFILE_KEY="sm${SM_COUNT:-unknown}-${VRAM_GIB}g-m${CHUNK}"
+  CACHE_FILE="$CACHE_DIR/gemm-algos-${PROFILE_KEY}.json"
+
+  PIN_HOST=""
+  PIN_SRC=""
+  if [ -n "$GEMM_ALGOS" ]; then
+    PIN_HOST="$GEMM_ALGOS"
+    PIN_SRC="override"
+  elif [ "$AUTO_TUNE" = "0" ]; then
+    PIN_HOST="$CFG_DIR/gemm-algos.json"
+    PIN_SRC="cfg"
+  else
+    if [ ! -s "$CACHE_FILE" ] || [ "$AUTO_TUNE" = "1" ]; then
+      if [ -x "$BIN_DIR/ink-tune" ]; then
+        tune_profile "$G" "$UUID" "$PROFILE_KEY" "$CACHE_FILE" "$NAME"
+      fi
+    fi
+    if [ -s "$CACHE_FILE" ]; then
+      PIN_HOST="$CACHE_FILE"
+      PIN_SRC="cached($PROFILE_KEY)"
+    else
+      PIN_HOST="$CFG_DIR/gemm-algos-${PROFILE_KEY}.json"
+      PIN_SRC="server-autotune($PROFILE_KEY)"
+    fi
+  fi
+
   docker rm -f "$NAME" >/dev/null 2>&1 || true
 
   ARGS=(
@@ -41,9 +219,8 @@ for G in $GPUS; do
     --host 127.0.0.1
     --port "$PORT"
     --backend engine
-    --gemm-algos /cfg/gemm-algos.json
     --slots "$SLOTS"
-    --kv-pages "$PAGES"
+    --kv-pages "$GPU_PAGES"
     --prefill-chunk "$CHUNK"
     --max-running "$MAX_RUNNING"
     --enable-prompt-tokens-details
@@ -55,6 +232,14 @@ for G in $GPUS; do
     -v "$BIN_DIR:/bin_ink:ro"
     -v "$CFG_DIR:/cfg"
   )
+
+  if [ -s "$PIN_HOST" ]; then
+    PIN_ABS="$(readlink -f "$PIN_HOST")"
+    ARGS+=(--gemm-algos /pin/gemm-algos.json)
+    MOUNTS+=(-v "$PIN_ABS:/pin/gemm-algos.json:ro")
+  else
+    ARGS+=(--gemm-algos "/cfg/$(basename "$PIN_HOST")")
+  fi
 
   if [ -n "$DFLASH2_DIR" ]; then
     ARGS+=(--draft-dflash2 /dflash2)
@@ -78,15 +263,16 @@ for G in $GPUS; do
     --cpus "$CPUS" \
     --user "$(id -u):$(id -g)" \
     -e HOME=/tmp \
+    -e CUDA_DEVICE_ORDER=PCI_BUS_ID \
     "${MOUNTS[@]}" \
     "$IMAGE" \
     "${ARGS[@]}" >/dev/null
 
-  echo "Started $NAME on GPU $G ($UUID) -> http://127.0.0.1:$PORT/v1 (slots=$SLOTS pages=$PAGES kv_fp8=$KV_FP8)"
+  echo "Started $NAME on GPU $G ($UUID, ${SM_COUNT} SMs, ${VRAM_GIB} GiB) -> http://127.0.0.1:$PORT/v1 (slots=$SLOTS pages=$GPU_PAGES chunk=$CHUNK kv_fp8=$KV_FP8 pins=$PIN_SRC)"
   STARTED_PORTS+=("$PORT")
 done
 
-echo "Waiting for replicas to become healthy (first boot auto-tunes gemm-algos.json)..."
+echo "Waiting for replicas to become healthy..."
 for PORT in "${STARTED_PORTS[@]}"; do
   READY=0
   for _ in $(seq 1 180); do

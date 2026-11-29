@@ -44,15 +44,20 @@ struct Cli {
     /// Rows the decode-class shapes are timed at (the C++ `gemm_tune_m`).
     #[arg(long, default_value_t = 32)]
     tune_m: u32,
-    /// Rows the mixed-class (prefill) shapes are timed at.
-    #[arg(long, default_value_t = 2048)]
+    /// Rows the mixed-class (prefill) shapes are timed at (matches serving `CHUNK=8192`).
+    #[arg(long, default_value_t = 8192)]
     prefill_m: u32,
     /// Logit rows per call (bounds the unembedding's rows).
     #[arg(long, default_value_t = 64)]
     logit_rows: u32,
     /// Split-K override of one entry: `N,K,CLASS,SPLITS,REDUCTION` (CLASS decode | mixed, REDUCTION 2 | 4).
+    /// Unless `--no-default-split-k` is set, the validated G1 gate-down pin `64,4608,decode,32,2` is included
+    /// automatically unless overridden here.
     #[arg(long)]
     split_k: Vec<String>,
+    /// Disable the default G1 gate-down split-K pin (`64,4608,decode,32,2`) and keep raw split-K=1 heuristics.
+    #[arg(long)]
+    no_default_split_k: bool,
     /// Expert repack threads of the loader.
     #[arg(long, default_value_t = 16)]
     threads: usize,
@@ -76,13 +81,29 @@ struct Cli {
 /// Minimum scratch floor for x and out (scaled up dynamically when `--prefill-m > 2048` or `--logit-rows > 64`).
 const _TUNE_SCRATCH_NOTE: () = ();
 
+/// Validated G1 decode gate-down split-K pin (`64 x 4608`, 32 splits, compute-type reduction 2).
+const DEFAULT_SPLIT_K: &str = "64,4608,decode,32,2";
+
 /// One `--split-k` override.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct SplitK {
     n: u32,
     k: u32,
     class: PlanClass,
     splits: i32,
     reduction: u32,
+}
+
+fn effective_split_ks(raw: &[String], no_default: bool) -> Result<Vec<SplitK>> {
+    let mut out = raw.iter().map(|s| parse_split_k(s)).collect::<Result<Vec<_>>>()?;
+    if !no_default {
+        let def = parse_split_k(DEFAULT_SPLIT_K)?;
+        let overridden = out.iter().any(|o| o.n == def.n && o.k == def.k && o.class == def.class);
+        if !overridden {
+            out.insert(0, def);
+        }
+    }
+    Ok(out)
 }
 
 fn parse_split_k(s: &str) -> Result<SplitK> {
@@ -205,7 +226,17 @@ fn main() -> Result<()> {
         "{} exists (the tuner writes a new pin file)",
         a.out.display()
     );
-    let splits = a.split_k.iter().map(|s| parse_split_k(s)).collect::<Result<Vec<_>>>()?;
+    let splits = effective_split_ks(&a.split_k, a.no_default_split_k)?;
+    let split_k_recorded: Vec<String> = splits
+        .iter()
+        .map(|o| {
+            let cls = match o.class {
+                PlanClass::Decode => "decode",
+                PlanClass::Mixed => "mixed",
+            };
+            format!("{},{},{cls},{},{}", o.n, o.k, o.splits, o.reduction)
+        })
+        .collect();
     fs::create_dir(&a.record_dir).with_context(|| format!("creating {} (must not exist)", a.record_dir.display()))?;
     let identity = Identity::new(
         Source::this_build(),
@@ -215,7 +246,7 @@ fn main() -> Result<()> {
     let context = ink_record::Context {
         argv: std::env::args().collect(),
         config: json!({"model": a.model, "tune_m": a.tune_m, "prefill_m": a.prefill_m, "logit_rows": a.logit_rows,
-                       "split_k": a.split_k, "out": a.out}),
+                       "split_k": split_k_recorded, "no_default_split_k": a.no_default_split_k, "out": a.out}),
         gpu,
         power_cap_w: a.power_cap_w,
         baseline: "C++ native LtGemm::tune (engine/native/src/gemm_lt.hpp) and engine/pins/gemm-algos.json".to_owned(),
@@ -363,5 +394,31 @@ mod tests {
         assert!(parse_split_k("bad").is_err());
         assert!(parse_split_k("2304,3072,decode,1,2").is_err());
         assert!(parse_split_k("2304,3072,decode,4,3").is_err());
+    }
+
+    #[test]
+    fn default_split_k_and_prefill_m_guard_against_regressions() {
+        let cli = Cli::parse_from(["ink-tune", "--out", "/tmp/a.json", "--record-dir", "/tmp/r"]);
+        assert_eq!(cli.prefill_m, 8192);
+        assert!(!cli.no_default_split_k);
+
+        let defs = effective_split_ks(&[], false).expect("default split-k");
+        assert_eq!(
+            defs,
+            vec![SplitK {
+                n: 64,
+                k: 4608,
+                class: PlanClass::Decode,
+                splits: 32,
+                reduction: 2,
+            }]
+        );
+
+        let custom = effective_split_ks(&["64,4608,decode,16,2".to_owned()], false).expect("override");
+        assert_eq!(custom.len(), 1);
+        assert_eq!(custom[0].splits, 16);
+
+        let disabled = effective_split_ks(&[], true).expect("disabled");
+        assert!(disabled.is_empty());
     }
 }

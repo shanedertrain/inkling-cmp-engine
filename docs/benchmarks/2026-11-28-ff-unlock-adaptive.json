@@ -1,0 +1,1168 @@
+{
+  "commit": "7e695d5d",
+  "kpack": "46748cf1c41d",
+  "mia": {
+    "140w": {
+      "0": {
+        "card": "card-01",
+        "sm": 112,
+        "vram_gib": 80,
+        "metrics": {
+          "n1_structured": {
+            "agg": 410.7,
+            "per": 410.7,
+            "ttft_ms": 51.8
+          },
+          "n1_code": {
+            "agg": 277.1,
+            "per": 277.1,
+            "ttft_ms": 62.3
+          },
+          "n1_prose": {
+            "agg": 193.6,
+            "per": 193.6,
+            "ttft_ms": 55.7
+          },
+          "n2_structured": {
+            "agg": 592.0,
+            "per": 327.8,
+            "ttft_ms": 106.3
+          },
+          "n2_code": {
+            "agg": 373.8,
+            "per": 214.4,
+            "ttft_ms": 120.7
+          },
+          "n2_prose": {
+            "agg": 299.7,
+            "per": 156.5,
+            "ttft_ms": 108.5
+          },
+          "n4_structured": {
+            "agg": 875.6,
+            "per": 243.7,
+            "ttft_ms": 126.2
+          },
+          "n4_code": {
+            "agg": 513.8,
+            "per": 144.7,
+            "ttft_ms": 151.5
+          },
+          "n4_prose": {
+            "agg": 434.3,
+            "per": 115.4,
+            "ttft_ms": 133.4
+          },
+          "n8_structured": {
+            "agg": 1246.2,
+            "per": 173.5,
+            "ttft_ms": 147.8
+          },
+          "n8_code": {
+            "agg": 734.7,
+            "per": 103.8,
+            "ttft_ms": 190.1
+          },
+          "n8_prose": {
+            "agg": 662.4,
+            "per": 88.6,
+            "ttft_ms": 164.8
+          }
+        }
+      },
+      "1": {
+        "card": "card-08",
+        "sm": 110,
+        "vram_gib": 80,
+        "metrics": {
+          "n1_structured": {
+            "agg": 417.0,
+            "per": 417.0,
+            "ttft_ms": 51.6
+          },
+          "n1_code": {
+            "agg": 280.7,
+            "per": 280.7,
+            "ttft_ms": 60.7
+          },
+          "n1_prose": {
+            "agg": 195.7,
+            "per": 195.7,
+            "ttft_ms": 55.4
+          },
+          "n2_structured": {
+            "agg": 605.4,
+            "per": 337.1,
+            "ttft_ms": 102.9
+          },
+          "n2_code": {
+            "agg": 384.2,
+            "per": 220.8,
+            "ttft_ms": 120.5
+          },
+          "n2_prose": {
+            "agg": 304.0,
+            "per": 160.5,
+            "ttft_ms": 106.3
+          },
+          "n4_structured": {
+            "agg": 901.9,
+            "per": 251.2,
+            "ttft_ms": 124.8
+          },
+          "n4_code": {
+            "agg": 525.6,
+            "per": 149.8,
+            "ttft_ms": 152.0
+          },
+          "n4_prose": {
+            "agg": 453.1,
+            "per": 120.4,
+            "ttft_ms": 133.8
+          },
+          "n8_structured": {
+            "agg": 1316.7,
+            "per": 180.9,
+            "ttft_ms": 151.1
+          },
+          "n8_code": {
+            "agg": 757.3,
+            "per": 106.9,
+            "ttft_ms": 184.3
+          },
+          "n8_prose": {
+            "agg": 685.6,
+            "per": 92.1,
+            "ttft_ms": 162.6
+          }
+        }
+      },
+      "2": {
+        "card": "card-03",
+        "sm": 112,
+        "vram_gib": 80,
+        "metrics": {
+          "n1_structured": {
+            "agg": 406.1,
+            "per": 406.1,
+            "ttft_ms": 52.8
+          },
+          "n1_code": {
+            "agg": 273.1,
+            "per": 273.1,
+            "ttft_ms": 62.7
+          },
+          "n1_prose": {
+            "agg": 190.2,
+            "per": 190.2,
+            "ttft_ms": 55.5
+          },
+          "n2_structured": {
+            "agg": 594.5,
+            "per": 334.7,
+            "ttft_ms": 102.3
+          },
+          "n2_code": {
+            "agg": 375.0,
+            "per": 218.1,
+            "ttft_ms": 118.5
+          },
+          "n2_prose": {
+            "agg": 303.2,
+            "per": 158.5,
+            "ttft_ms": 108.0
+          },
+          "n4_structured": {
+            "agg": 898.2,
+            "per": 249.0,
+            "ttft_ms": 128.2
+          },
+          "n4_code": {
+            "agg": 523.7,
+            "per": 148.4,
+            "ttft_ms": 151.9
+          },
+          "n4_prose": {
+            "agg": 446.8,
+            "per": 118.8,
+            "ttft_ms": 133.6
+          },
+          "n8_structured": {
+            "agg": 1290.6,
+            "per": 178.6,
+            "ttft_ms": 147.9
+          },
+          "n8_code": {
+            "agg": 764.0,
+            "per": 108.0,
+            "ttft_ms": 185.8
+          },
+          "n8_prose": {
+            "agg": 688.8,
+            "per": 92.3,
+            "ttft_ms": 162.8
+          }
+        }
+      },
+      "3": {
+        "card": "card-04",
+        "sm": 106,
+        "vram_gib": 80,
+        "metrics": {
+          "n1_structured": {
+            "agg": 406.6,
+            "per": 406.6,
+            "ttft_ms": 54.4
+          },
+          "n1_code": {
+            "agg": 272.5,
+            "per": 272.5,
+            "ttft_ms": 61.8
+          },
+          "n1_prose": {
+            "agg": 191.1,
+            "per": 191.1,
+            "ttft_ms": 56.6
+          },
+          "n2_structured": {
+            "agg": 589.3,
+            "per": 325.2,
+            "ttft_ms": 104.8
+          },
+          "n2_code": {
+            "agg": 378.6,
+            "per": 219.1,
+            "ttft_ms": 73.3
+          },
+          "n2_prose": {
+            "agg": 292.8,
+            "per": 154.8,
+            "ttft_ms": 109.4
+          },
+          "n4_structured": {
+            "agg": 861.6,
+            "per": 239.6,
+            "ttft_ms": 130.1
+          },
+          "n4_code": {
+            "agg": 501.3,
+            "per": 141.9,
+            "ttft_ms": 157.1
+          },
+          "n4_prose": {
+            "agg": 428.6,
+            "per": 116.5,
+            "ttft_ms": 136.0
+          },
+          "n8_structured": {
+            "agg": 1226.6,
+            "per": 171.5,
+            "ttft_ms": 153.0
+          },
+          "n8_code": {
+            "agg": 722.2,
+            "per": 103.4,
+            "ttft_ms": 196.2
+          },
+          "n8_prose": {
+            "agg": 653.4,
+            "per": 87.0,
+            "ttft_ms": 172.5
+          }
+        }
+      },
+      "4": {
+        "card": "card-02",
+        "sm": 128,
+        "vram_gib": 64,
+        "metrics": {
+          "n1_structured": {
+            "agg": 402.1,
+            "per": 402.1,
+            "ttft_ms": 53.7
+          },
+          "n1_code": {
+            "agg": 272.2,
+            "per": 272.2,
+            "ttft_ms": 60.8
+          },
+          "n1_prose": {
+            "agg": 188.4,
+            "per": 188.4,
+            "ttft_ms": 56.3
+          },
+          "n2_structured": {
+            "agg": 618.1,
+            "per": 334.7,
+            "ttft_ms": 102.0
+          },
+          "n2_code": {
+            "agg": 391.0,
+            "per": 220.9,
+            "ttft_ms": 113.1
+          },
+          "n2_prose": {
+            "agg": 299.4,
+            "per": 156.9,
+            "ttft_ms": 106.9
+          },
+          "n4_structured": {
+            "agg": 958.6,
+            "per": 268.2,
+            "ttft_ms": 124.4
+          },
+          "n4_code": {
+            "agg": 558.6,
+            "per": 159.0,
+            "ttft_ms": 145.9
+          },
+          "n4_prose": {
+            "agg": 472.5,
+            "per": 125.9,
+            "ttft_ms": 131.4
+          },
+          "n8_structured": {
+            "agg": 1406.3,
+            "per": 194.9,
+            "ttft_ms": 142.9
+          },
+          "n8_code": {
+            "agg": 816.5,
+            "per": 114.5,
+            "ttft_ms": 174.9
+          },
+          "n8_prose": {
+            "agg": 728.0,
+            "per": 98.0,
+            "ttft_ms": 157.7
+          }
+        }
+      },
+      "5": {
+        "card": "card-06",
+        "sm": 122,
+        "vram_gib": 80,
+        "metrics": {
+          "n1_structured": {
+            "agg": 411.1,
+            "per": 411.1,
+            "ttft_ms": 52.6
+          },
+          "n1_code": {
+            "agg": 273.4,
+            "per": 273.4,
+            "ttft_ms": 60.5
+          },
+          "n1_prose": {
+            "agg": 193.2,
+            "per": 193.2,
+            "ttft_ms": 55.3
+          },
+          "n2_structured": {
+            "agg": 582.4,
+            "per": 325.4,
+            "ttft_ms": 101.5
+          },
+          "n2_code": {
+            "agg": 366.5,
+            "per": 210.6,
+            "ttft_ms": 121.5
+          },
+          "n2_prose": {
+            "agg": 291.7,
+            "per": 154.1,
+            "ttft_ms": 109.9
+          },
+          "n4_structured": {
+            "agg": 853.2,
+            "per": 236.6,
+            "ttft_ms": 127.6
+          },
+          "n4_code": {
+            "agg": 505.5,
+            "per": 142.4,
+            "ttft_ms": 156.3
+          },
+          "n4_prose": {
+            "agg": 428.4,
+            "per": 113.6,
+            "ttft_ms": 136.3
+          },
+          "n8_structured": {
+            "agg": 1218.2,
+            "per": 169.5,
+            "ttft_ms": 150.7
+          },
+          "n8_code": {
+            "agg": 714.2,
+            "per": 100.7,
+            "ttft_ms": 192.9
+          },
+          "n8_prose": {
+            "agg": 642.6,
+            "per": 85.8,
+            "ttft_ms": 173.3
+          }
+        }
+      },
+      "6": {
+        "card": "card-05",
+        "sm": 126,
+        "vram_gib": 64,
+        "metrics": {
+          "n1_structured": {
+            "agg": 393.4,
+            "per": 393.4,
+            "ttft_ms": 54.6
+          },
+          "n1_code": {
+            "agg": 265.7,
+            "per": 265.7,
+            "ttft_ms": 61.8
+          },
+          "n1_prose": {
+            "agg": 184.0,
+            "per": 184.0,
+            "ttft_ms": 57.4
+          },
+          "n2_structured": {
+            "agg": 586.5,
+            "per": 325.7,
+            "ttft_ms": 103.4
+          },
+          "n2_code": {
+            "agg": 367.5,
+            "per": 213.0,
+            "ttft_ms": 120.0
+          },
+          "n2_prose": {
+            "agg": 291.8,
+            "per": 153.0,
+            "ttft_ms": 109.0
+          },
+          "n4_structured": {
+            "agg": 880.7,
+            "per": 244.7,
+            "ttft_ms": 126.4
+          },
+          "n4_code": {
+            "agg": 511.1,
+            "per": 146.5,
+            "ttft_ms": 150.9
+          },
+          "n4_prose": {
+            "agg": 437.7,
+            "per": 116.4,
+            "ttft_ms": 133.0
+          },
+          "n8_structured": {
+            "agg": 1273.0,
+            "per": 175.9,
+            "ttft_ms": 149.7
+          },
+          "n8_code": {
+            "agg": 740.6,
+            "per": 104.8,
+            "ttft_ms": 188.5
+          },
+          "n8_prose": {
+            "agg": 670.6,
+            "per": 90.0,
+            "ttft_ms": 164.5
+          }
+        }
+      },
+      "7": {
+        "card": "card-07",
+        "sm": 124,
+        "vram_gib": 80,
+        "metrics": {
+          "n1_structured": {
+            "agg": 413.9,
+            "per": 413.9,
+            "ttft_ms": 51.9
+          },
+          "n1_code": {
+            "agg": 277.7,
+            "per": 277.7,
+            "ttft_ms": 59.6
+          },
+          "n1_prose": {
+            "agg": 193.4,
+            "per": 193.4,
+            "ttft_ms": 54.3
+          },
+          "n2_structured": {
+            "agg": 619.6,
+            "per": 344.0,
+            "ttft_ms": 99.0
+          },
+          "n2_code": {
+            "agg": 384.9,
+            "per": 223.1,
+            "ttft_ms": 117.5
+          },
+          "n2_prose": {
+            "agg": 307.4,
+            "per": 161.4,
+            "ttft_ms": 103.6
+          },
+          "n4_structured": {
+            "agg": 923.6,
+            "per": 256.8,
+            "ttft_ms": 122.4
+          },
+          "n4_code": {
+            "agg": 534.3,
+            "per": 151.9,
+            "ttft_ms": 147.9
+          },
+          "n4_prose": {
+            "agg": 463.1,
+            "per": 123.2,
+            "ttft_ms": 128.8
+          },
+          "n8_structured": {
+            "agg": 1309.3,
+            "per": 182.1,
+            "ttft_ms": 144.5
+          },
+          "n8_code": {
+            "agg": 766.6,
+            "per": 108.6,
+            "ttft_ms": 182.5
+          },
+          "n8_prose": {
+            "agg": 704.8,
+            "per": 94.0,
+            "ttft_ms": 160.6
+          }
+        }
+      }
+    },
+    "180w": {
+      "0": {
+        "card": "card-01",
+        "sm": 112,
+        "vram_gib": 80,
+        "metrics": {
+          "n1_structured": {
+            "agg": 471.9,
+            "per": 471.9,
+            "ttft_ms": 45.4
+          },
+          "n1_code": {
+            "agg": 321.1,
+            "per": 321.1,
+            "ttft_ms": 54.3
+          },
+          "n1_prose": {
+            "agg": 220.7,
+            "per": 220.7,
+            "ttft_ms": 47.2
+          },
+          "n2_structured": {
+            "agg": 722.0,
+            "per": 402.3,
+            "ttft_ms": 86.1
+          },
+          "n2_code": {
+            "agg": 459.0,
+            "per": 274.7,
+            "ttft_ms": 101.9
+          },
+          "n2_prose": {
+            "agg": 359.8,
+            "per": 188.6,
+            "ttft_ms": 92.0
+          },
+          "n4_structured": {
+            "agg": 1132.5,
+            "per": 317.7,
+            "ttft_ms": 109.0
+          },
+          "n4_code": {
+            "agg": 678.7,
+            "per": 196.7,
+            "ttft_ms": 129.1
+          },
+          "n4_prose": {
+            "agg": 583.7,
+            "per": 154.6,
+            "ttft_ms": 113.8
+          },
+          "n8_structured": {
+            "agg": 1720.3,
+            "per": 242.2,
+            "ttft_ms": 130.3
+          },
+          "n8_code": {
+            "agg": 1015.9,
+            "per": 147.3,
+            "ttft_ms": 153.0
+          },
+          "n8_prose": {
+            "agg": 910.7,
+            "per": 124.0,
+            "ttft_ms": 138.3
+          }
+        }
+      },
+      "1": {
+        "card": "card-08",
+        "sm": 110,
+        "vram_gib": 80,
+        "metrics": {
+          "n1_structured": {
+            "agg": 474.3,
+            "per": 474.3,
+            "ttft_ms": 45.9
+          },
+          "n1_code": {
+            "agg": 322.8,
+            "per": 322.8,
+            "ttft_ms": 54.1
+          },
+          "n1_prose": {
+            "agg": 220.8,
+            "per": 220.8,
+            "ttft_ms": 47.0
+          },
+          "n2_structured": {
+            "agg": 726.9,
+            "per": 405.4,
+            "ttft_ms": 86.5
+          },
+          "n2_code": {
+            "agg": 474.1,
+            "per": 269.8,
+            "ttft_ms": 102.0
+          },
+          "n2_prose": {
+            "agg": 365.7,
+            "per": 189.8,
+            "ttft_ms": 91.9
+          },
+          "n4_structured": {
+            "agg": 1138.4,
+            "per": 319.6,
+            "ttft_ms": 106.4
+          },
+          "n4_code": {
+            "agg": 692.0,
+            "per": 198.7,
+            "ttft_ms": 129.0
+          },
+          "n4_prose": {
+            "agg": 579.1,
+            "per": 155.0,
+            "ttft_ms": 114.4
+          },
+          "n8_structured": {
+            "agg": 1730.6,
+            "per": 245.2,
+            "ttft_ms": 125.9
+          },
+          "n8_code": {
+            "agg": 1030.1,
+            "per": 148.9,
+            "ttft_ms": 153.6
+          },
+          "n8_prose": {
+            "agg": 927.4,
+            "per": 125.2,
+            "ttft_ms": 138.1
+          }
+        }
+      },
+      "2": {
+        "card": "card-03",
+        "sm": 112,
+        "vram_gib": 80,
+        "metrics": {
+          "n1_structured": {
+            "agg": 450.6,
+            "per": 450.6,
+            "ttft_ms": 47.4
+          },
+          "n1_code": {
+            "agg": 307.1,
+            "per": 307.1,
+            "ttft_ms": 55.7
+          },
+          "n1_prose": {
+            "agg": 210.6,
+            "per": 210.6,
+            "ttft_ms": 49.2
+          },
+          "n2_structured": {
+            "agg": 694.7,
+            "per": 386.3,
+            "ttft_ms": 89.3
+          },
+          "n2_code": {
+            "agg": 442.0,
+            "per": 258.4,
+            "ttft_ms": 105.7
+          },
+          "n2_prose": {
+            "agg": 344.1,
+            "per": 180.2,
+            "ttft_ms": 94.3
+          },
+          "n4_structured": {
+            "agg": 1128.2,
+            "per": 316.2,
+            "ttft_ms": 103.6
+          },
+          "n4_code": {
+            "agg": 683.8,
+            "per": 194.7,
+            "ttft_ms": 130.3
+          },
+          "n4_prose": {
+            "agg": 564.8,
+            "per": 151.5,
+            "ttft_ms": 116.8
+          },
+          "n8_structured": {
+            "agg": 1723.5,
+            "per": 240.0,
+            "ttft_ms": 129.5
+          },
+          "n8_code": {
+            "agg": 1025.1,
+            "per": 148.4,
+            "ttft_ms": 154.4
+          },
+          "n8_prose": {
+            "agg": 923.9,
+            "per": 122.9,
+            "ttft_ms": 139.5
+          }
+        }
+      },
+      "3": {
+        "card": "card-04",
+        "sm": 106,
+        "vram_gib": 80,
+        "metrics": {
+          "n1_structured": {
+            "agg": 467.1,
+            "per": 467.1,
+            "ttft_ms": 47.0
+          },
+          "n1_code": {
+            "agg": 318.3,
+            "per": 318.3,
+            "ttft_ms": 55.2
+          },
+          "n1_prose": {
+            "agg": 218.2,
+            "per": 218.2,
+            "ttft_ms": 48.7
+          },
+          "n2_structured": {
+            "agg": 734.0,
+            "per": 399.5,
+            "ttft_ms": 88.1
+          },
+          "n2_code": {
+            "agg": 455.3,
+            "per": 270.1,
+            "ttft_ms": 105.3
+          },
+          "n2_prose": {
+            "agg": 356.8,
+            "per": 187.0,
+            "ttft_ms": 92.3
+          },
+          "n4_structured": {
+            "agg": 1120.2,
+            "per": 314.6,
+            "ttft_ms": 111.2
+          },
+          "n4_code": {
+            "agg": 671.1,
+            "per": 194.5,
+            "ttft_ms": 132.2
+          },
+          "n4_prose": {
+            "agg": 564.0,
+            "per": 151.7,
+            "ttft_ms": 115.8
+          },
+          "n8_structured": {
+            "agg": 1695.5,
+            "per": 238.9,
+            "ttft_ms": 128.2
+          },
+          "n8_code": {
+            "agg": 1007.0,
+            "per": 145.5,
+            "ttft_ms": 157.8
+          },
+          "n8_prose": {
+            "agg": 909.5,
+            "per": 123.8,
+            "ttft_ms": 140.7
+          }
+        }
+      },
+      "4": {
+        "card": "card-02",
+        "sm": 128,
+        "vram_gib": 64,
+        "metrics": {
+          "n1_structured": {
+            "agg": 431.2,
+            "per": 431.2,
+            "ttft_ms": 50.0
+          },
+          "n1_code": {
+            "agg": 291.8,
+            "per": 291.8,
+            "ttft_ms": 56.5
+          },
+          "n1_prose": {
+            "agg": 201.1,
+            "per": 201.1,
+            "ttft_ms": 52.0
+          },
+          "n2_structured": {
+            "agg": 654.1,
+            "per": 363.7,
+            "ttft_ms": 94.0
+          },
+          "n2_code": {
+            "agg": 417.2,
+            "per": 242.3,
+            "ttft_ms": 107.2
+          },
+          "n2_prose": {
+            "agg": 324.7,
+            "per": 169.9,
+            "ttft_ms": 98.8
+          },
+          "n4_structured": {
+            "agg": 1060.1,
+            "per": 297.2,
+            "ttft_ms": 114.1
+          },
+          "n4_code": {
+            "agg": 631.5,
+            "per": 182.0,
+            "ttft_ms": 132.6
+          },
+          "n4_prose": {
+            "agg": 520.1,
+            "per": 139.5,
+            "ttft_ms": 120.4
+          },
+          "n8_structured": {
+            "agg": 1685.2,
+            "per": 236.9,
+            "ttft_ms": 129.1
+          },
+          "n8_code": {
+            "agg": 977.2,
+            "per": 141.2,
+            "ttft_ms": 154.9
+          },
+          "n8_prose": {
+            "agg": 869.0,
+            "per": 117.0,
+            "ttft_ms": 140.7
+          }
+        }
+      },
+      "5": {
+        "card": "card-06",
+        "sm": 122,
+        "vram_gib": 80,
+        "metrics": {
+          "n1_structured": {
+            "agg": 473.7,
+            "per": 473.7,
+            "ttft_ms": 45.4
+          },
+          "n1_code": {
+            "agg": 320.2,
+            "per": 320.2,
+            "ttft_ms": 54.1
+          },
+          "n1_prose": {
+            "agg": 219.2,
+            "per": 219.2,
+            "ttft_ms": 47.4
+          },
+          "n2_structured": {
+            "agg": 739.1,
+            "per": 402.2,
+            "ttft_ms": 53.2
+          },
+          "n2_code": {
+            "agg": 470.5,
+            "per": 274.8,
+            "ttft_ms": 61.8
+          },
+          "n2_prose": {
+            "agg": 360.2,
+            "per": 188.8,
+            "ttft_ms": 91.4
+          },
+          "n4_structured": {
+            "agg": 1135.5,
+            "per": 318.7,
+            "ttft_ms": 108.5
+          },
+          "n4_code": {
+            "agg": 677.0,
+            "per": 196.2,
+            "ttft_ms": 127.3
+          },
+          "n4_prose": {
+            "agg": 573.8,
+            "per": 153.6,
+            "ttft_ms": 113.6
+          },
+          "n8_structured": {
+            "agg": 1694.7,
+            "per": 238.6,
+            "ttft_ms": 126.8
+          },
+          "n8_code": {
+            "agg": 1011.8,
+            "per": 143.9,
+            "ttft_ms": 151.1
+          },
+          "n8_prose": {
+            "agg": 905.2,
+            "per": 123.3,
+            "ttft_ms": 137.0
+          }
+        }
+      },
+      "6": {
+        "card": "card-05",
+        "sm": 126,
+        "vram_gib": 64,
+        "metrics": {
+          "n1_structured": {
+            "agg": 425.5,
+            "per": 425.5,
+            "ttft_ms": 50.8
+          },
+          "n1_code": {
+            "agg": 288.1,
+            "per": 288.1,
+            "ttft_ms": 57.1
+          },
+          "n1_prose": {
+            "agg": 198.5,
+            "per": 198.5,
+            "ttft_ms": 52.9
+          },
+          "n2_structured": {
+            "agg": 644.0,
+            "per": 358.0,
+            "ttft_ms": 95.2
+          },
+          "n2_code": {
+            "agg": 410.2,
+            "per": 238.2,
+            "ttft_ms": 108.7
+          },
+          "n2_prose": {
+            "agg": 319.5,
+            "per": 167.2,
+            "ttft_ms": 100.1
+          },
+          "n4_structured": {
+            "agg": 1042.2,
+            "per": 292.0,
+            "ttft_ms": 115.8
+          },
+          "n4_code": {
+            "agg": 619.8,
+            "per": 178.7,
+            "ttft_ms": 135.3
+          },
+          "n4_prose": {
+            "agg": 511.5,
+            "per": 137.2,
+            "ttft_ms": 122.2
+          },
+          "n8_structured": {
+            "agg": 1637.4,
+            "per": 234.2,
+            "ttft_ms": 133.1
+          },
+          "n8_code": {
+            "agg": 976.2,
+            "per": 139.7,
+            "ttft_ms": 157.8
+          },
+          "n8_prose": {
+            "agg": 854.4,
+            "per": 115.1,
+            "ttft_ms": 143.5
+          }
+        }
+      },
+      "7": {
+        "card": "card-07",
+        "sm": 124,
+        "vram_gib": 80,
+        "metrics": {
+          "n1_structured": {
+            "agg": 454.6,
+            "per": 454.6,
+            "ttft_ms": 46.9
+          },
+          "n1_code": {
+            "agg": 309.5,
+            "per": 309.5,
+            "ttft_ms": 54.3
+          },
+          "n1_prose": {
+            "agg": 212.4,
+            "per": 212.4,
+            "ttft_ms": 49.3
+          },
+          "n2_structured": {
+            "agg": 683.3,
+            "per": 385.0,
+            "ttft_ms": 88.7
+          },
+          "n2_code": {
+            "agg": 456.0,
+            "per": 259.2,
+            "ttft_ms": 101.4
+          },
+          "n2_prose": {
+            "agg": 348.7,
+            "per": 180.8,
+            "ttft_ms": 93.2
+          },
+          "n4_structured": {
+            "agg": 1116.7,
+            "per": 315.7,
+            "ttft_ms": 107.8
+          },
+          "n4_code": {
+            "agg": 684.9,
+            "per": 198.5,
+            "ttft_ms": 127.9
+          },
+          "n4_prose": {
+            "agg": 562.9,
+            "per": 150.7,
+            "ttft_ms": 114.4
+          },
+          "n8_structured": {
+            "agg": 1750.8,
+            "per": 247.5,
+            "ttft_ms": 126.1
+          },
+          "n8_code": {
+            "agg": 1032.5,
+            "per": 149.1,
+            "ttft_ms": 151.3
+          },
+          "n8_prose": {
+            "agg": 942.4,
+            "per": 127.2,
+            "ttft_ms": 137.5
+          }
+        }
+      }
+    }
+  },
+  "prefill_g7": {
+    "140w": {
+      "4096": {
+        "tok_per_s": 8242.5,
+        "seconds": 0.497,
+        "sm_mhz": 652
+      },
+      "8192": {
+        "tok_per_s": 8125.6,
+        "seconds": 1.008,
+        "sm_mhz": 630
+      },
+      "16384": {
+        "tok_per_s": 7762.3,
+        "seconds": 2.111,
+        "sm_mhz": 622
+      },
+      "32768": {
+        "tok_per_s": 7230.8,
+        "seconds": 4.532,
+        "sm_mhz": 615
+      },
+      "65536": {
+        "tok_per_s": 6433.6,
+        "seconds": 10.187,
+        "sm_mhz": 615
+      },
+      "122880": {
+        "tok_per_s": 5488.8,
+        "seconds": 22.387,
+        "sm_mhz": 615
+      }
+    },
+    "180w": {
+      "4096": {
+        "tok_per_s": 11826.7,
+        "seconds": 0.346,
+        "sm_mhz": 1395
+      },
+      "8192": {
+        "tok_per_s": 11585.8,
+        "seconds": 0.707,
+        "sm_mhz": 892
+      },
+      "16384": {
+        "tok_per_s": 11070.1,
+        "seconds": 1.48,
+        "sm_mhz": 892
+      },
+      "32768": {
+        "tok_per_s": 10217.8,
+        "seconds": 3.207,
+        "sm_mhz": 870
+      },
+      "65536": {
+        "tok_per_s": 9076.1,
+        "seconds": 7.222,
+        "sm_mhz": 870
+      },
+      "122880": {
+        "tok_per_s": 7657.0,
+        "seconds": 16.048,
+        "sm_mhz": 855
+      }
+    }
+  },
+  "dec4x45k_g7": {
+    "140w": {
+      "step_ms_median": 40.758,
+      "rows_per_s": 784.5,
+      "attn_ms": 9.45,
+      "experts_ms": 18.823,
+      "sm_mhz_median": 645,
+      "power_w_mean": 139.1,
+      "temp_c_max": 58
+    },
+    "180w": {
+      "step_ms_median": 28.332,
+      "rows_per_s": 1114.1,
+      "attn_ms": 6.908,
+      "experts_ms": 13.397,
+      "sm_mhz_median": 930,
+      "power_w_mean": 179.4,
+      "temp_c_max": 58
+    }
+  }
+}

@@ -68,8 +68,8 @@ pub const GLOBAL_KPT: usize = 264;
 pub const COS_SIN_POS: usize = 262_208;
 /// Maximum split-KV partitions for SWA-2048 block attention.
 pub const ATTN_SPLITS: usize = 16;
-/// Maximum split-KV partitions for global E4M3 block attention (37 CTAs x 2 warps = 296 CTAs = 4 CTAs/SM on 74 SMs).
-pub const GLOBAL_ATTN_SPLITS: usize = 74;
+/// Maximum split-KV partitions for global E4M3 block attention (up to 64 CTAs x 2 warps = 512 CTAs = 4 CTAs/SM on 128 SMs).
+pub const GLOBAL_ATTN_SPLITS: usize = 128;
 /// Dynamic shared memory bytes for `df2::swa_attn_split_kernel`: `(4 * 64 + 32) * (HD + 8) * 2`.
 pub const ATTN_SMEM: usize = (4 * 64 + 32) * (HD + 8) * 2;
 /// Dynamic shared memory bytes for `df2::global_attn_e4m3_split_kernel` (Design A uses 8 KiB static smem).
