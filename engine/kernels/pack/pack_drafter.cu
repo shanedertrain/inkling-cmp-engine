@@ -3,6 +3,7 @@
 // Instances: keys.toml [drafter] -> keep_drafter.inc (see pack_engine.cu).
 #include "../drafter/drafter_pack.cuh"
 #include "../dflash2/dflash2_kernels.cuh"
+#include "../dflash2/photon_kernels.cuh"
 
 #define INK_KEEP(...) reinterpret_cast<const void*>(&__VA_ARGS__),
 extern const void* const ink_pack_keep_drafter[];

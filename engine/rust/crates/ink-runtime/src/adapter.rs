@@ -7,8 +7,10 @@
 use std::collections::hash_map::RandomState;
 use std::fs::File;
 use std::hash::{BuildHasher, Hasher};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ink_backend::masks_along;
 use ink_rt_api::{
     DeviceSampling, DraftConfig, EngineConfig, ErrorKind, LOGIT_ROW, Runtime, RuntimeError, SegIn, VOCAB,
 };
@@ -102,7 +104,10 @@ fn micros(d: Duration) -> u64 {
 /// A call whose sampling segments are all greedy without logprobs reads only the runtime's device argmax of its
 /// logit rows (`Runtime::argmax_host`). Any other call samples on the device (`Runtime::sample_host`, seeded per
 /// request, keyed by position: the tokens equal those of the speculative round; a runtime without a device sampler
-/// fails such a step) and copies the logit rows only for logprobs. With a runtime that accepts sampled verify rows (`SpecRuntime::accepts_sampled`), sampled requests without logprobs speculate too.
+/// fails such a step) and copies the logit rows only for logprobs. A sampling row of a constrained request
+/// (`Segment::allowed`) gets the runtime's allow-mask first (`Runtime::mask_rows`, one call for all rows), before the logprob copy and the
+/// min-tokens mask; the rows of a constrained verify segment are masked along the slot's drafts (`masks_along`), row 0 with
+/// `allowed()` and row `j` with the mask after feeding the drafts before it. With a runtime that accepts sampled verify rows (`SpecRuntime::accepts_sampled`), sampled requests without logprobs speculate too.
 /// After every step the runtime's free KV pages must equal its pool minus the pages its slots hold by the runtime's
 /// rule (`ceil(rows reached / page)` per slot, the most a slot's calls reached since its reset), and no slot may hold
 /// more than the scheduler gave its sequence, or the step fails. The two counts differ only when a verify segment of
@@ -111,7 +116,8 @@ fn micros(d: Duration) -> u64 {
 /// Each step emits one `tracing` debug event with target `ink_step` (`phase = "runtime"`): the number of calls and
 /// the microseconds spent in slot preparation, `forward`, the logit copy, sampling, `commit` and the drafter commits
 /// after the plain call, and for the round: drafting, the verify forward, the accept (which waits for the GPU) and
-/// the round's commits.
+/// the round's commits. It also reports the mask computations and their microseconds of the step (sum over the step's
+/// results).
 pub struct RuntimeAdapter {
     rt: Box<dyn Runtime>,
     caps: RuntimeCaps,
@@ -145,6 +151,8 @@ impl RuntimeAdapter {
     #[must_use]
     pub fn new(mut rt: Box<dyn Runtime>, config: &EngineConfig) -> Self {
         let slot_rollback = rt.checkpoints().is_some();
+        let exact_retry = slot_rollback && rt.checkpoints().is_some_and(|ck| ck.saved_row_supported());
+        let pa_partials_cap = rt.pa_partials_cap();
         let caps = RuntimeCaps {
             max_slots: config.max_slots,
             t_max: config.t_max,
@@ -155,8 +163,10 @@ impl RuntimeAdapter {
             drafter: Drafting::None,
             conv_checkpoints: false,
             slot_rollback,
+            exact_retry,
             vocab: u32::try_from(VOCAB).expect("the vocabulary fits u32"),
             kv_pages: Some(config.num_pages),
+            pa_partials_cap,
         };
         Self {
             rt,
@@ -393,6 +403,7 @@ impl RuntimeAdapter {
                 logits: usize::from(g.samples),
             })
             .collect();
+        let mut mask_stats = vec![SegResult::default().masks; segs.len()];
         let t0 = Instant::now();
         let rows = self.rt.forward(&ins).map_err(step_error)?;
         let t1 = Instant::now();
@@ -405,9 +416,42 @@ impl RuntimeAdapter {
         // greedy rows need only the device argmax, sampled rows the device sampler (greedy segments in it take the
         // same argmax); the logit rows are copied only for logprobs
         let sampling = || segs.iter().filter(|g| g.samples);
+        // the logit row of segment i of the call is its index among the sampling segments
+        let mut k = 0usize;
+        let mut rows_of: Vec<usize> = Vec::with_capacity(segs.len());
+        for g in segs {
+            rows_of.push(if g.samples {
+                let r = k;
+                k += 1;
+                r
+            } else {
+                usize::MAX
+            });
+        }
         let device_argmax = sampling().all(|g| g.sampling.is_greedy());
         let need_rows = sampling().any(|g| g.sampling.num_logprobs.is_some());
         if rows > 0 {
+            // the constrained rows' allow-masks first: as vLLM's grammar bitmask (applied before its sampler), they
+            // shape the logprobs too
+            let mut pending = Vec::new();
+            for (i, g) in segs.iter().enumerate() {
+                if !g.samples {
+                    continue;
+                }
+                if let Some(handle) = &g.allowed {
+                    let t0 = Instant::now();
+                    let returned = masks_along(handle.0.as_ref(), &[], handle.1);
+                    let us = micros(t0.elapsed());
+                    let m = &mut mask_stats[i];
+                    m.count = returned.len() as u32;
+                    m.micros = us;
+                    m.max_micros = us;
+                    if let Some(mask) = returned.into_iter().next().flatten() {
+                        pending.push((rows_of[i], mask));
+                    }
+                }
+            }
+            apply_masks(self.rt.as_mut(), &pending).map_err(step_error)?;
             // logprobs are of the raw logits (vLLM): copied before the min-tokens mask
             if need_rows {
                 self.rt.logits_host(rows, &mut self.logits).map_err(step_error)?;
@@ -436,7 +480,7 @@ impl RuntimeAdapter {
         let t2 = Instant::now();
         let mut plain = Vec::with_capacity(segs.len());
         let (mut row0, mut k) = (0, 0);
-        for g in segs {
+        for (i, g) in segs.iter().enumerate() {
             let mut sampled = None;
             if g.samples {
                 let token = self.argmax[k];
@@ -450,6 +494,7 @@ impl RuntimeAdapter {
                     seq: g.seq,
                     tokens: vec![token],
                     logprobs,
+                    masks: mask_stats[i],
                 });
                 sampled = Some(token);
                 k += 1;
@@ -471,12 +516,19 @@ impl RuntimeAdapter {
         self.rt.commit(&kept).map_err(step_error)?;
         if self.caps.slot_rollback {
             // the end of a prompt is where the next turn of the session can resume
-            for g in segs.iter().filter(|g| g.kind == SegKind::Prefill && g.samples) {
+            for (i, g) in segs.iter().enumerate() {
+                if !(g.kind == SegKind::Prefill && g.samples) {
+                    continue;
+                }
                 let ck = self
                     .rt
                     .checkpoints()
                     .expect("slot_rollback means the runtime has checkpoints");
                 ck.checkpoint(g.slot as usize).map_err(step_error)?;
+                if self.caps.exact_retry {
+                    // the last prompt token's logits, for an exact retry of the parked prompt
+                    ck.save_token_row(g.slot as usize, rows_of[i]).map_err(step_error)?;
+                }
             }
         }
         let t4 = Instant::now();
@@ -490,6 +542,77 @@ impl RuntimeAdapter {
         t.sample += t3 - t2;
         t.commit += t4 - t3;
         t.feats += t5 - t4;
+        Ok(())
+    }
+
+    /// The exact-retry path: every segment is the width-0 [`SegKind::Reuse`] segment — the slot was rolled back to
+    /// its checkpoint in `prepare`, its saved row is the last (uncommitted) one-row call, and the segment runs the
+    /// same sampling flow as a plain call, without a forward call. Width 0, so `commit` keeps the slot at the
+    /// checkpoint's position. One `try` block per segment: the saved row is consumed by at most one retry, and a
+    /// later retry rolls the checkpoint back again.
+    fn retry(&mut self, segs: &[&Segment], out: &mut Vec<SegResult>, t: &mut CallTimes) -> Result<(), StepError> {
+        let mut mask_stats = vec![SegResult::default().masks; segs.len()];
+        let t0 = Instant::now();
+        for (i, g) in segs.iter().enumerate() {
+            let slot = g.slot as usize;
+            let Some(ck) = self.rt.checkpoints() else {
+                return Err(StepError::Request(format!(
+                    "seq {}: slot {slot} rolled back but the runtime has no checkpoints",
+                    g.seq
+                )));
+            };
+            ck.use_saved_row(slot).map_err(step_error)?;
+            if let Some(handle) = &g.allowed {
+                let t0 = Instant::now();
+                let returned = masks_along(handle.0.as_ref(), &[], handle.1);
+                let us = micros(t0.elapsed());
+                let m = &mut mask_stats[i];
+                m.count = returned.len() as u32;
+                m.micros = us;
+                m.max_micros = us;
+                if let Some(mask) = returned.into_iter().next().flatten() {
+                    self.rt.mask_allowed(0, mask.as_ref()).map_err(step_error)?;
+                }
+            }
+            let need_rows = g.sampling.num_logprobs.is_some();
+            if need_rows {
+                self.rt.logits_host(1, &mut self.logits).map_err(step_error)?;
+            }
+            if g.stop.masked_rows(1) == 1 {
+                self.rt.mask_logits(0, 1, &masked_ids(&g.stop)).map_err(step_error)?;
+            }
+            if g.sampling.is_greedy() {
+                self.rt.argmax_host(1, &mut self.argmax).map_err(step_error)?;
+            } else {
+                let seed = self.slots[slot].as_ref().map_or(0, |o| o.seed);
+                let params = [device_sampling(g, seed)];
+                self.rt.sample_host(&params, 1, &mut self.argmax).map_err(step_error)?;
+            }
+            let token = self.argmax[0];
+            if let Some(spec) = &mut self.spec {
+                // the draft's anchor and position follow the emitted token; the saved row's target features are
+                // re-staged, so the slot speculates from the saved row as it would from a prefill start
+                spec.after_reuse(self.rt.as_mut(), slot, token, g.pos0 as usize)
+                    .map_err(step_error)?;
+            }
+            let logprobs = g
+                .sampling
+                .num_logprobs
+                .map(|top| sampler::logprobs(&self.logits[0..VOCAB], token, top))
+                .into_iter()
+                .collect();
+            out.push(SegResult {
+                seq: g.seq,
+                tokens: vec![token],
+                logprobs,
+                masks: mask_stats[i],
+            });
+            self.rt.commit(&[0]).map_err(step_error)?;
+        }
+        let t2 = Instant::now();
+        t.calls += 1;
+        t.sample += t2 - t0;
+        t.commit += t2 - t0;
         Ok(())
     }
 
@@ -519,22 +642,37 @@ impl RuntimeAdapter {
                 pos0: g.pos0 as usize,
                 stop: &g.stop,
                 sampling: device_sampling(g, slots[g.slot as usize].as_ref().map_or(0, |o| o.seed)),
+                constraint: g.allowed.as_ref().map(|h| (h.0.clone(), h.1)),
             })
             .collect();
         let tokens = spec
             .round(self.rt.as_mut(), &verify, &mut t.round)
             .map_err(step_error)?;
-        for (g, (tokens, rows)) in segs.iter().zip(tokens) {
+        for (g, (rows, res)) in segs.iter().zip(tokens) {
             self.reached(g.slot as usize, g.pos0 as usize, rows);
-            out.push(SegResult {
-                seq: g.seq,
-                tokens,
-                logprobs: Vec::new(),
-            });
+            out.push(res);
         }
         t.calls += 1;
         Ok(())
     }
+}
+
+/// The allow-masks of a call's rows (`(logit row, mask)`) to the runtime in one [`Runtime::mask_rows`] call, equal
+/// masks sent once (the verify rows of a request inside a JSON string share one mask).
+pub(crate) fn apply_masks(rt: &mut dyn Runtime, pending: &[(usize, Arc<[u32]>)]) -> Result<(), RuntimeError> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let mut masks: Vec<&[u32]> = Vec::new();
+    let mut rows = Vec::with_capacity(pending.len());
+    for (row, mask) in pending {
+        let at = masks.iter().position(|m| *m == &mask[..]).unwrap_or_else(|| {
+            masks.push(mask);
+            masks.len() - 1
+        });
+        rows.push((*row, at));
+    }
+    rt.mask_rows(&rows, &masks)
 }
 
 impl ModelRuntime for RuntimeAdapter {
@@ -548,15 +686,28 @@ impl ModelRuntime for RuntimeAdapter {
         let t0 = Instant::now();
         self.prepare(plan)?;
         let prep = t0.elapsed();
-        let (verify, plain): (Vec<&Segment>, Vec<&Segment>) = plan
-            .segs
-            .iter()
-            .partition(|g| g.kind == SegKind::Decode && g.width != 1);
+        let mut verify = Vec::new();
+        let mut retry = Vec::new();
+        let mut plain = Vec::new();
+        for g in plan.segs.iter() {
+            if g.kind == SegKind::Decode && g.width != 1 {
+                verify.push(g);
+            } else if g.kind == SegKind::Reuse {
+                retry.push(g);
+            } else {
+                plain.push(g);
+            }
+        }
         let mut out = Vec::with_capacity(plan.segs.len());
         let mut t = CallTimes::default();
         if !verify.is_empty() {
             let r = self.round(&verify, &mut out, &mut t);
             self.drop_failed_call(&r, verify.len());
+            r?;
+        }
+        if !retry.is_empty() {
+            let r = self.retry(&retry, &mut out, &mut t);
+            self.drop_failed_call(&r, retry.len());
             r?;
         }
         if !plain.is_empty() {
@@ -582,6 +733,8 @@ impl ModelRuntime for RuntimeAdapter {
             verify_us = micros(r.verify),
             accept_us = micros(r.accept),
             spec_commit_us = micros(r.commit),
+            mask_computations = out.iter().map(|r| r.masks.count).sum::<u32>(),
+            mask_micros = out.iter().map(|r| r.masks.micros).sum::<u64>(),
             lookup_triggers = r.lookup_triggers,
             lookup_accepted = r.lookup_accepted,
         );

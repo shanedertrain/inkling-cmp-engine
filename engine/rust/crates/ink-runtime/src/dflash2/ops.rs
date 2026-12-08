@@ -50,12 +50,12 @@ fn cfg_smem(grid: [usize; 3], block: usize, smem: usize) -> LaunchCfg {
 }
 
 /// Dynamic shared memory of `s2f::gemm_frag2<MT, true, 2, 8>`.
-pub(super) fn head_gemm_smem(mt: usize) -> usize {
+pub(crate) fn head_gemm_smem(mt: usize) -> usize {
     2 * mt * 8 * XS * 2
 }
 
 /// All `s2f::gemm_frag2<MT, true, 2, 8>` kernel ids (for dynamic smem setup at startup).
-pub(super) fn head_gemm_ids() -> [(KernelId, usize); 8] {
+pub(crate) fn head_gemm_ids() -> [(KernelId, usize); 8] {
     use KernelId as K;
     [
         (K::S2fGemmFrag21True28, 1),
@@ -69,13 +69,13 @@ pub(super) fn head_gemm_ids() -> [(KernelId, usize); 8] {
     ]
 }
 
-pub(super) struct Dev<'a> {
+pub(crate) struct Dev<'a> {
     pub k: &'a Kernels,
     pub st: &'a Stream,
 }
 
 impl Dev<'_> {
-    pub(super) fn quant_rows_i8(
+    pub(crate) fn quant_rows_i8(
         &self,
         w: &DevBuf<Bf16>,
         q: &DevBuf<i8>,
@@ -104,7 +104,7 @@ impl Dev<'_> {
         }
     }
 
-    pub(super) fn permute_frag_i8(&self, w: &DevBuf<i8>, out: &DevBuf<i8>, n: usize, k: usize) -> Result<()> {
+    pub(crate) fn permute_frag_i8(&self, w: &DevBuf<i8>, out: &DevBuf<i8>, n: usize, k: usize) -> Result<()> {
         need(w, n * k, "df2 head permute w")?;
         need(out, n * k, "df2 head permute out")?;
         let th = n * k / 8;
@@ -124,7 +124,7 @@ impl Dev<'_> {
     }
 
     /// W8A16 `s2f::gemm_frag2<MT, true, 2, 8>`: `logits[m, n] = pred_h_f16[m, H] @ head_q8f[n, H]^T * scale[n]`.
-    pub(super) fn head_gemm_i8(
+    pub(crate) fn head_gemm_i8(
         &self,
         w_q8f: &DevBuf<i8>,
         scale: &DevBuf<f32>,
@@ -176,7 +176,7 @@ impl Dev<'_> {
         }
     }
 
-    pub(super) fn rope_table(&self, cos_sin: &DevBuf<Bf16>, max_pos: usize, theta: f32) -> Result<()> {
+    pub(crate) fn rope_table(&self, cos_sin: &DevBuf<Bf16>, max_pos: usize, theta: f32) -> Result<()> {
         need(cos_sin, max_pos * HD, "df2 cos_sin")?;
         let blocks = (max_pos * (HD / 2)).div_ceil(256);
         // SAFETY: cos_sin holds max_pos * HD bf16; each thread writes 2 elements in bounds.
@@ -194,7 +194,7 @@ impl Dev<'_> {
     }
 
     #[expect(clippy::too_many_arguments, reason = "kernel arguments")]
-    pub(super) fn embed_block(
+    pub(crate) fn embed_block(
         &self,
         embed: &DevBuf<Bf16>,
         embed_norm: &DevBuf<Bf16>,
@@ -226,7 +226,7 @@ impl Dev<'_> {
         }
     }
 
-    pub(super) fn rms_norm(
+    pub(crate) fn rms_norm(
         &self,
         x: &DevBuf<Bf16>,
         w: &DevBuf<Bf16>,
@@ -257,7 +257,7 @@ impl Dev<'_> {
         }
     }
 
-    pub(super) fn grouped_conv_in(
+    pub(crate) fn grouped_conv_in(
         &self,
         h: &DevBuf<Bf16>,
         dyn_buf: &DevBuf<Bf16>,
@@ -287,7 +287,7 @@ impl Dev<'_> {
     }
 
     #[expect(clippy::too_many_arguments, reason = "fused conv finish + residual + rmsnorm")]
-    pub(super) fn grouped_conv_out_res_norm(
+    pub(crate) fn grouped_conv_out_res_norm(
         &self,
         sub: &DevBuf<Bf16>,
         dyn_buf: &DevBuf<Bf16>,
@@ -337,7 +337,7 @@ impl Dev<'_> {
     }
 
     #[expect(clippy::too_many_arguments, reason = "kernel arguments")]
-    pub(super) fn kv_norm_rope_store(
+    pub(crate) fn kv_norm_rope_store(
         &self,
         kv: &DevBuf<Bf16>,
         k_norm: &DevBuf<Bf16>,
@@ -378,7 +378,7 @@ impl Dev<'_> {
     }
 
     #[expect(clippy::too_many_arguments, reason = "kernel arguments")]
-    pub(super) fn kv_norm_rope_store_global_e4m3(
+    pub(crate) fn kv_norm_rope_store_global_e4m3(
         &self,
         kv: &DevBuf<Bf16>,
         k_norm: &DevBuf<Bf16>,
@@ -432,7 +432,7 @@ impl Dev<'_> {
     }
 
     #[expect(clippy::too_many_arguments, reason = "kernel arguments")]
-    pub(super) fn qkv_norm_rope_blk(
+    pub(crate) fn qkv_norm_rope_blk(
         &self,
         qkv: &DevBuf<Bf16>,
         q_norm: &DevBuf<Bf16>,
@@ -475,7 +475,7 @@ impl Dev<'_> {
     }
 
     #[expect(clippy::too_many_arguments, reason = "attention split + reduce")]
-    pub(super) fn swa_attn(
+    pub(crate) fn swa_attn(
         &self,
         q_blk: &DevBuf<Bf16>,
         k_blk: &DevBuf<Bf16>,
@@ -535,7 +535,7 @@ impl Dev<'_> {
     }
 
     #[expect(clippy::too_many_arguments, reason = "global E4M3 attention split + reduce")]
-    pub(super) fn global_attn_e4m3(
+    pub(crate) fn global_attn_e4m3(
         &self,
         q_blk: &DevBuf<Bf16>,
         k_blk: &DevBuf<Bf16>,
@@ -608,7 +608,7 @@ impl Dev<'_> {
         }
     }
 
-    pub(super) fn silu_mul(&self, gate_up: &DevBuf<Bf16>, out: &DevBuf<Bf16>, rows: usize) -> Result<()> {
+    pub(crate) fn silu_mul(&self, gate_up: &DevBuf<Bf16>, out: &DevBuf<Bf16>, rows: usize) -> Result<()> {
         need(gate_up, rows * 2 * INTER, "df2 gate_up")?;
         need(out, rows * INTER, "df2 silu_mul out")?;
         // SAFETY: INTER = 6912 = 27 * 256.
@@ -626,7 +626,7 @@ impl Dev<'_> {
     }
 
     #[expect(clippy::too_many_arguments, reason = "two-pass threshold topk16")]
-    pub(super) fn topk16(
+    pub(crate) fn topk16(
         &self,
         logits: &DevBuf<f32>,
         logit_stride: usize,
@@ -698,7 +698,7 @@ impl Dev<'_> {
     }
 
     #[expect(clippy::too_many_arguments, reason = "selector walk arguments")]
-    pub(super) fn selector_walk(
+    pub(crate) fn selector_walk(
         &self,
         cand_ids: &DevBuf<i32>,
         unary: &DevBuf<f32>,

@@ -213,14 +213,19 @@ mod tests {
         }
     }
 
-    /// Without a GPU (desktop container) the driver is absent: the check must report it, not panic.
+    /// Without a GPU (desktop container) the driver is absent, and on a host with the driver but no CUDA toolkit
+    /// (the server outside the build image: the fleet's gate check) cuBLASLt is: the check must report the missing
+    /// library and what it tried, not panic.
     #[test]
     fn startup_checks_never_panic() {
         match startup_checks() {
             Ok(r) => assert!(r.driver_version >= MIN_DRIVER_VERSION && r.symbols > 0),
             Err(CudaError::LibraryNotFound { lib, tried }) => {
-                assert_eq!(lib, "cuda");
-                assert!(tried.iter().any(|t| t == "libcuda.so.1"), "{tried:?}");
+                assert!(lib == "cuda" || lib == "cublasLt", "{lib}");
+                assert!(!tried.is_empty(), "{lib}");
+                if lib == "cuda" {
+                    assert!(tried.iter().any(|t| t == "libcuda.so.1"), "{tried:?}");
+                }
             }
             Err(e) => panic!("unexpected startup error: {e}"),
         }

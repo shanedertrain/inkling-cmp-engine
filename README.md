@@ -25,7 +25,7 @@ Serve Thinking Machines Lab's **[Inkling-2-Mini](https://huggingface.co/thinking
 
 - **Checkpoint:** `thinkingmachines/Inkling-2-Mini` @ `ed40e7da` (native NVFP4 layers 0–19, MXFP8 layers 20–23, `18.98 GB` on GPU; weights mounted read-only and never modified)
 - **API:** OpenAI-compatible `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, `/metrics`; model id `inkling-2-mini`; loopback ports `127.0.0.1:8400..8407`
-- **Engine:** Pure-Rust host stack (`ink-server`, `ink-sched`, `ink-runtime`, `ink-kernels`, `ink-tools`) + embedded byte-reproducible CUDA `sm_80` kernel pack (`kpack 46748cf1c41d`, `393` kernels, `0` new spills)
+- **Engine:** Pure-Rust host stack (`ink-server`, `ink-sched`, `ink-runtime`, `ink-kernels`, `ink-tools`) + embedded byte-reproducible CUDA `sm_80` kernel pack (`kpack fa0ac41a6174`, `403` kernels, `0` new spills)
 - **License:** [Apache License 2.0](LICENSE)
 
 ## Contents
@@ -37,6 +37,7 @@ Serve Thinking Machines Lab's **[Inkling-2-Mini](https://huggingface.co/thinking
 - [Quick start](#quick-start)
 - [`--kv-fp8` (opt-in)](#kv-fp8-opt-in)
 - [`--draft-dflash2` (opt-in)](#draft-dflash2-opt-in)
+- [`--drafter-arch photon` (Target-Anchored PHOTON)](#drafter-arch-photon-target-anchored-photon)
 - [Architecture & key optimizations](#architecture--key-optimizations)
 - [Configuration](#configuration)
 - [Building without Docker](#building-without-docker)
@@ -192,6 +193,17 @@ DFLASH2_DIR="$PWD/Inkling-2-Mini-DFlash2-Global-L13" ./start.sh restart
 - **Paged `262K` E4M3 global KV:** `RustDFlash2` shares the engine's `1,024`-token global page table lazily via `page_gen()` (`COS_SIN_POS = 262,208`), scaling its global split-KV worker grid dynamically with `sm_count` (`GLOBAL_ATTN_SPLITS=128`) and eliminating any `>102.4K` speculation cliff.
 - **Target-tap extractor (`ink-taps`):** Included in `ink-tools` to extract native `[5, 23, 41, 48]` BF16 target features at `~6K tok/s` per GPU for distilling custom lossless drafters.
 
+## `--drafter-arch photon` (Target-Anchored PHOTON)
+
+Clean-room Rust + `sm_80` CUDA extension (`RustPhoton`, `--draft-dflash2 <photon_ckpt> --drafter-arch auto|photon`) to the 5-layer DFlash2 drafter that compresses the drafter's global KV cache by **`8×` (`C = 8`, default) or `16×` (`C = 16`)** while keeping target output **100% bit-exact lossless**.
+
+- **How it works:** Layers `0, 2, 4` remain standard `SWA-2048` BF16 rings (`rope_theta = 10,000`). Layers `1, 3` replace token-level 262K global KV with a **Target-Anchored `1/C`-rate FP8 E4M3 `CoarseDraftKvPool`** (`ChunkPooler` pools every `C` verified target `fc(taps)` hidden states into one coarse latent `Z_g` so compression error never compounds over 262K tokens), paired with an L2-resident **`LocalChunkRingBuffer`** (`LOC_WIN = 64` BF16, holding the uncompressed previous chunk + active tail) and **`R = 4` `ContextConverter`** virtual prefix vectors expanded from `Z_{g-1}`, fused in one exact log2 online-softmax reduction (`9` clean-room `photon::*` kernels in [`engine/kernels/dflash2/photon_kernels.cuh`](engine/kernels/dflash2/photon_kernels.cuh), `0` register spills, CUDA-graphed per batch size).
+- **Why PHOTON-only:** In our architecture ablation comparing PHOTON (`arXiv:2512.20687`) with Recurloop (`arXiv:2612.03907`) `T = 3, K = 2` looped 2-stream cores, PHOTON delivered dramatic KV-memory and draft-latency savings while Recurloop's extra layer passes added `~7 ms` of weight-read overhead per draft step and hurt end-to-end speculative `tok/s`. `main` ships the lean PHOTON-only fast path.
+- **Measured on an 80 GiB CMP 170HX (`112 SMs`, `180 W`, `--lookup 0`, `--gate off`; full breakdown in [`docs/benchmarks/photon-c8-results.md`](docs/benchmarks/photon-c8-results.md)):**
+  - **Lossless parity:** **`0 / 9,600`** greedy token diffs across 20 golden prompts (`8,000` tok) and 4K / 64K / 131K / 261K context depths (`largest_gap 0.0000`). The target model's KV cache is untouched.
+  - **Drafter KV footprint:** At 504 target pages, coarse global KV shrinks from `2.03 GiB` (`3.97 GiB` arena) to **`0.254 GiB`** at `C = 8` (`0.129 GiB` at `C = 16`). At `8×–10×256K`, total drafter arena drops by **`7.18–8.99 GiB`**.
+  - **High-concurrency long-context throughput (`PHOTON C = 8`, 3,200 steps vs full-global `s3_l13_sel_anc`):** **`+1.3%`** at `4×256K` (`562.6` vs `555.4 tok/s`), **`+1.6%`** at `8×256K` (`536.0` vs `527.5`, `2.76×` faster draft), **`+10.5%`** at `10×256K` (`630.1` vs `570.2`, `3.21×` faster draft), **`+2.2%`** at `16×131K` (`904.9` vs `885.2`, `3.09×` faster draft), and **unlocks `12×256K`** (`546.1 tok/s` in `3.78 GiB` drafter arena where full-global OOMs).
+
 ## Architecture & key optimizations
 
 <img src="docs/diagrams/architecture.png" alt="inkling-cmp-engine Architecture: Pure-Rust front end, prefix-aware scheduler, and CUDA sm_80 runtime with DSpark and verbatim lookup speculative decoding" width="100%" />
@@ -223,7 +235,8 @@ Key `ink-server` flags (and `scripts/local.sh` / environment overrides):
 | `--lookup` / `LOOKUP` | `8` | Lossless verbatim n-gram lookup drafts appended to drafter (`0` disables) |
 | `--verify-call-rows` | `1,2,3,4,6,8,10,12,14,16` | Ptok3 confidence-gated verify widths |
 | `--kv-fp8` / `KV_FP8=1` | off (`false`) | Opt-in global E4M3 KV cache (`~1.8×` capacity, lossy) |
-| `--draft-dflash2` / `DFLASH2_DIR` | off | Opt-in DFlash2-Global / Inco AI DFlash2 parallel drafter |
+| `--draft-dflash2` / `DFLASH2_DIR` | off | Opt-in DFlash2-Global / PHOTON / Inco AI DFlash2 parallel drafter |
+| `--drafter-arch` | `auto` | Drafter runtime selector: `auto` (detect from `config.json`), `dflash2`, or `photon` |
 
 ## Building without Docker
 
@@ -268,6 +281,8 @@ This engine stands on the shoulders of many open-source projects, researchers, a
 - **Speculative Decoding Research:**
   - **Leviathan, Kalman, and Matias (2022)** — *Fast Inference from Transformers via Speculative Decoding* ([arXiv:2211.17192](https://arxiv.org/abs/2211.17192)) and **Chen et al. (2023)** — exact lossless rejection + residual sampling used in both our DSpark and DFlash2 Leviathan samplers.
   - **EAGLE / EAGLE-2** ([Li et al., 2024](https://arxiv.org/abs/2406.16858)), **Medusa**, **SpecInfer**, **Sequoia**, and **Prompt Lookup Decoding** — speculative drafting, verbatim n-gram lookup, and confidence-gated verification concepts.
+  - **PHOTON** ([arXiv:2512.20687](https://arxiv.org/abs/2512.20687)) — hierarchical chunked coarse context and `ContextConverter` prefix expansion that inspired our clean-room Target-Anchored PHOTON drafter (`engine/kernels/dflash2/photon_kernels.cuh` and `engine/rust/crates/ink-runtime/src/photon/`, implemented from scratch from the paper equations).
+  - **Recurloop** ([arXiv:2612.03907](https://arxiv.org/abs/2612.03907)) — looped core, Parcae decay, and 2-stream Dynamic Hyper-Connections ideas explored and ablated during drafter architecture scouting.
   - **SqueezeAILab & contributors (`minseo25`)** — [2DSD](https://github.com/SqueezeAILab/2DSD) (2D Speculative Decoding for variable-loop models), evaluated during architecture scouting.
 - **GPU Kernel & Serving References** (full bibliography in [`docs/ampere/SOURCES.md`](docs/ampere/SOURCES.md)):
   - **FlashAttention / FlashAttention-2** ([Dao et al.](https://github.com/Dao-AILab/flash-attention)), **Flash-Decoding** (Stanford CRFM), and **FlashInfer** ([Ye et al.](https://github.com/flashinfer-ai/flashinfer)).

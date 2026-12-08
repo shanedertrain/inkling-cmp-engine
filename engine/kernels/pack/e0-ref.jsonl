@@ -1,4 +1,4 @@
-{"format":"ink-e0-sass/1","source":"pack","cubins":2,"kernels":393}
+{"format":"ink-e0-sass/1","source":"pack","cubins":2,"kernels":403}
 {"cubin":"pack_drafter.cubin","arch":"?","kernel":"_Z11k_copy_colsPK13__nv_bfloat16iiiPS_i","bytes":2432,"sha256":"4cee105275703c6f438f98f9a016eb5a15c90c107bae9a2b8b4840b42ac684e0"}
 {"cubin":"pack_drafter.cubin","arch":"?","kernel":"_Z11k_fill_bf16P13__nv_bfloat16mmf","bytes":2816,"sha256":"cc3ea8562fdf67716996a78a229827ba21e6802e8c793300332a7a2d8ac66e6d"}
 {"cubin":"pack_drafter.cubin","arch":"?","kernel":"_Z11k_fill_e4m3Phmm","bytes":3712,"sha256":"e8c55a93b9d56c0846c0f9c5fed8e06d435ea39ee5ffaca5dcd6ab9a93ebc2e5"}
@@ -92,6 +92,7 @@
 {"cubin":"pack_drafter.cubin","arch":"?","kernel":"_ZN3df237kv_norm_rope_store_global_e4m3_kernelEPK13__nv_bfloat16S2_S2_PKiS4_S4_PhS5_PfS6_iii","bytes":6784,"sha256":"703e46fa526739e60167ae7e38c781d9c1cf4fdf173ac610c32b95e554614e73"}
 {"cubin":"pack_engine.cubin","arch":"?","kernel":"_ZN3ink47_GLOBAL__N__0f761cec_14_pack_engine_cu_58abf99813accept_kernelEPKiS2_iiS2_S2_S2_PiS3_S3_S3_S3_S3_S2_i","bytes":3328,"sha256":"f969c1fc5ebc85607851a96a42732f008c6559f71d79853b619a1c522006c6bb"}
 {"cubin":"pack_engine.cubin","arch":"?","kernel":"_ZN3ink47_GLOBAL__N__0f761cec_14_pack_engine_cu_58abf99816last_feat_kernelEPK13__nv_bfloat16PKiS5_S5_PS1_i","bytes":640,"sha256":"625905175586e0cd1aae731fa8776a55d2109bdc66788952dd4eb0e1b3569a9b"}
+{"cubin":"pack_engine.cubin","arch":"?","kernel":"_ZN3ink47_GLOBAL__N__0f761cec_14_pack_engine_cu_58abf99816mask_rows_kernelEPfiPKjiiPKiS5_","bytes":896,"sha256":"5cb0b112e400204b6d03d5dff0995cce45dd961638520922d5e858904812fb41"}
 {"cubin":"pack_engine.cubin","arch":"?","kernel":"_ZN3ink47_GLOBAL__N__0f761cec_14_pack_engine_cu_58abf99817proj_split_kernelEPK13__nv_bfloat16iiPS1_S4_S4_S4_S4_S4_S4_S4_","bytes":2304,"sha256":"620c414117d2b2fb6e5b36d5467bce53f5986d81021ec868b1d0fe990d878410"}
 {"cubin":"pack_engine.cubin","arch":"?","kernel":"_ZN3ink47_GLOBAL__N__0f761cec_14_pack_engine_cu_58abf99817verify_ids_kernelEPKiS2_Piii","bytes":1024,"sha256":"6a769c3fab8f1f900a326fdf0708ce52e1c190256197140502f8aed63379dfd7"}
 {"cubin":"pack_engine.cubin","arch":"?","kernel":"_ZN3ink47_GLOBAL__N__0f761cec_14_pack_engine_cu_58abf99818argmax_rows_kernelEPKfiiPi","bytes":3072,"sha256":"b145bdfa72bd9799483cd1c002e6c7c70c9139efce2ef5953b69dd94a9278870"}
@@ -392,3 +393,12 @@
 {"cubin":"pack_engine.cubin","arch":"?","kernel":"_ZN5pglue30qkv_post_fused_rows_fp8_kernelEPK13__nv_bfloat16iPKfS4_PKiiiPS0_S7_S7_S7_S7_S7_S2_S2_xN4glue4RowsES6_S4_S4_fPhSA_S6_i","bytes":31616,"sha256":"9287687c31dabf5a3cb931882920cda2f14c52a768236b57e85da24875ec56ab"}
 {"cubin":"pack_engine.cubin","arch":"?","kernel":"_ZN6moedev16moe_build_kernelEPKiPKfiPiS4_S4_PfPN4pmoe4ItemES4_","bytes":11648,"sha256":"348da122eaf51f43623ecaa44ae6c6310228cde5f3ba09c476edf528f789005e"}
 {"cubin":"pack_engine.cubin","arch":"?","kernel":"_ZN6moedev20moe_build_dec_kernelEPKiPKfiPiS4_S4_PfPN4pmoe4ItemES4_","bytes":10752,"sha256":"0fd09263ea3f94c25e7a8d37103c7e59ce99824939ade1c46993f5300b941699"}
+{"cubin":"pack_drafter.cubin","arch":"?","kernel":"_ZN6photon24coarse_rope_table_kernelEP13__nv_bfloat16iif","bytes":8704,"sha256":"32c91ad01fa6dac99b4359aebe2f89f2ef9eb05be820f0faf7eb092a1e9a6769"}
+{"cubin":"pack_drafter.cubin","arch":"?","kernel":"_ZN6photon24conv_kv_norm_rope_kernelEPK13__nv_bfloat16S2_S2_PKiS4_PS0_S5_ii","bytes":2048,"sha256":"c4d714e441c5d2aa09c53e3d7d9ebb12c00fcc401ab5c2179ebec69cbec8d431"}
+{"cubin":"pack_drafter.cubin","arch":"?","kernel":"_ZN6photon24scatter_chunk_ctx_kernelEPK13__nv_bfloat16PKiS4_PS0_ii","bytes":3072,"sha256":"4a14a852e1aab7ca0fcdb4aea4f824441f3ae3a18a511199f65347058d3ac441"}
+{"cubin":"pack_drafter.cubin","arch":"?","kernel":"_ZN6photon25bounded_local_attn_kernelEPK13__nv_bfloat16S2_S2_S2_S2_S2_S2_PKiS4_PS0_PfS6_iiii","bytes":19072,"sha256":"aa66a0d2fd2bf62c8164b4e3ec69ef602a32c45bbfd8802fb3264fd1ec226687"}
+{"cubin":"pack_drafter.cubin","arch":"?","kernel":"_ZN6photon26commit_coarse_chunk_kernelEPK13__nv_bfloat16S2_S2_PKfPS0_ii","bytes":15104,"sha256":"bf336195dd7788d68b8bd5961d37a52f5e0b96da4d96d41584dc36605e56903d"}
+{"cubin":"pack_drafter.cubin","arch":"?","kernel":"_ZN6photon27store_local_chunk_kv_kernelEPK13__nv_bfloat16S2_S2_PKiS4_PS0_S5_i","bytes":1664,"sha256":"74e759b1650341d48fa658dce8366b830ce6de48666da24200004596c67373e7"}
+{"cubin":"pack_drafter.cubin","arch":"?","kernel":"_ZN6photon28prepare_coarse_parent_kernelEPKiS1_PK13__nv_bfloat16S4_PiPS2_ii","bytes":3072,"sha256":"bc54f9e261e51b8a57a80ab183faf161e02b5d1650dcaab7e99d920c42e36ac5"}
+{"cubin":"pack_drafter.cubin","arch":"?","kernel":"_ZN6photon30converter_silu_res_norm_kernelEPK13__nv_bfloat16S2_S2_PS0_i","bytes":8576,"sha256":"0fd4e879f104e6edaea2d4a73b233a6f17b7e6db5bce63a5abf13f25ad787c1e"}
+{"cubin":"pack_drafter.cubin","arch":"?","kernel":"_ZN6photon34merge_coarse_and_local_attn_kernelEPKfS1_S1_S1_P13__nv_bfloat16ii","bytes":6784,"sha256":"9e4ef732c2b43b01fb793a91ed606aaa3989aefff81dbcd16d57cab81f9ec116"}

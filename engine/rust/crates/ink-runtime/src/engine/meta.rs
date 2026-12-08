@@ -6,12 +6,10 @@
 
 use std::fmt;
 
-use ink_model::plan::RING_VISITS;
-
-/// Page-table row stride (262,144 + 2,048 tokens = 258 pages of 1,024).
-pub const KPT: usize = 264;
 /// Segments of at most this many rows use decode attention, longer ones prefill attention.
-pub const MAX_DEC_ROWS: usize = 16;
+pub use ink_model::dims::MAX_DEC_ROWS;
+use ink_model::dims::{DECODE_SHIFT12_CTX, MAX_SESSION_TOKENS};
+use ink_model::plan::{KPT, RING_VISITS};
 /// Tokens per KV page.
 pub const PAGE: usize = 1024;
 /// Sliding window (keys visible to a query: distance < WINDOW).
@@ -267,7 +265,7 @@ pub struct CallMeta {
 pub fn chunk_shift_for(global: bool, ctx: usize) -> u32 {
     if !global {
         7
-    } else if ctx < 98_304 {
+    } else if ctx < DECODE_SHIFT12_CTX {
         10
     } else {
         12
@@ -384,8 +382,9 @@ pub fn build_call(slots: &mut Slots, segs: &[SegReq], lim: &Limits) -> Result<Ca
         require(s.slot < max_slots, "slot")?;
         require(s.m > 0 && s.m <= lim.max_chunk, "segment rows")?;
         require(segs[..i].iter().all(|o| o.slot != s.slot), "one segment per slot")?;
-        let need = (slots.length(s.slot) + s.m).div_ceil(PAGE);
-        require(need <= KPT, "context too long")?;
+        let end = slots.length(s.slot) + s.m;
+        require(end <= MAX_SESSION_TOKENS, "context too long")?;
+        let need = end.div_ceil(PAGE);
         need_pages += need.saturating_sub(slots.pages(s.slot).len());
         t += s.m;
         nlog += s.logits.min(s.m);
@@ -765,6 +764,38 @@ mod tests {
     }
 
     #[test]
+    fn context_too_long_only_above_the_ceiling() {
+        // The page tables carry the ceiling's pages (1,032) without an extra refusal: a session ending at
+        // exactly the model ceiling (1,048,576) builds; one token past it refuses.
+        let mut s = Slots::new(1, MAX_SESSION_TOKENS / 1024);
+        s.advance(0, MAX_SESSION_TOKENS - 1);
+        let m = build_call(
+            &mut s,
+            &[SegReq {
+                slot: 0,
+                m: 1,
+                logits: 1,
+            }],
+            &lim(),
+        )
+        .expect("a session ending at the ceiling builds");
+        assert_eq!(m.t, 1);
+        let mut s = Slots::new(1, MAX_SESSION_TOKENS / 1024);
+        s.advance(0, MAX_SESSION_TOKENS);
+        let err = build_call(
+            &mut s,
+            &[SegReq {
+                slot: 0,
+                m: 1,
+                logits: 0,
+            }],
+            &lim(),
+        )
+        .unwrap_err();
+        assert_eq!(err, MetaError("context too long".into()));
+    }
+
+    #[test]
     fn refused_prefill_items_take_no_page() {
         // the item checks run after the page check passed (review finding): a workspace of one partial refuses a
         // prefill segment whose key range splits in two (10,000 + 100 keys: key blocks [0, 128), [128, 157))
@@ -867,6 +898,48 @@ mod tests {
         );
         assert_eq!((m.dcs_g.clone(), m.dcs_r.clone()), (vec![10, 10], vec![7, 7]));
         assert_eq!(m.pa_segs[1], [3, 200, 0, KPT as i32]);
+    }
+
+    #[test]
+    fn decode_partials_not_refused_at_segment_boundaries() {
+        use ink_cuda::ArenaPlan;
+        use ink_model::plan::{Activations, MemConfig};
+
+        fn assert_shape(cap: usize, slot0_pos: usize, pages: usize, gx_full: usize) {
+            let c = MemConfig::default();
+            let mut p = ArenaPlan::new(usize::MAX);
+            let act = Activations::alloc_with_cap(&mut p, &c, cap).expect("unbounded");
+            let mut slots = Slots::new(8, pages);
+            slots.advance(0, slot0_pos);
+            let segs: Vec<SegReq> = (0..8)
+                .map(|i| SegReq {
+                    slot: i,
+                    m: 16,
+                    logits: 0,
+                })
+                .collect();
+            let m = build_call(&mut slots, &segs, &lim()).expect("build");
+            let n = m.call.iter().filter(|c| c.dec()).count();
+            let r = decode_r(&m.call);
+            let gx = decode_gx(&m.call, true);
+            let gx_r = decode_gx(&m.call, false);
+            assert_eq!(gx, gx_full, "global chunk count at cap {cap}");
+            for (g, label) in [(gx, "full"), (gx_r, "sliding")] {
+                let need = n * 8 * g * 3 * r * 128;
+                assert!(
+                    need <= act.da_opart_floats,
+                    "{label} decode partials refused at cap {cap}: {need} > {}",
+                    act.da_opart_floats
+                );
+            }
+        }
+
+        // The regression: a segment of 16 rows starting just below the 98,304 shift boundary (pos0 98,296),
+        // ending at or above it: gx 97, which the 96-chunk arena had refused.
+        assert_shape(262_144, 98_296, 97 + 7, 97);
+        // ...ending at the configured maximum at 524,288 and 1,048,576.
+        assert_shape(524_288, 524_288 - 16, 512 + 7, 128);
+        assert_shape(1_048_576, 1_048_576 - 16, 1024 + 7, 256);
     }
 
     #[test]

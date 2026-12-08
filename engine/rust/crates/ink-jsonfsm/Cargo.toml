@@ -1,0 +1,19 @@
+[package]
+name = "ink-jsonfsm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+license = "Apache-2.0"
+description = "Token-level JSON / JSON-Schema constrained decoding for inkling-cmp-engine (host side, no CUDA)."
+
+# Zero dependencies on purpose: the crate moves into the engine workspace unchanged and builds in an offline sandbox.
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"

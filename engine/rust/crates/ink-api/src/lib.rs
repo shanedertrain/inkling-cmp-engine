@@ -19,6 +19,7 @@
 mod chat;
 mod completions;
 mod config;
+mod constrain;
 mod error;
 mod frontend;
 mod gen_params;

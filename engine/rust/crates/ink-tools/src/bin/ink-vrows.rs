@@ -225,6 +225,7 @@ fn main() -> Result<()> {
         model_dir: cli.engine.model.clone(),
         fold_bin: cli.fold.clone(),
         dflash2_dir: None,
+        drafter_arch: ink_rt_api::DrafterArch::Auto,
         sessions: 1,
         max_ctx: cli.draft_ctx,
         head: HeadPrecision::Int8,

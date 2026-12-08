@@ -4,10 +4,10 @@
 # Eliminates ad-hoc docker/ssh quoting and strips NGC banner noise before parsing JSONL.
 #
 # Usage:
-#   bench-ab.sh decode  --gpu 0 --a-bin ./build/bin --a-pins ./build/cfg/gemm-algos.json \
+#   bench-ab.sh decode  --gpu 7 --a-bin ./build/bin --a-pins ./build/cfg/gemm-algos.json \
 #                               --b-bin ./build-b/bin --b-pins ./build/cfg/gemm-algos.json \
 #                               [--sessions 4] [--ctx 45000] [--rows 8] [--secs 14] [--pages 230] [--warm 10] [--allow-dirty]
-#   bench-ab.sh prefill --gpu 0 --a-bin ... --a-pins ... --b-bin ... --b-pins ... \
+#   bench-ab.sh prefill --gpu 7 --a-bin ... --a-pins ... --b-bin ... --b-pins ... \
 #                               [--ctx 32768] [--chunk 8192] [--suffix 1600,6000] [--reps 3] [--pages 200] [--allow-dirty]
 #   bench-ab.sh parse   <file.jsonl> [file2.jsonl ...]
 set -euo pipefail

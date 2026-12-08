@@ -135,6 +135,17 @@ impl Tokenizer {
             .is_ok_and(|i| self.added[i].special)
     }
 
+    /// The exact bytes token `id` stands for, not a lossy decode: an added token's content, a vocabulary entry mapped
+    /// back through the byte-level alphabet (GPT-2's byte-to-unicode table), so a token that ends inside a UTF-8
+    /// character keeps its partial bytes. `None` for an unknown id or an entry outside that alphabet.
+    #[must_use]
+    pub fn token_bytes(&self, id: u32) -> Option<Vec<u8>> {
+        if let Ok(i) = self.added.binary_search_by_key(&id, |t| t.id) {
+            return Some(self.added[i].content.as_bytes().to_vec());
+        }
+        self.recognize.id_to_token(id)?.chars().map(byte_of_char).collect()
+    }
+
     /// The added tokens, ordered by id.
     #[must_use]
     pub fn added_tokens(&self) -> &[AddedToken] {
@@ -152,6 +163,18 @@ impl Tokenizer {
     pub fn inner(&self) -> &HfTokenizer {
         &self.recognize
     }
+}
+
+/// The byte a character of the byte-level alphabet stands for: bytes `!`..=`~`, `¡`..=`¬` and `®`..=`ÿ` are their own
+/// character, the other 68 bytes (0..=32, 127..=160, 173, in order) are U+0100 onwards (`bytes_to_unicode`).
+fn byte_of_char(c: char) -> Option<u8> {
+    let printable = |b: u32| matches!(b, 33..=126 | 161..=172 | 174..=255);
+    let code = u32::from(c);
+    if printable(code) {
+        return u8::try_from(code).ok();
+    }
+    let n = usize::try_from(code.checked_sub(256)?).ok()?;
+    (0..=255u8).filter(|&b| !printable(u32::from(b))).nth(n)
 }
 
 const _: () = {

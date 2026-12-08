@@ -2,16 +2,19 @@
 //! The step scheduler: admission, decode rows, one prefill chunk per step, and the KV page accounting.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
 
-use ink_backend::{BackendMetrics, GenRequest, SamplingParams};
+use ink_backend::{BackendMetrics, GenRequest, SLOW_CONSTRAINT, SamplingParams, TokenConstraint};
 
 use crate::config::{Config, PrefillOrder, PrefixReuse};
-use crate::plan::{Finish, SegKind, SegResult, Segment, SeqEvent, StepPlan, Stop};
+use crate::plan::{Finish, RowMasks, SegKind, SegResult, Segment, SeqEvent, StepPlan, Stop};
 use crate::pool::PagePool;
 use crate::runtime::Drafting;
 
 /// Largest session cap: the model's maximum context.
-const MAX_SESSION_CAP: u64 = 1_048_576;
+/// Must equal `ink_model::dims::MAX_SESSION_TOKENS`; pinned by test `ceiling_in_sched_and_model` (ink-server).
+pub const MAX_SESSION_CAP: u64 = 1_048_576;
 
 /// Escalated chunks grow in steps of this many tokens.
 const URGENT_CHUNK_STEP: usize = 64;
@@ -95,6 +98,12 @@ pub struct PromptLimits {
 }
 
 impl PromptLimits {
+    /// The per-session cap of the scheduler after the KV pool narrowing, in tokens.
+    #[must_use]
+    pub fn session_cap(&self) -> u64 {
+        self.session_cap
+    }
+
     /// Whether a prompt of `tokens` tokens can be admitted.
     ///
     /// # Errors
@@ -180,6 +189,9 @@ struct Seq {
     /// Position of the runtime slot's checkpoint (the end of this sequence's last prefill segment that sampled, or
     /// of the one it took over with the slot): the slot can be rolled back there.
     checkpoint: Option<usize>,
+    /// The sequence was served by an exact retry (sampled from the checkpoint's saved row): its decode never
+    /// drafts, so the drafter sees no position at or beyond the resumed length.
+    exact_retry: bool,
     reset_slot_pending: bool,
     st: St,
     admitted_once: bool,
@@ -189,6 +201,14 @@ struct Seq {
     stop_ids: Vec<i32>,
     min_new: usize,
     min_masked: Vec<i32>,
+    /// Constrained decoding: asked for the allowed tokens of every sampling segment, fed every output token.
+    constraint: Option<Box<dyn TokenConstraint>>,
+    /// Mask computations seen for this request (accumulated over segments).
+    mask_count: u32,
+    /// Total time spent in the masks, in microseconds (accumulated over segments).
+    mask_total_micros: u64,
+    /// The slowest single mask computation, in microseconds.
+    mask_max_micros: u64,
 }
 
 impl Seq {
@@ -229,6 +249,37 @@ fn to_u32(x: usize) -> u32 {
 /// Length of the common prefix of `a` and `b`.
 fn common_prefix(a: &[i32], b: &[i32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// Global prefill-attention splits per row tile at a configured maximum session length.
+/// Must equal `ink_model::plan::pa_max_splits_cap`; pinned by test `ceiling_in_sched_and_model` (ink-server).
+/// Duplicated because this crate does not depend on `ink-model`: 16 pieces at 262,144 keys, 24 at 524,288,
+/// 40 at the 1,048,576 ceiling.
+pub fn pa_max_splits_cap(cap: usize) -> usize {
+    let b1 = (cap.max(1) - 1) / 64 + 1;
+    let mut cuts = 1usize;
+    let mut x = 0usize;
+    while x < b1 {
+        if x > 0 {
+            cuts += 1;
+        }
+        x += if x < 8 * 128 {
+            128
+        } else if x < 16 * 128 {
+            256
+        } else {
+            512
+        };
+    }
+    cuts + 1 // the workspace cap is one split over the derived maximum (the plan: 17 at 262,144)
+}
+
+/// The global prefill-attention partials cap the guard applies to a step planned at the configured session cap:
+/// (3 * t_max / 128 + 2) tiles x the derived split cap, the engine's own `pa_ws_bytes_capped` number in partials
+/// (`ink_model::plan::MemConfig::pa_ws_bytes_capped` divided by the per-partial floats). Fallback for a backend that
+/// reports no cap in its reported [`RuntimeCaps`]; pinned to the model crate by `ceiling_in_sched_and_model`.
+pub fn pa_partials_cap_fallback(session_cap_tokens: u64, t_max: usize) -> usize {
+    (3 * t_max / 128 + 2) * pa_max_splits_cap(session_cap_tokens as usize)
 }
 
 /// Prefill-attention global split partials required by a prefill segment of `m` rows starting at `pos0`
@@ -285,6 +336,10 @@ fn release_slot(slot_owner: &mut [Option<u64>], s: &mut Seq) {
 #[derive(Debug)]
 pub struct Scheduler {
     cfg: Config,
+    /// Cap on the step's global prefill-attention partials: the runtime's reported
+    /// [`crate::runtime::RuntimeCaps::pa_partials_cap`], or the [`pa_partials_cap_fallback`] formula for a backend
+    /// that reports none.
+    pa_partials_cap: usize,
     seqs: BTreeMap<u64, Seq>,
     pool: PagePool,
     slot_owner: Vec<Option<u64>>,
@@ -344,8 +399,12 @@ impl Scheduler {
         }
         let pages = u32::try_from(pages).map_err(|_| ConfigError::PoolTooLarge)?;
         let slots = cfg.slots as usize;
+        let pa_partials_cap = cfg
+            .pa_partials_cap
+            .unwrap_or_else(|| pa_partials_cap_fallback(cfg.session_cap_tokens, cfg.t_max as usize));
         Ok(Self {
             cfg,
+            pa_partials_cap,
             seqs: BTreeMap::new(),
             pool: PagePool::new(pages),
             slot_owner: vec![None; slots],
@@ -567,6 +626,7 @@ impl Scheduler {
             slot: None,
             ring_valid: false,
             checkpoint: None,
+            exact_retry: false,
             reset_slot_pending: false,
             st: St::Waiting,
             admitted_once: false,
@@ -576,6 +636,10 @@ impl Scheduler {
             stop_ids: r.stop_token_ids,
             min_new: r.min_new_tokens as usize,
             min_masked: r.min_tokens_masked,
+            constraint: r.constraint,
+            mask_count: 0,
+            mask_total_micros: 0,
+            mask_max_micros: 0,
         };
         self.seqs.insert(s.id, s);
         Ok(())
@@ -683,6 +747,32 @@ impl Scheduler {
         for (&id, q) in &self.seqs {
             if id == s.id || q.salt != s.salt || q.num_computed == 0 || q.st == St::Waiting {
                 continue;
+            }
+            // An exact retry of the parked sequence's prompt: the prompt equals the parked sequence's tokens up to
+            // its checkpoint (the end of its last prompt), which every token of the prompt recovers — the last
+            // prompt token's logit row is saved with the checkpoint and sampled from, so nothing is recomputed.
+            // The whole prompt is cached even though the last token is "always computed" on the plain path: its row
+            // comes from the saved checkpoint row, not from a forward call.
+            //
+            // It is always preferred over a prefill start: it reuses `tokens.len()` tokens, while every other path
+            // below is capped at `limit = tokens.len() - 1` (adoption and sharing by `m.min(limit)`, rollback by
+            // `c <= m`), so no prefill-start path can give at least as many reused tokens. The runtime only reports
+            // exact-retry support once a saved-row start primes the drafter (`saved_row_supported`).
+            if rollback_ok
+                && self.cfg.exact_retry
+                && q.st == St::Parked
+                && q.ring_valid
+                && q.slot.is_some()
+                && let Some(c) = q.checkpoint
+                && c == s.tokens.len()
+                && common_prefix(&q.tokens[..q.num_computed], &s.tokens) >= c
+            {
+                return Reuse {
+                    best: c,
+                    adopt: None,
+                    share: None,
+                    rollback: Some((id, c)),
+                };
             }
             let m = common_prefix(&q.tokens[..q.num_computed], &s.tokens).min(limit);
             // a parked sequence that is a prefix of this prompt is taken over (moved); any other match shares pages
@@ -883,7 +973,14 @@ impl Scheduler {
         ok && self.seqs[&id].st == St::Running
     }
 
-    fn segment(s: &Seq, kind: SegKind, tokens: Vec<i32>, width: usize, samples: bool) -> Segment {
+    fn segment(
+        s: &Seq,
+        kind: SegKind,
+        tokens: Vec<i32>,
+        width: usize,
+        samples: bool,
+        mask_budget: Duration,
+    ) -> Segment {
         Segment {
             seq: s.id,
             slot: to_u32(s.slot.expect("running sequence has a slot")),
@@ -901,6 +998,13 @@ impl Scheduler {
                 min_tokens: to_u32(s.min_new),
                 max_tokens: to_u32(s.max_new),
                 masked: s.min_masked.clone(),
+            },
+            allowed: if samples {
+                s.constraint
+                    .as_ref()
+                    .map(|c| RowMasks(Arc::from(c.boxed_clone()), mask_budget))
+            } else {
+                None
             },
         }
     }
@@ -927,13 +1031,41 @@ impl Scheduler {
         let mut run: Vec<&Seq> = self.seqs.values().filter(|s| s.st == St::Running).collect();
         run.sort_by_key(|s| s.order);
         let run: Vec<u64> = run.iter().map(|s| s.id).collect();
+        // an exact retry: the prompt is fully resident (the slot was rolled back to the checkpoint taken at the end
+        // of its last prompt), its first token is sampled from the saved row without a forward call
+        let retry_ids: Vec<u64> = run
+            .iter()
+            .copied()
+            .filter(|&id| {
+                let s = &self.seqs[&id];
+                self.cfg.exact_retry && s.num_computed == s.tokens.len()
+            })
+            .collect();
+        for &id in &retry_ids {
+            self.seqs
+                .get_mut(&id)
+                .expect("running sequence in the plan")
+                .exact_retry = true;
+        }
+        for &id in &retry_ids {
+            let s = &self.seqs[&id];
+            plan.segs.push(Self::segment(
+                s,
+                SegKind::Reuse,
+                Vec::new(),
+                0,
+                true,
+                Duration::from_secs_f64(self.cfg.mask_ms_hard.max(0.0) / 1000.0),
+            ));
+            self.in_plan.insert(id);
+        }
         let mut rows = 0;
         for &id in &run {
             let s = &self.seqs[&id];
             if s.st != St::Running || s.num_computed != s.tokens.len() - 1 {
                 continue; // preempted by an earlier row, or still prefilling
             }
-            let w = self.width_for(s);
+            let w = if s.exact_retry { 1 } else { self.width_for(s) };
             if rows + w > t_max {
                 break;
             }
@@ -947,7 +1079,14 @@ impl Scheduler {
             }
             let s = &self.seqs[&id];
             let last = *s.tokens.last().expect("prompts are never empty");
-            plan.segs.push(Self::segment(s, SegKind::Decode, vec![last], w, true));
+            plan.segs.push(Self::segment(
+                s,
+                SegKind::Decode,
+                vec![last],
+                w,
+                true,
+                Duration::from_secs_f64(self.cfg.mask_ms_hard.max(0.0) / 1000.0),
+            ));
             self.in_plan.insert(id);
             rows += w;
         }
@@ -982,7 +1121,7 @@ impl Scheduler {
             let short = self.cfg.max_decode_rows as usize;
             let prefill_row_cap =
                 (self.cfg.max_chunk.min(self.cfg.max_prefill_rows) as usize).min(t_max.saturating_sub(rows));
-            let pa_partials_cap = (3 * t_max / 128 + 2) * 18;
+            let pa_guard = self.pa_partials_cap;
             let mut prefill_rows = 0usize;
             let mut prefill_ms = 0.0_f64;
             let mut ms_budget = f64::INFINITY;
@@ -1056,8 +1195,32 @@ impl Scheduler {
                 if c == 0 || rows + prefill_rows + c > t_max {
                     break;
                 }
-                let seg_parts = pa_global_partials(nc, c, short);
-                if prefill_rows > 0 && pa_partials + seg_parts > pa_partials_cap {
+                let mut seg_parts = pa_global_partials(nc, c, short);
+                if prefill_rows == 0 && seg_parts > pa_guard {
+                    // The first segment of a step is not checked by the packed-segment guard: shrink it (fewer rows)
+                    // until it fits the cap the engine enforces, rather than emitting a step the engine refuses.
+                    // The largest fitting `c'` in `[1, c]`: partials grow with `c`, so a binary search finds it.
+                    let mut lo = 1usize;
+                    let mut hi = c;
+                    while lo < hi {
+                        let mid = lo + (hi - lo).div_ceil(2);
+                        if pa_global_partials(nc, mid, short) <= pa_guard {
+                            lo = mid;
+                        } else {
+                            hi = mid - 1;
+                        }
+                    }
+                    c = lo;
+                    seg_parts = pa_global_partials(nc, c, short);
+                    // A non-final segment that short runs as a decode segment (the rule above): skip this sequence
+                    // for this step rather than emit it; the remainder is handled by a later step. Only reachable
+                    // with a cap under the smallest non-decode-class segment's partials, which the engine never
+                    // carries (the guard is one split over the derived maximum and the runtime's workspace holds it).
+                    if rem > c && c <= short {
+                        break;
+                    }
+                }
+                if prefill_rows > 0 && pa_partials + seg_parts > pa_guard {
                     break;
                 }
                 if prefill_rows > 0 {
@@ -1077,7 +1240,14 @@ impl Scheduler {
                 let s = &self.seqs[&id];
                 let chunk = s.tokens[nc..nc + c].to_vec();
                 let samples = nc + c == s.tokens.len();
-                plan.segs.push(Self::segment(s, SegKind::Prefill, chunk, c, samples));
+                plan.segs.push(Self::segment(
+                    s,
+                    SegKind::Prefill,
+                    chunk,
+                    c,
+                    samples,
+                    Duration::from_secs_f64(self.cfg.mask_ms_hard.max(0.0) / 1000.0),
+                ));
                 prefill_rows += c;
                 let cost = self.prefill_cost_ms(c, nc);
                 prefill_ms += cost;
@@ -1141,19 +1311,36 @@ impl Scheduler {
                 continue;
             }
             let r = by_seq.get(&g.seq);
+            if let Some(r) = r {
+                s.mask_count += r.masks.count;
+                s.mask_total_micros += r.masks.micros;
+                s.mask_max_micros = s.mask_max_micros.max(r.masks.max_micros);
+            }
+            // Check the accumulated mask timings before any early return: an over-limit mask fails the request even
+            // when the runtime reports no tokens for the segment.
+            let mask_error = Self::mask_limit_error(&self.cfg, s);
             let mut toks: Vec<i32> = r.map(|r| r.tokens.clone()).unwrap_or_default();
             let width = g.width as usize;
             match g.kind {
+                SegKind::Reuse => {
+                    // the prompt is fully resident; the emitted token comes from the saved row
+                    toks.truncate(usize::from(g.samples));
+                    // the saved row's one-row call is committed; the slot can speculate from its emitted anchor
+                    s.exact_retry = false;
+                }
                 SegKind::Decode => {
                     if toks.is_empty() {
-                        continue; // runtime dropped the row (treated as not run)
+                        if mask_error.is_none() {
+                            continue; // runtime dropped the row (treated as not run)
+                        }
+                    } else {
+                        toks.truncate(width);
+                        toks.truncate(g.stop.keep(&toks));
+                        let n = toks.len();
+                        s.num_computed += n;
+                        self.ctr.spec_draft += (width - 1) as u64;
+                        self.ctr.spec_accepted += (n - 1) as u64;
                     }
-                    toks.truncate(width);
-                    toks.truncate(g.stop.keep(&toks));
-                    let n = toks.len();
-                    s.num_computed += n;
-                    self.ctr.spec_draft += (width - 1) as u64;
-                    self.ctr.spec_accepted += (n - 1) as u64;
                 }
                 SegKind::Prefill => {
                     s.num_computed += width;
@@ -1167,9 +1354,13 @@ impl Scheduler {
             s.reset_slot_pending = false;
             s.ring_valid = true;
             s.last_use_ms = now_ms;
-            if toks.is_empty() {
+            if toks.is_empty() && mask_error.is_none() {
                 continue;
             }
+            let rejected = s.constraint.as_mut().and_then(|c| {
+                toks.iter()
+                    .find_map(|&t| c.advance(u32::try_from(t).unwrap_or(u32::MAX)).err())
+            });
             s.tokens.extend_from_slice(&toks);
             s.generated += toks.len();
             self.ctr.generation_tokens += toks.len() as u64;
@@ -1181,7 +1372,11 @@ impl Scheduler {
             };
             let cap = s.tokens.len() as u64 >= self.cfg.session_cap_tokens;
             let stopped = toks.last().is_some_and(|&t| g.stop.stops_at(t, s.generated));
-            let finish = if cap {
+            let finish = if let Some(e) = rejected {
+                Some(Finish::Error(format!("constrained decoding: {e}")))
+            } else if let Some(e) = mask_error {
+                Some(Finish::Error(e))
+            } else if cap {
                 Some(Finish::SessionCap)
             } else if s.generated >= s.max_new || stopped {
                 Some(Finish::Done)
@@ -1195,11 +1390,51 @@ impl Scheduler {
                 num_cached_tokens,
                 finish: finish.clone(),
             });
-            if finish.is_some() {
-                self.park_or_free(g.seq, self.cfg.park_on_finish, now_ms);
+            if let Some(f) = &finish {
+                Self::log_mask_end(s);
+                let park = self.cfg.park_on_finish && !matches!(f, Finish::Error(_));
+                self.park_or_free(g.seq, park, now_ms);
             }
         }
         events
+    }
+
+    /// One info line for a constrained request that is about to end: its mask count, mean and max.
+    fn log_mask_end(s: &Seq) {
+        if s.constraint.is_some() {
+            let mean_ms = s.mask_total_micros as f64 / 1000.0 / f64::from(s.mask_count.max(1));
+            tracing::info!(
+                seq = s.id,
+                mask_count = s.mask_count,
+                mean_ms = format!("{mean_ms:.1}"),
+                max_ms = format!("{:.1}", s.mask_max_micros as f64 / 1000.0),
+                "constrained request ended"
+            );
+        }
+    }
+
+    /// The constrained-decoding limit that `s`'s accumulated mask timings break, if any: the hard limit on a
+    /// single mask computation, then the mean limit once at least `mask_budget_min_masks` computations are seen.
+    fn mask_limit_error(cfg: &Config, s: &Seq) -> Option<String> {
+        if s.constraint.is_none() || s.mask_count == 0 {
+            return None;
+        }
+        let mean_ms = s.mask_total_micros as f64 / 1000.0 / f64::from(s.mask_count);
+        if cfg.mask_ms_hard > 0.0 && s.mask_max_micros as f64 / 1000.0 > cfg.mask_ms_hard {
+            return Some(format!(
+                "{SLOW_CONSTRAINT} (mean {mean_ms:.1} ms over {} masks, max {:.1} ms, limit {:.1} ms)",
+                s.mask_count,
+                s.mask_max_micros as f64 / 1000.0,
+                cfg.mask_ms_hard
+            ));
+        }
+        if cfg.mask_ms_mean > 0.0 && s.mask_count >= cfg.mask_budget_min_masks && mean_ms > cfg.mask_ms_mean {
+            return Some(format!(
+                "{SLOW_CONSTRAINT} (mean {mean_ms:.1} ms over {} masks, limit {:.1} ms)",
+                s.mask_count, cfg.mask_ms_mean
+            ));
+        }
+        None
     }
 
     fn end(&mut self, id: u64, park: bool, now_ms: f64) {
@@ -1207,6 +1442,7 @@ impl Scheduler {
         if s.st == St::Parked {
             return;
         }
+        Self::log_mask_end(s);
         self.park_or_free(id, park, now_ms);
         self.pending_events.push(SeqEvent::finished(id, Finish::Done));
     }
@@ -1256,14 +1492,18 @@ impl Scheduler {
                 return fail(format!("seq {id}: segment pages differ from the sequence's"));
             }
             let (pos0, end) = (g.pos0 as usize, g.pos0 as usize + g.width as usize);
-            if g.width == 0 || s.pages.len() < ceil_div(end, pg) {
-                return fail(format!("seq {id}: pages do not cover rows {pos0}..{end}"));
-            }
-            if let Some(&p) = s.pages[pos0 / pg..ceil_div(end, pg)]
-                .iter()
-                .find(|&&p| self.pool.refcount(p) != 1)
-            {
-                return fail(format!("seq {id} writes shared page {p}"));
+            if g.width == 0 {
+                // an exact-retry segment writes no rows: it has no pages to cover or shares to check
+            } else {
+                if s.pages.len() < ceil_div(end, pg) {
+                    return fail(format!("seq {id}: pages do not cover rows {pos0}..{end}"));
+                }
+                if let Some(&p) = s.pages[pos0 / pg..ceil_div(end, pg)]
+                    .iter()
+                    .find(|&&p| self.pool.refcount(p) != 1)
+                {
+                    return fail(format!("seq {id} writes shared page {p}"));
+                }
             }
             rows += g.width as usize;
         }

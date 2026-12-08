@@ -66,6 +66,10 @@ pub struct EngineConfig {
     pub graph_mem: u64,
     /// Store global-layer K/V cache in FP8 E4M3 (lossy; halves global KV VRAM and bandwidth; SWA rings stay bf16).
     pub kv_fp8: bool,
+    /// The configured maximum session length (the effective `--max-model-len` / session cap): the page-table stride
+    /// and every page-table, decode-partials and prefill-attention cap of the built plan grow with it, never with
+    /// the compile-time ceiling. 0 takes the default (262,144).
+    pub max_session_tokens: u32,
 }
 
 /// Whether decode-only calls run as captured CUDA graphs.
@@ -92,6 +96,7 @@ impl Default for EngineConfig {
             graphs: Graphs::On,
             graph_mem: DEFAULT_GRAPH_MEM,
             kv_fp8: false,
+            max_session_tokens: 262_144,
         }
     }
 }
@@ -347,6 +352,18 @@ pub struct AcceptBufs {
     pub cfeats: DevBuf,
 }
 
+/// Drafter architecture selector (`--drafter-arch`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DrafterArch {
+    /// Detect from the checkpoint directory (`config.json` `drafter_arch`), falling back to stock DFlash2 / DSpark.
+    #[default]
+    Auto,
+    /// Standard 5-layer DFlash2 / DFlash2-Global (`RustDFlash2`).
+    DFlash2,
+    /// Target-Anchored PHOTON 5-layer DFlash2 (`RustPhoton`, configurable `chunk_size` C=8/16).
+    Photon,
+}
+
 /// The drafter's construction parameters (`ink::DraftRT`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraftConfig {
@@ -354,9 +371,11 @@ pub struct DraftConfig {
     pub model_dir: PathBuf,
     /// Folded drafter weights (DSpark).
     pub fold_bin: PathBuf,
-    /// Optional DFlash2 checkpoint directory (`model.safetensors`); when set, creates the DFlash2 drafter instead of
-    /// DSpark (`--runtime rust` only).
+    /// Optional DFlash2 / PHOTON checkpoint directory (`model.safetensors`); when set, creates the DFlash2 or
+    /// PHOTON drafter instead of DSpark (`--runtime rust` only).
     pub dflash2_dir: Option<PathBuf>,
+    /// Drafter architecture override (`--drafter-arch`).
+    pub drafter_arch: DrafterArch,
     /// Sessions; drafter rows are engine slots `0..sessions`.
     pub sessions: u32,
     /// Positions per session.
@@ -674,6 +693,12 @@ pub trait SpecRuntime {
 pub trait Runtime {
     /// Implementation, version and commit of this runtime, for records.
     fn identity(&self) -> Source;
+    /// The prefill-attention workspace cap in split partials, as the runtime checks it (`engine::meta`'s
+    /// `parts.max(1) <= lim.pa_partials_cap`). `None`: the runtime does not report one (a model without a
+    /// prefill-attention workspace).
+    fn pa_partials_cap(&self) -> Option<usize> {
+        None
+    }
     /// Empties a slot.
     ///
     /// # Errors
@@ -732,6 +757,37 @@ pub trait Runtime {
         Err(RuntimeError::request(
             "this runtime cannot mask logit rows on the device (min_tokens needs the Rust runtime)",
         ))
+    }
+    /// Keeps only the allowed tokens of logit row `row` of the last forward call: every token `v` whose bit is clear
+    /// in `allowed` (bit `v % 32` of word `v / 32`; ids at or beyond `32 * allowed.len()` count as clear) gets -inf,
+    /// on the device, before the row is read (logprob copy, argmax, sampler): constrained decoding (JSON schema).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] for a row beyond the last call's logit rows, a device failure, or a runtime without
+    /// device masking (the default).
+    fn mask_allowed(&mut self, row: usize, allowed: &[u32]) -> Result<(), RuntimeError> {
+        let _ = (row, allowed);
+        Err(RuntimeError::request(
+            "this runtime cannot apply a token allow-mask (constrained decoding needs the Rust runtime)",
+        ))
+    }
+    /// [`Runtime::mask_allowed`] for several rows of the last forward call at once: logit row `rows[i].0` keeps only
+    /// the tokens allowed by `masks[rows[i].1]` (each mask as in `mask_allowed`). One device round trip for the whole
+    /// list where the runtime can (a constrained request's verify rows share a few masks); the default applies them
+    /// one by one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Runtime::mask_allowed`], and for a mask index outside `masks`.
+    fn mask_rows(&mut self, rows: &[(usize, usize)], masks: &[&[u32]]) -> Result<(), RuntimeError> {
+        for &(row, m) in rows {
+            let mask = masks
+                .get(m)
+                .ok_or_else(|| RuntimeError::request(format!("allow-mask {m} of {} requested", masks.len())))?;
+            self.mask_allowed(row, mask)?;
+        }
+        Ok(())
     }
     /// Whether [`Runtime::sample_host`] is available.
     fn samples_on_device(&self) -> bool {
@@ -941,6 +997,42 @@ pub trait SlotCheckpoints {
     ///
     /// Returns [`RuntimeError`] when the slot has no checkpoint at `pos`, or the device copy fails.
     fn rollback(&mut self, slot: usize, pos: usize) -> Result<(), RuntimeError>;
+    /// Whether [`SlotCheckpoints::save_token_row`] works on this runtime.
+    ///
+    /// Default: no (the row is not kept; the slot's saved-row machinery is unavailable).
+    fn saved_row_supported(&self) -> bool {
+        false
+    }
+    /// Saves `row` of the last (committed) forward call as the slot's saved token row: the logits row of the last
+    /// prompt token of the prompt that sampled, one `LOGIT_ROW`-float row per slot, for an exact retry of the parked
+    /// sequence to sample its first token from. Also keeps that row's target features (one DSpark feature row
+    /// per slot), so a saved-row start can re-stage them for the drafter. Invalidated together with the checkpoint
+    /// (a new checkpoint replaces it, a reset removes it); a [`SlotCheckpoints::rollback`] keeps it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the slot does not exist, the call is not committed, the row is not in the last
+    /// call, or the copy fails.
+    fn save_token_row(&mut self, slot: usize, row: usize) -> Result<(), RuntimeError> {
+        let _ = (slot, row);
+        Err(RuntimeError::request(
+            "this runtime does not save the token row".to_owned(),
+        ))
+    }
+    /// Makes the slot's saved token row the last (uncommitted) one-row forward call of the runtime: one logit row
+    /// and the saved target features (row 0 of the feature buffer), ready for the normal sampling flow (masks, the
+    /// logprob copy, device sampling), with the slot at its checkpoint's position. The checkpoint and the saved row
+    /// stay.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the slot has no saved row (or the copy fails).
+    fn use_saved_row(&mut self, slot: usize) -> Result<(), RuntimeError> {
+        let _ = slot;
+        Err(RuntimeError::request(
+            "this runtime cannot sample from a saved row".to_owned(),
+        ))
+    }
 }
 
 /// The drafter: proposes [`DRAFTS`] tokens per session that the target verifies (`ink::DraftRT`).

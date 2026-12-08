@@ -15,6 +15,7 @@ mod draft;
 mod engine;
 mod error;
 pub mod lookup;
+mod photon;
 pub mod sampler;
 mod spec;
 
@@ -22,3 +23,4 @@ pub use adapter::RuntimeAdapter;
 pub use dflash2::RustDFlash2;
 pub use draft::{DraftTap, RustDrafter};
 pub use engine::{Engine, planned_shapes};
+pub use photon::RustPhoton;

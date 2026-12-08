@@ -3,7 +3,7 @@
 // Copyright contributors to the vLLM project; config B overlay Hiutaky/vllm @ 6e9d1cce).
 //! Sampling, stop and stream options common to both endpoints (`parse_gen` of the C++ port).
 
-use ink_backend::SamplingParams;
+use ink_backend::{SamplingParams, TokenConstraint};
 use ink_text::StopParams;
 use ink_text::pyjson::truthy;
 use serde_json::Value;
@@ -21,6 +21,9 @@ pub(crate) struct GenParams {
     pub return_token_ids: bool,
     pub cache_salt: String,
     pub session: String,
+    pub priority: i32,
+    /// `response_format` JSON and strict tools (chat): the allow-masks of the content and of tool-call bodies.
+    pub constraint: Option<Box<dyn TokenConstraint>>,
 }
 
 /// The value of `key` unless it is absent or null.
@@ -213,5 +216,7 @@ pub(crate) fn parse_gen(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned(),
+        priority: 0,
+        constraint: None,
     })
 }

@@ -174,12 +174,18 @@ async fn generate(app: App, endpoint: Endpoint, headers: HeaderMap, body: Bytes)
     if !app.fe.healthy() {
         return error_reply(&ApiError::unavailable());
     }
+    let priority = headers
+        .get("x-ink-priority")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .map_or(0, |p| p.clamp(-100, 100));
     let meta = RequestMeta {
         session_header: headers
             .get("x-session-id")
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default()
             .to_owned(),
+        priority,
     };
     let fe = Arc::clone(&app.fe);
     let prepared = match tokio::task::spawn_blocking(move || prepare(&fe, endpoint, &body, &meta)).await {

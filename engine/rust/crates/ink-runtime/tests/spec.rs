@@ -16,11 +16,11 @@ use ink_backend::{GenRequest, SamplingParams};
 use ink_record::Source;
 use ink_rt_api::{
     AcceptBufs, DRAFTS, DevBuf, DevSeg, DeviceSampling, DraftConfig, Drafter, Dump, EngineConfig, FEAT_ROW_BYTES, Glue,
-    Graphs, HeadPrecision, KvPrecision, LOGIT_ROW, Runtime, RuntimeError, RuntimeStats, SegIn, SpecRuntime, TapFn,
-    VerifyWidth,
+    Graphs, HeadPrecision, KvPrecision, LOGIT_ROW, Runtime, RuntimeError, RuntimeStats, SegIn, SlotCheckpoints,
+    SpecRuntime, TapFn, VerifyWidth,
 };
 use ink_runtime::RuntimeAdapter;
-use ink_sched::{Config, Drafting, ModelRuntime, PrefixReuse, Scheduler};
+use ink_sched::{Config, Drafting, ModelRuntime, PrefixReuse, Scheduler, SegKind};
 
 /// i32 words of one feature row; the fake uses the first three: slot, position, input token.
 const FEAT_WORDS: usize = FEAT_ROW_BYTES / 4;
@@ -67,6 +67,8 @@ struct DraftLog {
     sound: Vec<bool>,
     drafts: usize,
     rows_committed: usize,
+    /// Every position committed to the drafter, in call order.
+    positions: Vec<usize>,
 }
 
 struct FakeDrafter {
@@ -108,6 +110,7 @@ impl Drafter for FakeDrafter {
                     s[i], p[i]
                 ));
             }
+            log.positions.push(at);
             self.kv[q].insert(at, Some(row[2]));
         }
         log.rows_committed += n;
@@ -192,6 +195,12 @@ struct EngineLog {
     /// Rows per forward call and whether its ids came from the device.
     calls: Vec<(usize, bool)>,
     rounds: usize,
+    /// `mask_allowed` calls during the round: (absolute row, allowed words), in call order.
+    masks: Vec<(usize, Vec<u32>)>,
+    /// Every row of the last forward call.
+    rows: Vec<Row>,
+    /// Slots of the rows of every device-ids call in order.
+    dev_slots: Vec<Vec<i32>>,
 }
 
 struct FakeSpecEngine {
@@ -206,6 +215,10 @@ struct FakeSpecEngine {
     rows: Vec<Row>,
     has_drafter: bool,
     perfect_drafter: bool,
+    /// Per slot the checkpoint position, when the engine has slot checkpoints.
+    ckpt: Option<Vec<Option<usize>>>,
+    /// Per slot the saved token row (the checkpoint's last prompt row).
+    saved: Vec<Option<(i32, i32, i32)>>,
 }
 
 impl FakeSpecEngine {
@@ -221,7 +234,14 @@ impl FakeSpecEngine {
             rows: Vec::new(),
             has_drafter: false,
             perfect_drafter: false,
+            ckpt: None,
+            saved: vec![None; slots],
         }
+    }
+
+    fn with_checkpoints(mut self) -> Self {
+        self.ckpt = Some(vec![None; self.lengths.len()]);
+        self
     }
 
     fn run(&mut self, segs: &[(usize, Vec<i32>, usize)], dev_ids: bool) -> Result<usize, RuntimeError> {
@@ -247,6 +267,13 @@ impl FakeSpecEngine {
             }
         }
         self.log.borrow_mut().calls.push((self.rows.len(), dev_ids));
+        if dev_ids {
+            self.log
+                .borrow_mut()
+                .dev_slots
+                .push(self.rows.iter().map(|r| r.0).collect());
+        }
+        self.log.borrow_mut().rows = self.rows.clone();
         Ok(segs.iter().map(|s| s.2).sum())
     }
 
@@ -273,6 +300,10 @@ impl Runtime for FakeSpecEngine {
     fn reset_slot(&mut self, slot: usize) -> Result<(), RuntimeError> {
         self.lengths[slot] = 0;
         self.free_pages += std::mem::take(&mut self.pages[slot]);
+        if let Some(c) = &mut self.ckpt {
+            c[slot] = None;
+        }
+        self.saved[slot] = None;
         Ok(())
     }
     fn length(&self, slot: usize) -> Result<usize, RuntimeError> {
@@ -315,6 +346,13 @@ impl Runtime for FakeSpecEngine {
     fn sample_host(&mut self, _: &[DeviceSampling], rows: usize, out: &mut Vec<i32>) -> Result<(), RuntimeError> {
         self.argmax_host(rows, out)
     }
+    fn mask_allowed(&mut self, row: usize, allowed: &[u32]) -> Result<(), RuntimeError> {
+        if row >= self.rows.len() {
+            return Err(err(format!("mask row {row} past the call")));
+        }
+        self.log.borrow_mut().masks.push((row, allowed.to_vec()));
+        Ok(())
+    }
     fn set_graphs(&mut self, _: Graphs) -> Result<(), RuntimeError> {
         Ok(())
     }
@@ -335,6 +373,61 @@ impl Runtime for FakeSpecEngine {
     }
     fn spec(&mut self) -> Option<&mut dyn SpecRuntime> {
         Some(self)
+    }
+    fn checkpoints(&mut self) -> Option<&mut dyn SlotCheckpoints> {
+        if self.ckpt.is_some() { Some(self) } else { None }
+    }
+}
+
+impl SlotCheckpoints for FakeSpecEngine {
+    fn checkpoint(&mut self, slot: usize) -> Result<(), RuntimeError> {
+        let len = self.lengths[slot];
+        assert!(len > 0, "checkpoint of an empty slot");
+        self.ckpt.as_mut().expect("checkpoints")[slot] = Some(len);
+        self.saved[slot] = None;
+        Ok(())
+    }
+    fn checkpoint_pos(&self, slot: usize) -> Option<usize> {
+        self.ckpt.as_ref().and_then(|c| c[slot])
+    }
+    fn saved_row_supported(&self) -> bool {
+        true
+    }
+    fn save_token_row(&mut self, slot: usize, row: usize) -> Result<(), RuntimeError> {
+        let mut k = 0;
+        let mut real = None;
+        for &(_, r0, m, l) in &self.segs {
+            for j in 0..l {
+                if k == row {
+                    real = Some(r0 + m - l + j);
+                }
+                k += 1;
+            }
+        }
+        let Some(real) = real else {
+            return Err(err(format!("row {row} outside the last call")));
+        };
+        let &(s, p, t) = &self.rows[real];
+        self.saved[slot] = Some((s, p, t));
+        Ok(())
+    }
+    fn use_saved_row(&mut self, slot: usize) -> Result<(), RuntimeError> {
+        let Some((s, p, t)) = self.saved[slot] else {
+            return Err(err(format!("slot {slot} has no saved row")));
+        };
+        self.rows = vec![(s, p, t)];
+        self.segs = vec![(slot, 0, 1, 1)];
+        Ok(())
+    }
+    fn rollback(&mut self, slot: usize, pos: usize) -> Result<(), RuntimeError> {
+        if self.checkpoint_pos(slot) != Some(pos) || pos > self.lengths[slot] {
+            return Err(err(format!("slot {slot}: no checkpoint at {pos}")));
+        }
+        self.lengths[slot] = pos;
+        let keep = pos.div_ceil(1024).min(self.pages[slot]);
+        self.free_pages += self.pages[slot] - keep;
+        self.pages[slot] = keep;
+        Ok(())
     }
 }
 
@@ -482,6 +575,7 @@ fn draft_config(ctx: u32) -> DraftConfig {
         model_dir: PathBuf::from("/model"),
         fold_bin: PathBuf::from("/fold.bin"),
         dflash2_dir: None,
+        drafter_arch: ink_rt_api::DrafterArch::Auto,
         sessions: SLOTS,
         max_ctx: ctx,
         head: HeadPrecision::Int8,
@@ -530,6 +624,11 @@ fn sched_for(a: &RuntimeAdapter) -> Scheduler {
         Drafting::Fixed { k, .. } => k,
         _ => 0,
     };
+    let prefix_reuse = if c.slot_rollback {
+        PrefixReuse::SlotRollback
+    } else {
+        PrefixReuse::ExactResume
+    };
     Scheduler::new(Config {
         slots: c.max_slots,
         max_running: 4,
@@ -539,7 +638,8 @@ fn sched_for(a: &RuntimeAdapter) -> Scheduler {
         session_cap_tokens: u64::from(PAGES) * 1024,
         drafting: c.drafter,
         trim_parked_pages: false,
-        prefix_reuse: PrefixReuse::ExactResume,
+        prefix_reuse,
+        exact_retry: c.exact_retry,
         ..Config::default()
     })
     .expect("config")
@@ -773,4 +873,422 @@ fn lookup_extends_verify_to_sixteen_rows_and_preserves_greedy_output() {
         "{:?}",
         logs.0.borrow().violations
     );
+}
+
+/// A constrained request speculates: its verify rows are masked along the slot's drafts (row 0 with `allowed()`,
+/// row `j` with the mask after feeding the drafts before it), the unconstrained segment's rows are untouched, and a
+/// draft the constraint refuses ends the masked rows there. The mask depends on how many tokens it was fed, so a
+/// wrong row-to-draft alignment fails the test. The constrained segment's result reports its mask computations and
+/// microseconds; the unconstrained segment's reports zeros.
+#[test]
+fn constrained_round_masks_rows_along_the_drafts() {
+    use std::sync::{Arc, Mutex};
+
+    use ink_backend::{TokenConstraint, masks_along};
+
+    /// The mask depends on how many tokens it was fed (bit `seen % 32` of word 0) and refuses once the shared feed
+    /// budget is out. Clones share the budget and the seen counter.
+    #[derive(Clone, Debug)]
+    struct Counted {
+        seen: Arc<Mutex<usize>>,
+        budget: Arc<Mutex<usize>>,
+    }
+    impl TokenConstraint for Counted {
+        fn allowed(&self) -> Option<Arc<[u32]>> {
+            let n = *self.seen.lock().expect("lock");
+            Some(vec![1u32 << (n % 32)].into())
+        }
+        fn advance(&mut self, token: u32) -> Result<(), String> {
+            let mut budget = self.budget.lock().expect("lock");
+            if *budget == 0 {
+                return Err(format!("token {token} refused"));
+            }
+            *budget -= 1;
+            *self.seen.lock().expect("lock") += 1;
+            Ok(())
+        }
+        fn boxed_clone(&self) -> Box<dyn TokenConstraint> {
+            Box::new(self.clone())
+        }
+    }
+
+    let (mut a, (_, engine_log)) = spec_adapter(16_384);
+    let mut s = sched_for(&a);
+    let seen = Arc::new(Mutex::new(0usize));
+    // Unlimited while the requests prefills and decodes up to the target round; the target below sets the refusal
+    // budget, so the earlier commits feed the constraint without ending the request.
+    let budget = Arc::new(Mutex::new(usize::MAX));
+    let constrained = GenRequest {
+        constraint: Some(Box::new(Counted {
+            seen: Arc::clone(&seen),
+            budget: Arc::clone(&budget),
+        })),
+        ..request(1, prompt(1, 200), 60, 0.0)
+    };
+    let unconstrained = request(2, prompt(2, 200), 60, 0.0);
+    s.add(constrained, 0.0).expect("add");
+    s.add(unconstrained, 0.0).expect("add");
+    let mut step = 0_u32;
+    let mut done = false;
+    while !done {
+        let p = s.plan(f64::from(step));
+        assert!(!p.is_empty(), "an empty plan with two live requests");
+        let target = p.segs.len() == 2 && p.segs.iter().all(|g| g.kind == SegKind::Decode && g.width == 8);
+        if target {
+            // the constrained request's segment is first in call order (arrival order, equal widths)
+            assert_eq!(p.segs[0].seq, 1);
+            assert!(p.segs[0].allowed.is_some());
+            assert!(p.segs[1].allowed.is_none());
+            // refusal after 3 feeds of the round's drafts; the state at plan time is read from the shared counter
+            let k = *seen.lock().expect("lock");
+            *budget.lock().expect("lock") = 3;
+            engine_log.borrow_mut().masks.clear();
+            engine_log.borrow_mut().rows.clear();
+            let r = a.step(&p).expect("step");
+            let constrained_r = r.iter().find(|r| r.seq == 1).expect("the constrained result");
+            let unconstrained_r = r.iter().find(|r| r.seq == 2).expect("the unconstrained result");
+            assert!(constrained_r.masks.count >= 1, "{constrained_r:?}");
+            assert!(constrained_r.masks.micros > 0, "{constrained_r:?}");
+            assert!(constrained_r.masks.max_micros >= constrained_r.masks.micros);
+            assert_eq!(unconstrained_r.masks, Default::default());
+            let recorded = engine_log.borrow().masks.clone();
+            let rows = engine_log.borrow().rows.clone();
+            assert_eq!(rows.len(), 16, "two 8-row verify segments");
+            // the drafts of the constrained slot, in the order the verify rows use them
+            let drafts: Vec<u32> = rows[1..8]
+                .iter()
+                .map(|&(_, _, t)| u32::try_from(t).expect("id"))
+                .collect();
+            // the masks along those drafts, from a fresh instance in the plan time state
+            let fresh = Counted {
+                seen: Arc::new(Mutex::new(k)),
+                budget: Arc::new(Mutex::new(3)),
+            };
+            let expected = masks_along(&fresh, &drafts, std::time::Duration::ZERO);
+            // a refused draft ends the masked rows: fewer masks than rows
+            assert_eq!(expected.len(), 4, "entries 0..=3, the 4th draft refused");
+            assert!(expected.len() < 1 + drafts.len(), "{:?}", expected);
+            assert_eq!(recorded.len(), expected.len(), "mask_allowed per masked row");
+            for (i, ((row, mask), e)) in recorded.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(*row, i, "row {i}, in row order and in the constrained segment's range");
+                let e = e.as_ref().expect("a mask");
+                assert_eq!(&mask[..], &e[..]);
+            }
+            assert!(
+                recorded.iter().all(|(row, _)| *row < 8),
+                "no row of the unconstrained segment was masked"
+            );
+            done = true;
+        } else {
+            let results = a.step(&p).expect("step");
+            s.commit(&p, &results, f64::from(step));
+        }
+        step += 1;
+        assert!(step < 100, "no progress");
+    }
+}
+
+/// A non-speculating adapter over the same fake model: the reference stream of a speculating run.
+fn plain_adapter() -> (RuntimeAdapter, Logs) {
+    let logs: Logs = (Rc::default(), Rc::default());
+    let rt = FakeSpecEngine::new(SLOTS as usize, PAGES as usize, Rc::clone(&logs.0), Rc::clone(&logs.1));
+    let a = RuntimeAdapter::new(Box::new(rt), &engine_config());
+    (a, logs)
+}
+
+fn sched_plain(a: &RuntimeAdapter) -> Scheduler {
+    let c = a.caps();
+    Scheduler::new(Config {
+        slots: c.max_slots,
+        max_running: 4,
+        max_decode_rows: c.max_decode_rows,
+        spec_k: 0,
+        pool_tokens: u64::from(PAGES) * 1024,
+        session_cap_tokens: u64::from(PAGES) * 1024,
+        drafting: Drafting::None,
+        trim_parked_pages: false,
+        prefix_reuse: PrefixReuse::ExactResume,
+        ..Config::default()
+    })
+    .expect("config")
+}
+
+/// A session whose rows pass the drafter's `max_ctx` decodes one row per step, the same tokens as a non-speculating
+/// run, while the sessions below the positions in the same step still speculate.
+#[test]
+fn sessions_past_the_drafter_positions_decode_plain_and_speculate_alike() {
+    const CTX: u32 = 2048;
+    let below = 2040; // rows fit the drafter's positions one round at a time
+    let above = 2048 + 64;
+    let reqs = || {
+        vec![
+            (0, request(0, prompt(0, below), 40, 0.0)),
+            (0, request(1, prompt(1, above), 40, 0.0)),
+        ]
+    };
+    let (mut a, (draft_log, engine_log)) = spec_adapter(CTX);
+    let mut s = sched_for(&a);
+    let out = serve(&mut a, &mut s, reqs());
+    let (mut b, _) = plain_adapter();
+    let mut t = sched_plain(&b);
+    let out2 = serve(&mut b, &mut t, reqs());
+    assert_eq!(out, out2, "identical output to a non-speculating run");
+    assert_eq!(out[&0], chain(&prompt(0, below), 40));
+    assert_eq!(out[&1], chain(&prompt(1, above), 40));
+    assert!(engine_log.borrow().rounds > 0, "the below-position session speculates");
+    // no round ever carries a row of the above-position session (it never gets verify rows)
+    let log = engine_log.borrow();
+    assert!(
+        log.dev_slots
+            .iter()
+            .all(|cols| cols.len() == 8 && cols.iter().all(|&q| q == cols[0])),
+        "every device call is one 8-row verify segment of a single slot: {:?}",
+        log.dev_slots
+    );
+    assert!(log.dev_slots.iter().flatten().all(|&q| q == log.dev_slots[0][0]));
+    assert!(
+        draft_log.borrow().violations.is_empty(),
+        "{:?}",
+        draft_log.borrow().violations
+    );
+}
+
+/// A session at exactly the drafter's `max_ctx` never speculates: one row per step, no drafter state past it.
+#[test]
+fn session_at_the_drafter_positions_does_not_speculate() {
+    const CTX: u32 = 2048;
+    let (mut a, (draft_log, engine_log)) = spec_adapter(CTX);
+    let mut s = sched_for(&a);
+    let p = prompt(1, 2048);
+    let out = serve(&mut a, &mut s, vec![(0, request(1, p.clone(), 24, 0.0))]);
+    assert_eq!(out[&1], chain(&p, 24));
+    assert_eq!(engine_log.borrow().rounds, 0);
+    assert!(
+        engine_log.borrow().calls.iter().filter(|c| c.1).count() == 0,
+        "no verify call at the positions"
+    );
+    let (mut b, _) = plain_adapter();
+    let mut t = sched_plain(&b);
+    let out2 = serve(&mut b, &mut t, vec![(0, request(1, p, 24, 0.0))]);
+    assert_eq!(out, out2);
+    assert!(
+        draft_log.borrow().violations.is_empty(),
+        "{:?}",
+        draft_log.borrow().violations
+    );
+}
+
+/// A session just below the drafter's positions speculates a round and then decodes one row per step; output is the
+/// plain chain and the drafter never sees a position at or above its positions.
+#[test]
+fn session_just_below_the_positions_speculates_then_decodes_past_them() {
+    const CTX: u32 = 2048;
+    let (mut a, (draft_log, engine_log)) = spec_adapter(CTX);
+    let mut s = sched_for(&a);
+    let p = prompt(2, 2040);
+    let out = serve(&mut a, &mut s, vec![(0, request(2, p.clone(), 40, 0.0))]);
+    assert_eq!(out[&2], chain(&p, 40));
+    assert!(engine_log.borrow().rounds > 0, "speculates while its rows fit");
+    let one_row = engine_log.borrow().calls.iter().filter(|c| !c.1 && c.0 == 1).count();
+    assert!(one_row > 0, "decodes one row per step past the positions");
+    assert!(
+        draft_log.borrow().violations.is_empty(),
+        "{:?}",
+        draft_log.borrow().violations
+    );
+}
+
+/// A parked session past the drafter's positions resumes its slot (prefix reuse) and decodes again without any
+/// drafter position at or past its positions.
+#[test]
+fn parked_session_past_the_positions_resumes_with_prefix_reuse() {
+    const CTX: u32 = 2048;
+    let logs: Logs = (Rc::default(), Rc::default());
+    let rt =
+        FakeSpecEngine::new(SLOTS as usize, PAGES as usize, Rc::clone(&logs.0), Rc::clone(&logs.1)).with_checkpoints();
+    let mut a =
+        RuntimeAdapter::with_drafter(Box::new(rt), &engine_config(), &draft_config(CTX), None).expect("drafter");
+    let mut s = sched_for(&a);
+    let p = prompt(3, 2080);
+    let out = serve(&mut a, &mut s, vec![(0, request(3, p.clone(), 30, 0.0))]);
+    assert_eq!(out[&3], chain(&p, 30));
+    assert_eq!(logs.1.borrow().rounds, 0);
+    let hits = s.counters().prefix_hits;
+    // a second turn reusing the parked session's slot, extending it with a suffix
+    let mut turn2 = p.clone();
+    turn2.extend(&out[&3]);
+    turn2.extend([5, 6, 7]);
+    let out2 = serve(&mut a, &mut s, vec![(0, request(4, turn2.clone(), 32, 0.0))]);
+    assert_eq!(out2[&4], chain(&turn2, 32));
+    assert_eq!(logs.1.borrow().rounds, 0, "still no speculation above the positions");
+    assert!(
+        s.counters().prefix_hits > hits,
+        "the parked session's prefix was reused"
+    );
+    assert!(
+        logs.0.borrow().violations.is_empty(),
+        "{:?}",
+        logs.0.borrow().violations
+    );
+}
+
+// --------------------------------------------------------------
+// exact retry over the speculating path
+// --------------------------------------------------------------
+
+/// Runs one sequence to its finish; returns its tokens.
+fn run_seq(a: &mut RuntimeAdapter, s: &mut Scheduler, id: u64) -> Vec<i32> {
+    let mut toks = Vec::new();
+    let mut now = 0.0;
+    loop {
+        let p = s.plan(now);
+        if p.is_empty() {
+            now += 10.0;
+            continue;
+        }
+        let r = a.step(&p).expect("step");
+        let events = s.commit(&p, &r, now);
+        now += 10.0;
+        for e in events {
+            if e.seq != id {
+                continue;
+            }
+            toks.extend(e.tokens.iter().copied());
+            if e.finish.is_some() {
+                return toks;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_session_past_the_drafter_max_ctx_retries_without_a_verify_round() {
+    let logs: Logs = (Rc::default(), Rc::default());
+    let rt =
+        FakeSpecEngine::new(SLOTS as usize, PAGES as usize, Rc::clone(&logs.0), Rc::clone(&logs.1)).with_checkpoints();
+    let mut a =
+        RuntimeAdapter::with_drafter(Box::new(rt), &engine_config(), &draft_config(2048), None).expect("drafter");
+    let mut s = sched_for(&a);
+    // the prompt is past the drafter's max_ctx (2048): the drafter's position is parked below ctx -
+    // max_verify_rows, so a retry of it must clamp, not emit a position at or beyond the resumed length
+    let p = prompt(7, 2050);
+    s.add(request(7, p.clone(), 120, 0.0), 0.0).expect("add");
+    let out = run_seq(&mut a, &mut s, 7);
+    assert_eq!(out, chain(&p, 120));
+    let rounds_before = logs.1.borrow().rounds;
+    let resumed = p.len();
+    // the exact retry: same prompt, fresh id; its first token comes from the saved row, and decodes 1-row
+    s.add(request(8, p.clone(), 120, 0.0), 0.0).expect("add");
+    let out = run_seq(&mut a, &mut s, 8);
+    assert_eq!(out, chain(&p, 120), "the retry's tokens equal a cold run");
+    assert_eq!(
+        logs.1.borrow().rounds,
+        rounds_before,
+        "the drafter sees no position at or beyond the resumed length"
+    );
+    assert!(
+        logs.0.borrow().violations.is_empty(),
+        "{:?}",
+        logs.0.borrow().violations
+    );
+    assert!(
+        logs.0.borrow().positions.iter().all(|&at| at < resumed),
+        "no committed position at or beyond the resumed length {resumed}: {:?}",
+        logs.0.borrow().positions
+    );
+}
+
+/// A session served from the saved row after an exact retry speculates from the saved row: the first token comes
+/// from the checkpoint's saved row (the same token a prefill start samples), the round that follows is gated on the
+/// drafter's anchor and position, and the drafter runs its rounds from the restored features. Unlike the past-the-
+/// positions retry (which commits nothing past the resumed length), a speculating retry commits the accepted rows
+/// of its own decode — positions at or beyond the resumed length — and this test pins exactly that: no prompt row is
+/// re-committed, everything committed after the retry starts is an accepted row of the retry, below the drafter's
+/// own positions (the soundness bound enforced by the fake's violations) and the first one at or beyond the resumed
+/// length. The first tokens come from the saved row, so the retry's emitted tokens equal a cold run.
+#[test]
+fn a_saved_row_start_speculates_from_the_restored_features() {
+    let logs: Logs = (Rc::default(), Rc::default());
+    let rt =
+        FakeSpecEngine::new(SLOTS as usize, PAGES as usize, Rc::clone(&logs.0), Rc::clone(&logs.1)).with_checkpoints();
+    let mut a =
+        RuntimeAdapter::with_drafter(Box::new(rt), &engine_config(), &draft_config(4096), None).expect("drafter");
+    let mut s = sched_for(&a);
+    let p = prompt(11, 3000);
+    s.add(request(11, p.clone(), 40, 0.0), 0.0).expect("add");
+    let out = run_seq(&mut a, &mut s, 11);
+    assert_eq!(out, chain(&p, 40));
+    let rounds_before = logs.1.borrow().rounds;
+    assert!(rounds_before > 0, "the first turn speculated");
+    // the drafter's committed positions as of the retry: the prompt rows (0..3000) and the first turn's
+    // accepted decode rows (>= 3000), all of them sound (no violations)
+    let n_before = logs.0.borrow().positions.len();
+    let resumed = p.len();
+    // the exact retry: same prompt, a fresh id; its first token comes from the saved row
+    s.add(request(12, p.clone(), 40, 0.0), 0.0).expect("add");
+    let out = run_seq(&mut a, &mut s, 12);
+    assert_eq!(out, chain(&p, 40), "the retry's tokens equal a cold run");
+    assert!(
+        logs.1.borrow().rounds > rounds_before,
+        "the retried request speculates after the saved-row start"
+    );
+    assert!(
+        logs.0.borrow().violations.is_empty(),
+        "{:?}",
+        logs.0.borrow().violations
+    );
+    // the retry starts the drafter exactly at the resumed length, not at or beyond it: no prompt row is
+    // re-committed, the first row the drafter sees is the anchor row of the retry's own decode at position
+    // `resumed`, and every later row is an accepted row of that decode, below the drafter's positions
+    let retry_positions = &logs.0.borrow().positions[n_before..];
+    assert!(
+        !retry_positions.is_empty(),
+        "the speculating retry committed accepted rows"
+    );
+    assert_eq!(
+        retry_positions[0], resumed,
+        "the drafter starts at the resumed length {resumed}, not before or beyond it: {:?}",
+        retry_positions
+    );
+    assert!(
+        retry_positions.iter().all(|&at| at >= resumed && at < 4096),
+        "retry positions are accepted rows of the retry's decode (at or beyond the resumed length {resumed}, below the drafter's positions): {:?}",
+        retry_positions
+    );
+}
+
+#[test]
+fn a_speculating_session_issues_the_same_calls_with_the_exact_retry_feature_on() {
+    let drive = |exact_retry: bool| {
+        let logs: Logs = (Rc::default(), Rc::default());
+        let rt = FakeSpecEngine::new(SLOTS as usize, PAGES as usize, Rc::clone(&logs.0), Rc::clone(&logs.1))
+            .with_checkpoints();
+        let mut a =
+            RuntimeAdapter::with_drafter(Box::new(rt), &engine_config(), &draft_config(4096), None).expect("drafter");
+        let caps = a.caps();
+        assert!(caps.exact_retry, "cap follows the runtime's support");
+        let mut cfg = Config {
+            slots: caps.max_slots,
+            max_running: 4,
+            max_decode_rows: caps.max_decode_rows,
+            spec_k: 7,
+            pool_tokens: u64::from(PAGES) * 1024,
+            session_cap_tokens: u64::from(PAGES) * 1024,
+            drafting: caps.drafter,
+            trim_parked_pages: false,
+            prefix_reuse: PrefixReuse::SlotRollback,
+            exact_retry,
+            ..Config::default()
+        };
+        cfg.max_chunk = 2048;
+        let mut s = Scheduler::new(cfg).expect("config");
+        let p = prompt(1, 1500);
+        s.add(request(1, p.clone(), 30, 0.0), 0.0).expect("add");
+        let out = run_seq(&mut a, &mut s, 1);
+        assert_eq!(out, chain(&p, 30));
+        logs.1.borrow().calls.clone()
+    };
+    let off = drive(false);
+    let on = drive(true);
+    assert_eq!(off, on, "the normal path issues the same calls with the feature on");
 }

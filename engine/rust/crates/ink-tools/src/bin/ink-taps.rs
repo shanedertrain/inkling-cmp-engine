@@ -59,6 +59,10 @@ struct Cli {
     /// If > 0, compute exact engine argmax on the first N rows of sequence 0 and write `verify_argmax.i32`.
     #[arg(long, default_value_t = 0)]
     verify_logits_rows: usize,
+    /// Flush every output file after each sequence, `index.jsonl` last: with a FIFO as `--input`, one warm process
+    /// answers requests (a reader that sees a sequence's index line can read its taps).
+    #[arg(long)]
+    flush_each: bool,
 }
 
 #[derive(Deserialize)]
@@ -234,6 +238,13 @@ fn main() -> Result<()> {
                 "completion_tokens": comp_toks,
             })
         )?;
+
+        if cli.flush_each {
+            taps_out.flush()?;
+            toks_out.flush()?;
+            mask_out.flush()?;
+            idx_out.flush()?;
+        }
 
         total_rows += seq_len as u64;
         seq_count += 1;

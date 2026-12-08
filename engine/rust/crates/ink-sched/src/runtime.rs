@@ -50,9 +50,15 @@ pub struct RuntimeCaps {
     pub slot_rollback: bool,
     /// Token ids the model can take and produce: `0..vocab` (prompt ids at or above it are refused by the front end).
     pub vocab: u32,
+    /// Saves the last prompt token's logit row at the checkpoint of a sampling prefill, so an exact retry of the
+    /// parked prompt can be served from the slot's saved row (see [`crate::PrefixReuse::SlotRollback`]).
+    pub exact_retry: bool,
     /// KV pages of `page_tokens` the runtime owns itself, when it keeps its own page tables (`external_pages` false):
     /// the scheduler's pool is narrowed to them. `None`: the runtime takes the scheduler's pool as configured.
     pub kv_pages: Option<u32>,
+    /// Split partials the runtime's prefill-attention workspace holds (`pa_max_splits_cap` tiles x its per-tile cap).
+    /// `None`: the runtime reports no cap; the scheduler falls back to its own formula from [`crate::pa_max_splits_cap`].
+    pub pa_partials_cap: Option<usize>,
 }
 
 impl Default for RuntimeCaps {
@@ -69,8 +75,10 @@ impl Default for RuntimeCaps {
             drafter: Drafting::None,
             conv_checkpoints: false,
             slot_rollback: false,
+            exact_retry: false,
             vocab: 200_058,
             kv_pages: None,
+            pa_partials_cap: None,
         }
     }
 }

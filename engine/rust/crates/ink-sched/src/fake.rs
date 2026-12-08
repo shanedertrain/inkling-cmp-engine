@@ -1,9 +1,11 @@
 // Ported from engine/server/src/backend/native_adapter.{h,cpp} @ 4171493 (FakeRuntime, FakeCost).
 //! Deterministic runtime on a virtual clock: tokens from a hash, step time from the cost model.
 
+use std::collections::HashMap;
+
 use ink_backend::TokenLogprobs;
 
-use crate::plan::{SegKind, SegResult, StepPlan};
+use crate::plan::{MaskStats, SegKind, SegResult, StepPlan};
 use crate::runtime::{Drafting, ModelRuntime, RuntimeCaps, StepError};
 
 /// Step-cost model of [`FakeRuntime`]; defaults are config B measurements (`SCHEDULER.md` "Interleave rule").
@@ -44,6 +46,8 @@ pub struct FakeRuntime {
     clock_ms: f64,
     steps: u64,
     last_step_ms: f64,
+    /// Per-sequence mask timings a test drives (every sampling segment of the sequence reports this); no sleeping.
+    mask_override: HashMap<u64, MaskStats>,
 }
 
 impl Default for FakeRuntime {
@@ -67,6 +71,7 @@ impl FakeRuntime {
             clock_ms: 0.0,
             steps: 0,
             last_step_ms: 0.0,
+            mask_override: HashMap::new(),
         }
     }
 
@@ -76,6 +81,11 @@ impl FakeRuntime {
         let mut h = seq.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (pos as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
         h ^= h >> 29;
         i32::try_from(h % 150_000).expect("below 150000") + 1000
+    }
+
+    /// Drives the mask timings reported by every sampling segment of sequence `seq` (a test value, not a sleep).
+    pub fn set_masks(&mut self, seq: u64, stats: MaskStats) {
+        self.mask_override.insert(seq, stats);
     }
 
     /// Lets virtual time pass without a step.
@@ -117,6 +127,8 @@ impl ModelRuntime for FakeRuntime {
         let mut out = Vec::new();
         for g in plan.segs.iter().filter(|g| g.samples) {
             let (n, first_pos) = match g.kind {
+                // exact retry: the saved row's position is the prompt end
+                SegKind::Reuse => (1, i64::from(g.pos0) + i64::from(g.width)),
                 // decode: the tokens after the input token's position
                 SegKind::Decode => {
                     let accepted =
@@ -139,10 +151,12 @@ impl ModelRuntime for FakeRuntime {
             } else {
                 Vec::new()
             };
+            let masks = self.mask_override.get(&g.seq).copied().unwrap_or_default();
             out.push(SegResult {
                 seq: g.seq,
                 tokens,
                 logprobs,
+                masks,
             });
         }
         self.last_step_ms = self.step_cost_ms(plan);

@@ -537,9 +537,11 @@ async fn api_session_header_reaches_the_back_end() {
     backend.push(reply(&tok, "R.", "A.", 8));
     let meta = RequestMeta {
         session_header: "s1".to_owned(),
+        priority: -10,
     };
     fe.chat(&body(r#","user":"someone""#), &meta, |_| true).await;
     assert_eq!(backend.submitted()[0].session, "s1");
+    assert_eq!(backend.submitted()[0].priority, -10);
 }
 
 #[tokio::test]

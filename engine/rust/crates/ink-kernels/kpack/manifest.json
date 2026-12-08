@@ -1,6 +1,6 @@
 {
  "format": "ink-kpack-manifest/1",
- "kpack_id": "46748cf1c41db0dd496b02193ce5d3b5ffa25d196e8d584fc3cb45d19b91bb70",
+ "kpack_id": "fa0ac41a61749f6d0963dd783a5406d81cca4267ffd23709896abb83f765d0c4",
  "nvcc": "Cuda compilation tools, release 13.3, V13.3.73",
  "flags": "-O3 -lineinfo -Xptxas -warn-spills -O3 -DNDEBUG -std=c++20 -gencode arch=compute_80,code=sm_80",
  "layout_sha256": "2853716509283f4e8bc545bc5938227f276bf8861b3a1d348872ad856c67708d",
@@ -20,6 +20,10 @@
   {
    "path": "engine/kernels/dflash2/dflash2_kernels.cuh",
    "sha256": "6d216dff2c859ee3dced07ec678908b5ccb3db7ac8bd0c94f28176f58f41f53d"
+  },
+  {
+   "path": "engine/kernels/dflash2/photon_kernels.cuh",
+   "sha256": "af267674314c1536436edb7415f01daf8294e84caefbfabb888b2e74407dcd55"
   },
   {
    "path": "engine/kernels/drafter/draft_conf.cuh",
@@ -43,7 +47,7 @@
   },
   {
    "path": "engine/kernels/glue/engine_kernels.cuh",
-   "sha256": "c67649977f6014f342feeb2770e13f216d65dd5ac425c744b0db1bee0379976f"
+   "sha256": "9d42a1c5c8519ad13c6fa0c40381c2a4383aaccdfdc0c94f01381027fec21a60"
   },
   {
    "path": "engine/kernels/glue/glue.cuh",
@@ -63,7 +67,7 @@
   },
   {
    "path": "engine/kernels/pack/keys.toml",
-   "sha256": "89f214307dcd72068b121b4b7e9ee4a059e11c5dc732c34b726d11c244e0dd8f"
+   "sha256": "d74f9428640be14ff2a38cd874004d8449b4dc391bbd9f1c4fd12067130aaeef"
   },
   {
    "path": "engine/kernels/pack/layout_emit.cpp",
@@ -71,7 +75,7 @@
   },
   {
    "path": "engine/kernels/pack/pack_drafter.cu",
-   "sha256": "12a0c5044ce33e62c9b14a1cfc086f6f8b480cf26fa07233067861b717ce8089"
+   "sha256": "88ed52fef0231a9ef334825ea4ba1beee31d76c8d2bc9d1a3388aab58557d4dc"
   },
   {
    "path": "engine/kernels/pack/pack_engine.cu",
@@ -102,16 +106,16 @@
   {
    "tu": "engine",
    "file": "pack_engine.cubin",
-   "bytes": 26108704,
-   "sha256": "de97c922eacf1ef481c231876d78976021f42585aa6f7f325c5c2e21ec17f1bd",
-   "keys": 186
+   "bytes": 26116768,
+   "sha256": "87929a62c7772dbbb1d5f7a8a588600cbc2650e6b3ae18848ade411397a77f91",
+   "keys": 187
   },
   {
    "tu": "drafter",
    "file": "pack_drafter.cubin",
-   "bytes": 16568272,
-   "sha256": "67f5f647032d2a7162733ee2f87ef7a7f273fbd937bef42bff356c2b126d7158",
-   "keys": 207
+   "bytes": 16803600,
+   "sha256": "5c62667a009620962a40a9cc243a003a213b1bb1afddb3b92f7a5c265fa2f7c8",
+   "keys": 216
   }
  ]
 }

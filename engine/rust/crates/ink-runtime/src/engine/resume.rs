@@ -11,12 +11,18 @@
 //! The save areas live in their own arena: the engine's arena keeps the C++ plan (gate E1).
 
 use ink_cuda::{Arena, Bf16, DevBuf, Stream};
-use ink_model::dims::NVISITS;
+use ink_model::dims::{H, NVISITS};
 use ink_model::plan::{PAGE_ELEMS, RING_VISITS, SLD};
-use ink_rt_api::{RuntimeError, SlotCheckpoints};
+use ink_rt_api::{LOGIT_ROW, RuntimeError, SlotCheckpoints};
 
-use super::meta::{CallSeg, PAGE, WINDOW};
+use super::meta::{CallMeta, CallSeg, PAGE, RowGroup, WINDOW};
 use super::{Engine, Res, Rt};
+
+/// Bytes of one slot's saved token row (one f32 logits row).
+pub(super) const SAVED_ROW_BYTES: usize = LOGIT_ROW * 4;
+
+/// Elements of one slot's saved last row's target features (`4 x H` bf16, the DSpark feature row).
+pub(super) const SAVED_FEAT_ELEMS: usize = 4 * H;
 
 /// Elements of one head's 1,024 keys in a page (`[8 heads][1024][128]`).
 const HEAD_ELEMS: usize = PAGE_ELEMS / 8;
@@ -39,6 +45,9 @@ enum Window {
 struct Ckpt {
     pos: usize,
     window: Window,
+    /// Whether the slot's saved token row (the logits row of the last prompt token) is a live copy of the last
+    /// call's logits. Cleared by a new checkpoint and by a reset (both drop the checkpoint), kept by a rollback.
+    saved_row: bool,
 }
 
 /// Part of a window inside one virtual page: ring page `ring_page`, offsets `lo..hi` within the page.
@@ -77,11 +86,64 @@ pub(super) fn overwrites_window(pos: usize, ring: usize, end: usize) -> bool {
     pos > 0 && end > window_start(pos) + ring * PAGE
 }
 
+/// One slot's slice of the saved rows buffer.
+pub(super) fn saved_row_slice(slot: usize) -> std::ops::Range<usize> {
+    slot * LOGIT_ROW..(slot + 1) * LOGIT_ROW
+}
+
+/// One slot's slice of the saved feature rows buffer.
+pub(super) fn saved_feat_slice(slot: usize) -> std::ops::Range<usize> {
+    slot * SAVED_FEAT_ELEMS..(slot + 1) * SAVED_FEAT_ELEMS
+}
+
+/// The one-row call a saved row becomes in `use_saved_row`: a decode-shaped segment over the checkpoint's last
+/// prompt token (position `pos`), its single logit row the saved row (`0`), ready for the sampler and masks to read
+/// exactly as of an ordinary last row of a call.
+pub(super) fn reuse_call_meta(slot: usize, pos: usize) -> CallMeta {
+    CallMeta {
+        call: vec![CallSeg {
+            slot,
+            row0: 0,
+            m: 1,
+            pos0: pos,
+            nlog: 1,
+        }],
+        t: 1,
+        ids: vec![0],
+        pos: vec![pos as i32],
+        seg: vec![0],
+        row0: vec![0],
+        slot: vec![slot as i32],
+        len: vec![1],
+        lrows: vec![0],
+        rgroups: vec![RowGroup { r0: 0, n: 1, dec: true }],
+        lgroups: vec![RowGroup { r0: 0, n: 1, dec: true }],
+        dec_rows: 1,
+        pt_g: Vec::new(),
+        pt_r: Vec::new(),
+        pt_r_pf: Vec::new(),
+        swa_copies: Vec::new(),
+        dctx: vec![pos as i32],
+        drow0: vec![0],
+        dcs_g: vec![0],
+        dcs_r: vec![0],
+        dnr: vec![1],
+        pa_segs: Vec::new(),
+        pa_items: [Vec::new(), Vec::new()],
+        pa_items2: [Vec::new(), Vec::new()],
+        pa_g_far: 0,
+    }
+}
+
 /// The per-slot checkpoints and their save areas.
 pub(super) struct Checkpoints {
     conv: DevBuf<Bf16>,
     kwin: DevBuf<Bf16>,
     vwin: DevBuf<Bf16>,
+    /// One f32 logits row per slot: the last prompt token's logits row of the checkpoint's prompt.
+    rows: DevBuf<f32>,
+    /// One `4 x H` bf16 feature row per slot: the target features of the same last prompt token.
+    feats: DevBuf<Bf16>,
     at: Vec<Option<Ckpt>>,
     /// Owns the buffers above; drops after them.
     _arena: Arena,
@@ -96,9 +158,13 @@ impl std::fmt::Debug for Checkpoints {
 }
 
 impl Checkpoints {
-    /// Bytes of the save areas of `slots` slots (conv state + K and V windows of every sliding visit).
+    /// Bytes of the save areas of `slots` slots (conv state + K and V windows of every sliding visit + one saved
+    /// logits row per slot).
     pub(super) fn bytes(slots: usize) -> usize {
-        slots * (CONV_ELEMS + 2 * RING_VISITS * PAGE_ELEMS) * 2 + 3 * 256
+        slots * (CONV_ELEMS + 2 * RING_VISITS * PAGE_ELEMS) * 2
+            + slots * SAVED_ROW_BYTES
+            + slots * SAVED_FEAT_ELEMS * 2
+            + 4 * 256
     }
 
     pub(super) fn new(ctx: &ink_cuda::Context, st: &Stream, slots: usize) -> Res<Self> {
@@ -110,10 +176,14 @@ impl Checkpoints {
         let vwin = arena
             .take::<Bf16>(slots * RING_VISITS * PAGE_ELEMS, "ckpt v window")
             .rt()?;
+        let rows = arena.take::<f32>(slots * LOGIT_ROW, "ckpt saved rows").rt()?;
+        let feats = arena.take::<Bf16>(slots * SAVED_FEAT_ELEMS, "ckpt saved feats").rt()?;
         Ok(Self {
             conv,
             kwin,
             vwin,
+            rows,
+            feats,
             at: vec![None; slots],
             _arena: arena,
         })
@@ -201,10 +271,108 @@ impl SlotCheckpoints for Engine {
         }
         let (live, saved) = self.conv_of(slot)?;
         self.st.dtod(&saved, &live).rt()?;
+        // a new checkpoint replaces the slot's saved row (it is invalidated with the checkpoint)
         self.ckpt.at[slot] = Some(Ckpt {
             pos,
             window: Window::InRing,
+            saved_row: false,
         });
+        Ok(())
+    }
+
+    fn saved_row_supported(&self) -> bool {
+        // On since the drafter is primed for a saved-row start (2026-12-01): the saved row's target feature row is
+        // kept with the checkpoint (`save_token_row`) and restored on `use_saved_row` into the one-row call's feats
+        // row 0, then `Speculation::after_reuse` re-stages it into the drafter's `f_rnn` input together with the
+        // saved row's emitted anchor and the resumed position. That is exactly what a prefill start provides through
+        // `Speculation::after_plain` (the last prompt row's features plus its emitted anchor), so the slot speculates
+        // after a saved-row start; the fake-drafter test asserts the rounds and the drafter's sound state.
+        // GPU check 2026-12-01, card 4, commit de68a786 against production a5923fed on card 6 (long-context
+        // priming benchmark): an identical
+        // 59,894-token request sent again took 1.45 s with 59,894 cached tokens (production 8.0 s, 0 cached); a
+        // re-sent follow-up 3.77 s (production 3.88 s; 8.1 s before the priming fix); eight short prompts sent again
+        // 824 and 820 tok/s (production 789 and 799; 485 before); the seven short greedy token counts are 324, 107,
+        // 206, 142, 274, 279, 451 as on production, and each of those prompts sent three times gave the same
+        // reasoning and text every time. Not covered by that check: sampling with temperature above 0, masks or
+        // logprobs on a retried request, and sessions past the drafter's positions.
+        true
+    }
+
+    /// Copies `row` of the committed last forward call into the slot's saved row buffer, together with the same row's
+    /// target features (the anchor row's), which a saved-row start restores into the one-row call's feats row 0.
+    fn save_token_row(&mut self, slot: usize, row: usize) -> Res<()> {
+        self.check_slot(slot)?;
+        self.between_calls("save_token_row")?;
+        let nlog = self.last_rows();
+        if row >= nlog {
+            return Err(RuntimeError::request(format!(
+                "save_token_row: row {row} outside the last call ({nlog} logit rows)"
+            )));
+        }
+        if self.ckpt.at.get(slot).copied().flatten().is_none() {
+            return Err(RuntimeError::request(format!(
+                "save_token_row: slot {slot} has no checkpoint"
+            )));
+        }
+        let src = self.a.logits.slice(row * LOGIT_ROW..(row + 1) * LOGIT_ROW).rt()?;
+        let dst = self.ckpt.rows.slice(saved_row_slice(slot)).rt()?;
+        self.st.dtod(&dst, &src).rt()?;
+        // the same last prompt token's target features, so a saved-row start can re-prime the drafter
+        let m = self
+            .last
+            .as_ref()
+            .ok_or_else(|| RuntimeError::request("save_token_row: no committed call".to_owned()))?;
+        let lrow = m
+            .lrows
+            .get(row)
+            .copied()
+            .ok_or_else(|| RuntimeError::request(format!("save_token_row: logits row {row} has no feature row")))?;
+        let fsrc = self
+            .a
+            .feats
+            .slice(lrow as usize * SAVED_FEAT_ELEMS..(lrow as usize + 1) * SAVED_FEAT_ELEMS)
+            .rt()?;
+        let fdst = self.ckpt.feats.slice(saved_feat_slice(slot)).rt()?;
+        self.st.dtod(&fdst, &fsrc).rt()?;
+        if let Some(ck) = &mut self.ckpt.at[slot] {
+            ck.saved_row = true;
+        }
+        Ok(())
+    }
+
+    /// Restores the slot's saved row into the position the samplers read for that call (the logits row 0 of the
+    /// last call), together with the saved target features into row 0 of the feats buffer, and makes it the last
+    /// (uncommitted) one-row call of the runtime.
+    fn use_saved_row(&mut self, slot: usize) -> Res<()> {
+        self.check_slot(slot)?;
+        let ck = self
+            .ckpt
+            .at
+            .get(slot)
+            .copied()
+            .flatten()
+            .filter(|c| c.saved_row)
+            .ok_or_else(|| RuntimeError::request(format!("slot {slot} has no saved row")))?;
+        let pos0 = ck
+            .pos
+            .checked_sub(1)
+            .ok_or_else(|| RuntimeError::request(format!("slot {slot}: checkpoint at position 0")))?;
+        let src = self.ckpt.rows.slice(saved_row_slice(slot)).rt()?;
+        let dst = self.a.logits.slice(0..LOGIT_ROW).rt()?;
+        self.st.dtod(&dst, &src).rt()?;
+        // restore the saved target features into the one-row saved-row call's feats row 0
+        let fsrc = self.ckpt.feats.slice(saved_feat_slice(slot)).rt()?;
+        let fdst = self.a.feats.slice(0..SAVED_FEAT_ELEMS).rt()?;
+        self.st.dtod(&fdst, &fsrc).rt()?;
+        let m = reuse_call_meta(slot, pos0);
+        let a = &self.a;
+        self.st.htod(&a.logit_rows.slice(0..1).rt()?, &m.lrows).rt()?;
+        self.st.htod(&a.pos.slice(0..1).rt()?, &m.pos).rt()?;
+        self.st.htod(&a.seg.slice(0..1).rt()?, &m.seg).rt()?;
+        self.st.htod(&a.slot.slice(0..1).rt()?, &m.slot).rt()?;
+        self.st.htod(&a.row0.slice(0..1).rt()?, &m.row0).rt()?;
+        self.last = Some(m);
+        self.committed = false;
         Ok(())
     }
 
@@ -230,6 +398,45 @@ impl SlotCheckpoints for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_rows_grow_the_checkpoint_arena_by_one_row_per_slot() {
+        // the arena takes: conv + 2 window buffers + one saved row + one saved feature row per slot
+        // (5 takes, 4*256 -> 4*256 slack)
+        let base = |s: usize| s * (CONV_ELEMS + 2 * RING_VISITS * PAGE_ELEMS) * 2 + 4 * 256;
+        assert_eq!(Checkpoints::bytes(0), 4 * 256);
+        assert_eq!(
+            Checkpoints::bytes(8),
+            base(8) + 8 * SAVED_ROW_BYTES + 8 * SAVED_FEAT_ELEMS * 2
+        );
+        assert_eq!(SAVED_ROW_BYTES, 804_096);
+        assert_eq!(SAVED_FEAT_ELEMS, 4 * H);
+        assert_eq!(saved_row_slice(0), 0..LOGIT_ROW);
+        assert_eq!(saved_row_slice(3), 3 * LOGIT_ROW..4 * LOGIT_ROW);
+        assert_eq!(saved_feat_slice(0), 0..SAVED_FEAT_ELEMS);
+        assert_eq!(saved_feat_slice(3), 3 * SAVED_FEAT_ELEMS..4 * SAVED_FEAT_ELEMS);
+    }
+
+    #[test]
+    fn reuse_meta_is_one_logit_row_of_the_last_prompt_token() {
+        let m = reuse_call_meta(2, 2047);
+        assert_eq!(m.t, 1);
+        assert_eq!(m.call.len(), 1);
+        assert!(m.call[0].dec());
+        assert_eq!(m.call[0].slot, 2);
+        assert_eq!(m.call[0].m, 1);
+        assert_eq!(m.call[0].pos0, 2047);
+        assert_eq!(m.lrows, [0]);
+        assert_eq!(m.pos, [2047]);
+        assert_eq!(m.seg, [0]);
+        assert_eq!(m.row0, [0]);
+        assert_eq!(m.slot, [2]);
+        assert_eq!(m.len, [1]);
+        assert_eq!(m.dec_rows, 1);
+        assert!(m.rgroups[0].dec && m.lgroups[0].dec);
+        assert_eq!(m.dctx, [2047]);
+        assert_eq!(m.dnr, [1]);
+    }
 
     #[test]
     fn window_pieces_follow_pages_and_ring() {

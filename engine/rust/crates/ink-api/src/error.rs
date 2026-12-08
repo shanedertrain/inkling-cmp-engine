@@ -83,6 +83,17 @@ impl ApiError {
         }
     }
 
+    /// A failure while generating: HTTP 500, except a request ended by the mask time limits
+    /// (`ink_backend::SLOW_CONSTRAINT`), which is the request's fault: HTTP 400.
+    pub(crate) fn from_run(message: impl Into<String>) -> Self {
+        let message = message.into();
+        if message.starts_with(ink_backend::SLOW_CONSTRAINT) {
+            Self::bad_param(message, "response_format")
+        } else {
+            Self::internal(message)
+        }
+    }
+
     /// HTTP 503 for a request that arrives while the back end is down.
     pub(crate) fn unavailable() -> Self {
         Self {

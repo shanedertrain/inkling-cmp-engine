@@ -39,9 +39,9 @@ use clap::{Parser, ValueEnum};
 use ink_record::{Component, ComponentName};
 use ink_record::{RecordWriter, Source};
 use ink_rt_api::{
-    AcceptBufs, CallRows, DRAFTS, DevBuf, DevSeg, DeviceSampling, DraftConfig, Drafter, FEAT_ROW_BYTES, HeadPrecision,
-    KvPrecision, LOGIT_ROW, MAX_DRAFTS, Runtime, SampleTestOut, SampleTestRows, SamplerProbe, SegIn, SpecRuntime,
-    VERIFY_TAU, VOCAB, VerifyWidth,
+    AcceptBufs, CallRows, DRAFTS, DevBuf, DevSeg, DeviceSampling, DraftConfig, Drafter, DrafterArch, FEAT_ROW_BYTES,
+    HeadPrecision, KvPrecision, LOGIT_ROW, MAX_DRAFTS, Runtime, SampleTestOut, SampleTestRows, SamplerProbe, SegIn,
+    SpecRuntime, VERIFY_TAU, VOCAB, VerifyWidth,
 };
 use ink_runtime::lookup::{LookupPolicy, NgramIndex};
 use ink_tools::cases::{Case, read_cases};
@@ -59,6 +59,23 @@ enum Mode {
     Stime,
     Time,
     Golden,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum DrafterArchArg {
+    Auto,
+    Dflash2,
+    Photon,
+}
+
+impl From<DrafterArchArg> for DrafterArch {
+    fn from(arg: DrafterArchArg) -> Self {
+        match arg {
+            DrafterArchArg::Auto => Self::Auto,
+            DrafterArchArg::Dflash2 => Self::DFlash2,
+            DrafterArchArg::Photon => Self::Photon,
+        }
+    }
 }
 
 #[derive(Parser)]
@@ -90,9 +107,12 @@ struct Cli {
     /// Folded drafter weights (DSpark).
     #[arg(long, default_value = "/s2f/fold.bin")]
     fold: PathBuf,
-    /// Optional DFlash2 checkpoint directory (`model.safetensors`); uses DFlash2 instead of DSpark (`--runtime rust`).
+    /// Optional DFlash2 / PHOTON checkpoint directory (`model.safetensors`); uses DFlash2/PHOTON instead of DSpark (`--runtime rust`).
     #[arg(long)]
     dflash2: Option<PathBuf>,
+    /// Drafter architecture override (`auto`, `dflash2`, `photon`).
+    #[arg(long, value_enum, default_value_t = DrafterArchArg::Auto)]
+    drafter_arch: DrafterArchArg,
     /// Drafter global-layer K/V: 0 bf16, 1 FP8 E4M3.
     #[arg(long, default_value_t = 0)]
     kv8: u8,
@@ -1823,6 +1843,7 @@ fn main() -> Result<()> {
         model_dir: cli.engine.model.clone(),
         fold_bin: cli.fold.clone(),
         dflash2_dir: cli.dflash2.clone(),
+        drafter_arch: cli.drafter_arch.into(),
         sessions: cli.sessions,
         max_ctx: dctx,
         head: HeadPrecision::Int8,

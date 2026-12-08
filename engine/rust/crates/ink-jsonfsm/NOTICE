@@ -1,0 +1,7 @@
+ink-jsonfsm
+Copyright 2026 the inkling-cmp-engine authors. Licensed under the Apache License, Version 2.0.
+
+The design of the JSON / JSON-Schema pushdown automaton and its test cases are adapted from ingine / atlas-ingine
+(Copyright 2026 satellitedown; modifications by Atlas3DSS), native/src/text/json_fsm.{cpp,h} and
+native/tests/text/test_json_fsm.cpp at commit eecd2d7d4cfd349d4327e0cfe4573f2f8fc4978f, Apache License 2.0.
+Files adapted from that source say so in their header.

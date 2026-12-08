@@ -721,7 +721,11 @@ dependencies = [
  "axum",
  "futures-core",
  "ink-backend",
+ "ink-jsonfsm",
  "ink-parse",
+ "ink-record",
+ "ink-rt-api",
+ "ink-runtime",
  "ink-sched",
  "ink-text",
  "metrics",
@@ -754,6 +758,10 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
 ]
+
+[[package]]
+name = "ink-jsonfsm"
+version = "0.1.0"
 
 [[package]]
 name = "ink-kernels"

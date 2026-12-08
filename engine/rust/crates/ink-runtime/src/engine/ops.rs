@@ -1055,6 +1055,49 @@ impl Dev<'_> {
         }
     }
 
+    /// `ink::mask_rows_kernel<<<(ceil(VOCAB / 256), n), 256>>>(logits, VOCAB_PAD, allow, words, VOCAB, rows, midx)`:
+    /// -inf into every logit of row `rows[r]` whose bit is clear in mask `midx[r]` of `allow` (`words` words each),
+    /// for `r < n`; `meta` holds `rows` then `midx`, `n` entries each.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mask_rows(
+        &self,
+        lg: &DevBuf<f32>,
+        nlog: usize,
+        allow: &DevBuf<u32>,
+        words: usize,
+        nmask: usize,
+        meta: &DevBuf<i32>,
+        n: usize,
+    ) -> Result<()> {
+        need(lg, nlog * VOCAB_PAD, "logits")?;
+        need(allow, nmask * words, "allow masks")?;
+        need(meta, 2 * n, "allow rows")?;
+        let rows = meta.slice(0..n)?;
+        let midx = meta.slice(n..2 * n)?;
+        // SAFETY: block (x, r), r < n, reads rows[r] and midx[r] (the two slices, n entries each), which the caller
+        // uploaded as logit rows < nlog and mask indices < nmask; it writes logits of row rows[r] below VOCAB (checked
+        // against nlog rows of VOCAB_PAD) and reads word v / 32 < words of mask midx[r] (checked against nmask masks).
+        unsafe {
+            self.k.ink_mask_rows_kernel(
+                self.st,
+                LaunchCfg {
+                    grid: [u(VOCAB.div_ceil(256)), u(n), 1],
+                    block: [256, 1, 1],
+                    smem: 0,
+                },
+                InkMaskRowsKernelArgs {
+                    lg: b(lg),
+                    ld: i(VOCAB_PAD),
+                    allow: b(allow),
+                    nwords: i(words),
+                    vocab: i(VOCAB),
+                    rows: b(&rows),
+                    midx: b(&midx),
+                },
+            )
+        }
+    }
+
     /// `ink::sample_rows_kernel<<<nlog, 1024>>>(SampleArgs)` with the engine mapping (`Engine::sample`): row r = logit
     /// row r of the last call, call row `lrow[r]`, controls `par[seg[call row]]`, position `pos[call row] + 1`; the
     /// sampled tokens into `out` (`engine/native/src/sample_kernels.cuh`).
@@ -1868,7 +1911,7 @@ impl Dev<'_> {
                         kpool: b(a.kpool),
                         vpool: b(a.vpool),
                         pt: b(a.pt),
-                        pt_stride: i(crate::engine::meta::KPT),
+                        pt_stride: i(ink_model::plan::KPT),
                     },
                 )
             }
@@ -1905,7 +1948,7 @@ impl Dev<'_> {
                         kpool: b(&kpool),
                         vpool: b(&vpool),
                         pt: b(a.pt),
-                        pt_stride: i(crate::engine::meta::KPT),
+                        pt_stride: i(ink_model::plan::KPT),
                     },
                 )
             }
@@ -1946,7 +1989,7 @@ impl Dev<'_> {
                         kpool: b(a.kpool),
                         vpool: b(a.vpool),
                         pt: b(a.pt),
-                        pt_stride: i(crate::engine::meta::KPT),
+                        pt_stride: i(ink_model::plan::KPT),
                     },
                 )
             }
@@ -1983,7 +2026,7 @@ impl Dev<'_> {
                         kpool: b(&kpool),
                         vpool: b(&vpool),
                         pt: b(a.pt),
-                        pt_stride: i(crate::engine::meta::KPT),
+                        pt_stride: i(ink_model::plan::KPT),
                     },
                 )
             }
@@ -2039,7 +2082,7 @@ impl Dev<'_> {
                         kpool: b(a.kpool),
                         vpool: b(a.vpool),
                         pt: b(a.pt),
-                        pt_stride: i(crate::engine::meta::KPT),
+                        pt_stride: i(ink_model::plan::KPT),
                     },
                 )
             }
@@ -2079,7 +2122,7 @@ impl Dev<'_> {
                         kpool: b(&kpool),
                         vpool: b(&vpool),
                         pt: b(a.pt),
-                        pt_stride: i(crate::engine::meta::KPT),
+                        pt_stride: i(ink_model::plan::KPT),
                     },
                 )
             }
@@ -2167,7 +2210,7 @@ impl Dev<'_> {
                         kpool: b(a.kpool),
                         vpool: b(a.vpool),
                         pt: b(a.pt),
-                        pt_stride: i(crate::engine::meta::KPT),
+                        pt_stride: i(ink_model::plan::KPT),
                         R: a.rows,
                     },
                 )
@@ -2186,7 +2229,7 @@ impl Dev<'_> {
                         kpool: b(&kpool),
                         vpool: b(&vpool),
                         pt: b(a.pt),
-                        pt_stride: i(crate::engine::meta::KPT),
+                        pt_stride: i(ink_model::plan::KPT),
                         R: a.rows,
                     },
                 )

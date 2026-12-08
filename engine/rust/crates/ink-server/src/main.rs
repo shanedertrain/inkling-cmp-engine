@@ -39,7 +39,8 @@ use ink_api::{Frontend, Hooks, ServerConfig};
 use ink_backend::{Backend, MockBackend, Script};
 use ink_record::{Component, ComponentName, Identity, Source};
 use ink_rt_api::{
-    CallRows, DraftConfig, EngineConfig, Graphs, HeadPrecision, KvPrecision, Runtime, RuntimeError, VerifyWidth,
+    CallRows, DraftConfig, DrafterArch, EngineConfig, Graphs, HeadPrecision, KvPrecision, Runtime, RuntimeError,
+    VerifyWidth,
 };
 use ink_runtime::RuntimeAdapter;
 use ink_sched::{Config, EngineBackend, FakeRuntime};
@@ -65,6 +66,27 @@ enum VerifyArg {
     Gated,
     /// Always 8 rows.
     Full,
+}
+
+/// `--drafter-arch`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum DrafterArchArg {
+    /// Auto-detect from `config.json`.
+    Auto,
+    /// Standard 5-layer DFlash2 / DFlash2-Global.
+    Dflash2,
+    /// Target-Anchored PHOTON DFlash2.
+    Photon,
+}
+
+impl From<DrafterArchArg> for DrafterArch {
+    fn from(arg: DrafterArchArg) -> Self {
+        match arg {
+            DrafterArchArg::Auto => Self::Auto,
+            DrafterArchArg::Dflash2 => Self::DFlash2,
+            DrafterArchArg::Photon => Self::Photon,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -102,8 +124,9 @@ struct Cli {
     /// `model` in responses; a request naming another model gets HTTP 404.
     #[arg(long, default_value = "inkling-2-mini")]
     served_model_name: String,
-    /// Prompt plus output token limit.
-    #[arg(long, default_value_t = 262_144)]
+    /// Prompt plus output token limit (the model's maximum context is 1,048,576); the scheduler's session cap
+    /// defaults to it (clamped by the KV pool).
+    #[arg(long, default_value_t = 262_144, value_parser = parse_max_model_len)]
     max_model_len: u32,
     #[arg(long, value_enum, default_value = "mock")]
     backend: BackendKind,
@@ -134,6 +157,17 @@ struct Cli {
     /// KV pool size of the fake and engine back ends, in tokens (the engine's own pages bound it).
     #[arg(long)]
     kv_pool_tokens: Option<u64>,
+    /// Constrained decoding: a single mask computation over this many ms fails the request at once
+    /// (`ink_sched::Config::mask_ms_hard`); 0 disables the limit.
+    #[arg(long, default_value_t = 250.0)]
+    mask_ms_hard: f64,
+    /// Constrained decoding: the minimum number of mask computations before the mean limit applies
+    /// (`ink_sched::Config::mask_budget_min_masks`).
+    #[arg(long, default_value_t = 32)]
+    mask_budget_min_masks: u32,
+    /// Constrained decoding: mean mask computation cost limit, in ms (`ink_sched::Config::mask_ms_mean`); 0 disables the limit.
+    #[arg(long, default_value_t = 2.0)]
+    mask_ms_mean: f64,
     /// Engine back end: the cuBLASLt pin file, loaded when it exists, written after start-up otherwise.
     #[arg(long)]
     gemm_algos: Option<PathBuf>,
@@ -153,10 +187,13 @@ struct Cli {
     /// Engine back end: folded DSpark drafter weights; speculative decoding (greedy and sampled requests) when set.
     #[arg(long)]
     draft_fold: Option<PathBuf>,
-    /// Engine back end: DFlash2 checkpoint directory (`model.safetensors`); speculative decoding
-    /// with DFlash2 instead of DSpark when set.
+    /// Engine back end: DFlash2 / PHOTON checkpoint directory (`model.safetensors`); speculative decoding
+    /// with DFlash2 / PHOTON instead of DSpark when set.
     #[arg(long)]
     draft_dflash2: Option<PathBuf>,
+    /// Engine back end: drafter architecture override (`auto`, `dflash2`, `photon`).
+    #[arg(long, value_enum, default_value_t = DrafterArchArg::Auto)]
+    drafter_arch: DrafterArchArg,
     /// Engine back end: drafter positions per slot (a session speculates while its rows stay below them;
     /// defaults to 262,144 for both `--draft-dflash2` and `--draft-fold`).
     #[arg(long)]
@@ -183,6 +220,66 @@ struct Cli {
     /// Write one JSON line per step and phase (scheduler, runtime) with host timings to this file.
     #[arg(long)]
     step_log: Option<PathBuf>,
+}
+
+/// `--max-model-len`: the model's maximum context is the ceiling; 0 is not a limit.
+fn parse_max_model_len(s: &str) -> Result<u32, String> {
+    let limit = ink_model::dims::MAX_SESSION_TOKENS as u32;
+    let n: u32 = s.parse().map_err(|e| format!("not a number: {e}"))?;
+    if n == 0 || n > limit {
+        return Err(format!(
+            "--max-model-len must be in [1, {limit}] (the model's maximum context), got {n}"
+        ));
+    }
+    Ok(n)
+}
+
+/// The compiled limit of the drafter in force, as `(drafter name, most positions a session may speculate to)`, or
+/// `None` when no drafter is configured. The limit is the RoPE table minus the draft block, and (DFlash2) the
+/// global page-table row stride; the construction-time checks stay the single place that enforces it on the device.
+fn drafter_compiled_limit(cli: &Cli) -> Option<(&'static str, u32)> {
+    if cli.draft_dflash2.is_some() {
+        let rope = ink_model::dflash2::COS_SIN_POS.saturating_sub(ink_model::dflash2::BLK);
+        let pages = ink_model::dflash2::GLOBAL_KPT * ink_model::dflash2::GLOBAL_PAGE;
+        Some(("DFlash2", rope.min(pages) as u32))
+    } else if cli.draft_fold.is_some() {
+        Some((
+            "DSpark",
+            (ink_model::drafter::COS_SIN_POS - ink_model::drafter::BLK) as u32,
+        ))
+    } else {
+        None
+    }
+}
+
+/// Validates the operator's length flags together; clear start-up errors beat scheduler discovery later.
+fn validate_length_flags(cli: &Cli) -> Result<()> {
+    // A drafter keeps one compiled context regardless of `--max-model-len`: sessions above it decode one row per
+    // step, so the server starts. A `--draft-ctx` above the drafter's own compiled limit can never work and is refused.
+    if let Some((name, limit)) = drafter_compiled_limit(cli) {
+        let ctx = cli.draft_ctx.unwrap_or(262_144);
+        if ctx == 0 {
+            anyhow::bail!("--draft-ctx must be at least 1");
+        }
+        if ctx > limit {
+            anyhow::bail!(
+                "--draft-ctx ({ctx}) exceeds the {name} drafter's compiled limit ({limit} positions: RoPE table and, for DFlash2, the global page table); the drafter's compiled context is its ceiling, not --max-model-len"
+            );
+        }
+    }
+
+    if let Some(cap) = cli.session_cap {
+        if cap == 0 {
+            anyhow::bail!("--session-cap must be at least 1");
+        }
+        if cap > u64::from(cli.max_model_len) {
+            anyhow::bail!(
+                "--session-cap ({cap}) must not exceed --max-model-len ({}): --session-cap is a lower override, not an upper one",
+                cli.max_model_len
+            );
+        }
+    }
+    Ok(())
 }
 
 /// `NAME=ARGS` of `--mock-tool-call`: a tool name and a JSON object, written back as compact JSON.
@@ -290,13 +387,40 @@ fn sched_config(cli: &Cli) -> Config {
         cfg.max_prefill_rows = cfg.max_prefill_rows.max(rows);
         cfg.t_max = cfg.t_max.max(rows + 64);
     }
-    if let Some(n) = cli.session_cap {
-        cfg.session_cap_tokens = n;
-    }
+    // The session cap defaults to the configured model maximum clamped to the KV pool;
+    // --session-cap is the explicit lower override.
+    let pool = cli.kv_pool_tokens.unwrap_or(Config::default().pool_tokens);
+    cfg.session_cap_tokens = match cli.session_cap {
+        Some(cap) => cap,
+        None => u64::from(cli.max_model_len).min(pool),
+    };
     if let Some(n) = cli.kv_pool_tokens {
         cfg.pool_tokens = n;
     }
+    cfg.mask_ms_hard = cli.mask_ms_hard;
+    cfg.mask_budget_min_masks = cli.mask_budget_min_masks;
+    cfg.mask_ms_mean = cli.mask_ms_mean;
+    tracing::info!(
+        max_running = cfg.max_running,
+        session_cap_tokens = cfg.session_cap_tokens,
+        kv_pool_tokens = cfg.pool_tokens,
+        mask_ms_hard = cfg.mask_ms_hard,
+        mask_budget_min_masks = cfg.mask_budget_min_masks,
+        mask_ms_mean = cfg.mask_ms_mean,
+        "scheduler limits"
+    );
     cfg
+}
+
+/// The session length the engine's memory plan is sized for: the scheduler's effective cap, bounded by the runtime's
+/// own pages (as `EngineBackend::spawn` narrows the scheduler to them).
+fn engine_max_session_tokens(cli: &Cli, sched: &Config) -> u32 {
+    u32::try_from(
+        sched
+            .session_cap_tokens
+            .min(u64::from(cli.kv_pages) * ink_model::dflash2::GLOBAL_PAGE as u64),
+    )
+    .unwrap_or(ink_model::dims::MAX_SESSION_TOKENS as u32)
 }
 
 fn fake_backend(cli: &Cli) -> Result<EngineBackend> {
@@ -345,6 +469,9 @@ fn engine_backend(cli: &Cli) -> Result<(EngineBackend, Source)> {
         .clone()
         .context("--backend engine needs --gemm-algos (pinned cuBLASLt algorithms)")?;
     let default_cfg = EngineConfig::default();
+    let sched_cfg = sched_config(cli);
+    // The engine's memory plan grows with the effective session cap.
+    let max_session_tokens = engine_max_session_tokens(cli, &sched_cfg);
     let max_chunk = cli.prefill_chunk.unwrap_or(DEFAULT_ENGINE_PREFILL_CHUNK);
     let config = EngineConfig {
         model_dir: cli.model_dir.clone(),
@@ -356,6 +483,7 @@ fn engine_backend(cli: &Cli) -> Result<(EngineBackend, Source)> {
         graphs: Graphs::On,
         graph_mem: cli.graph_mem_mib << 20,
         kv_fp8: cli.kv_fp8,
+        max_session_tokens,
         ..default_cfg
     };
     let call_rows = CallRows::parse(&cli.verify_call_rows).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -372,17 +500,24 @@ fn engine_backend(cli: &Cli) -> Result<(EngineBackend, Source)> {
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(cli.lookup_min);
     let draft = if let Some(dflash2_dir) = cli.draft_dflash2.clone() {
-        let df2_cfg = ink_model::dflash2::DFlash2Config::load(&dflash2_dir)
-            .with_context(|| format!("reading DFlash2 config in {}", dflash2_dir.display()))?;
-        let default_ctx = if df2_cfg.has_global() {
-            ink_model::dflash2::GLOBAL_DEFAULT_CTX
-        } else {
+        let photon_cfg = ink_model::photon::PhotonConfig::try_load(&dflash2_dir)
+            .with_context(|| format!("reading PHOTON config in {}", dflash2_dir.display()))?;
+        let default_ctx = if photon_cfg.is_some() {
             262_144
+        } else {
+            let df2_cfg = ink_model::dflash2::DFlash2Config::load(&dflash2_dir)
+                .with_context(|| format!("reading DFlash2 config in {}", dflash2_dir.display()))?;
+            if df2_cfg.has_global() {
+                ink_model::dflash2::GLOBAL_DEFAULT_CTX
+            } else {
+                262_144
+            }
         };
         Some(DraftConfig {
             model_dir: cli.model_dir.clone(),
             fold_bin: PathBuf::new(),
             dflash2_dir: Some(dflash2_dir),
+            drafter_arch: cli.drafter_arch.into(),
             sessions: cli.slots,
             max_ctx: cli.draft_ctx.unwrap_or(default_ctx),
             head: HeadPrecision::Int8,
@@ -401,6 +536,7 @@ fn engine_backend(cli: &Cli) -> Result<(EngineBackend, Source)> {
             model_dir: cli.model_dir.clone(),
             fold_bin,
             dflash2_dir: None,
+            drafter_arch: cli.drafter_arch.into(),
             sessions: cli.slots,
             max_ctx: cli.draft_ctx.unwrap_or(262_144),
             head: HeadPrecision::Int8,
@@ -416,7 +552,8 @@ fn engine_backend(cli: &Cli) -> Result<(EngineBackend, Source)> {
         .map(|p| File::create(p).with_context(|| format!("creating {}", p.display())))
         .transpose()?;
     let (id_tx, id_rx) = std::sync::mpsc::sync_channel(1);
-    let backend = EngineBackend::spawn(sched_config(cli), move || {
+    tracing::info!(max_session_tokens, "engine memory plan");
+    let backend = EngineBackend::spawn(sched_cfg, move || {
         let rt = ink_runtime::Engine::new(&config).map_err(StartError::Engine)?;
         tracing::info!(runtime = ?rt.identity(), "Rust engine ready");
         let _ = id_tx.send(rt.identity());
@@ -425,6 +562,13 @@ fn engine_backend(cli: &Cli) -> Result<(EngineBackend, Source)> {
             Some(d) => RuntimeAdapter::with_drafter(rt, &config, d, trace)?,
             None => RuntimeAdapter::new(rt, &config),
         };
+        if let Some(d) = &draft {
+            tracing::info!(
+                speculates_below = d.max_ctx,
+                "sessions speculate while their rows stay below position {} (the drafter's compiled positions)",
+                d.max_ctx
+            );
+        }
         tracing::info!(drafter = ?draft, "runtime adapter ready");
         Ok::<_, StartError>(adapter)
     })?;
@@ -506,37 +650,42 @@ async fn termination() -> Result<()> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    validate_length_flags(&cli)?;
     init_logging(cli.step_log.as_deref())?;
     tracing::info!("ink-server {}", ink_record::BUILD_LINE);
     let listener = bind_loopback(&cli.host, cli.port).await?;
     let addr = listener.local_addr()?;
     let tok = Arc::new(Tokenizer::load(&cli.model_dir).context("loading the tokenizer")?);
-    let (backend, vocab_size, runtime): (Arc<dyn Backend>, _, _) = match cli.backend {
+    // The effective session cap: the configured one, narrowed by the runtime's KV pool (the mock
+    // back end has no scheduler and keeps the configured value).
+    let (backend, vocab_size, runtime, effective_cap): (Arc<dyn Backend>, _, _, u64) = match cli.backend {
         BackendKind::Mock => {
             let mock = mock_backend(
                 &tok,
                 Duration::from_millis(cli.mock_delay_ms),
                 cli.mock_tool_call.as_ref(),
             )?;
-            (Arc::new(mock), None, None)
+            (Arc::new(mock), None, None, u64::from(cli.max_model_len))
         }
         BackendKind::Fake => {
             let fake = fake_backend(&cli)?;
             tracing::info!(caps = ?fake.caps(), "scheduler running over FakeRuntime");
             let vocab = fake.caps().vocab;
-            (Arc::new(fake), Some(vocab), None)
+            let cap = fake.session_cap();
+            (Arc::new(fake), Some(vocab), None, cap)
         }
         BackendKind::Engine => {
             let (engine, identity) = engine_backend(&cli)?;
             tracing::info!(caps = ?engine.caps(), "scheduler running over the Rust engine runtime");
             let vocab = engine.caps().vocab;
-            (Arc::new(engine), Some(vocab), Some(identity))
+            let cap = engine.session_cap();
+            (Arc::new(engine), Some(vocab), Some(identity), cap)
         }
     };
     let cfg = ServerConfig {
         served_model_name: cli.served_model_name.clone(),
         model_dir: cli.model_dir.clone(),
-        max_model_len: cli.max_model_len,
+        max_model_len: u32::try_from(effective_cap).unwrap_or(ink_model::dims::MAX_SESSION_TOKENS as u32),
         prompt_tokens_details: cli.enable_prompt_tokens_details,
         system_fingerprint: cli.system_fingerprint.clone(),
         vocab_size,
@@ -585,7 +734,103 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_tool_call;
+    use super::{Cli, engine_max_session_tokens, parse_tool_call, sched_config};
+    use clap::Parser;
+
+    fn cli(args: &[&str]) -> Cli {
+        Cli::parse_from(
+            std::iter::once("ink-server")
+                .chain(args.iter().copied())
+                .chain(["--model-dir", "/model"]),
+        )
+    }
+
+    #[test]
+    fn engine_memory_plan_follows_the_effective_session_cap() {
+        // default unchanged
+        let c = cli(&[]);
+        assert_eq!(engine_max_session_tokens(&c, &sched_config(&c)), 262_144);
+        // the model maximum reaches the plan when the pool allows it
+        let c = cli(&[
+            "--backend",
+            "engine",
+            "--max-model-len",
+            "1048576",
+            "--kv-pages",
+            "1024",
+        ]);
+        assert_eq!(engine_max_session_tokens(&c, &sched_config(&c)), 1_048_576);
+        // a lower --session-cap override reaches it
+        let c = cli(&[
+            "--backend",
+            "engine",
+            "--max-model-len",
+            "1048576",
+            "--session-cap",
+            "300000",
+            "--kv-pages",
+            "1024",
+        ]);
+        assert_eq!(engine_max_session_tokens(&c, &sched_config(&c)), 300_000);
+        // a KV pool below the model maximum clamps it
+        let c = cli(&[
+            "--backend",
+            "engine",
+            "--max-model-len",
+            "1048576",
+            "--kv-pool-tokens",
+            "65536",
+            "--kv-pages",
+            "1024",
+        ]);
+        assert_eq!(engine_max_session_tokens(&c, &sched_config(&c)), 65_536);
+        // the runtime's own pages clamp it too
+        let c = cli(&["--backend", "engine", "--max-model-len", "1048576", "--kv-pages", "512"]);
+        assert_eq!(engine_max_session_tokens(&c, &sched_config(&c)), 524_288);
+    }
+
+    #[test]
+    fn draft_ctx_above_the_drafter_compiled_limit_is_refused() {
+        use super::validate_length_flags;
+        for (drafter, args) in [
+            ("DFlash2", vec!["--draft-dflash2", "/df2", "--draft-ctx", "262201"]),
+            ("DSpark", vec!["--draft-fold", "/fold.bin", "--draft-ctx", "270329"]),
+        ] {
+            let c = cli(&args);
+            let err = validate_length_flags(&c)
+                .expect_err(&format!("{drafter} limit"))
+                .to_string();
+            assert!(err.contains("--draft-ctx"), "{drafter}: {err}");
+            assert!(err.contains("compiled limit"), "{drafter}: {err}");
+        }
+        // at the compiled limit is fine
+        let c = cli(&["--draft-dflash2", "/df2", "--draft-ctx", "262200"]);
+        validate_length_flags(&c).expect("DFlash2 at its compiled limit");
+        let c = cli(&["--draft-fold", "/fold.bin", "--draft-ctx", "270328"]);
+        validate_length_flags(&c).expect("DSpark at its compiled limit");
+        // the default is within the compiled limit
+        let c = cli(&["--draft-fold", "/fold.bin"]);
+        validate_length_flags(&c).expect("default draft ctx");
+        // zero is refused
+        let c = cli(&["--draft-fold", "/fold.bin", "--draft-ctx", "0"]);
+        assert!(
+            validate_length_flags(&c)
+                .unwrap_err()
+                .to_string()
+                .contains("--draft-ctx"),
+            "zero draft ctx"
+        );
+        // --max-model-len above the drafter's positions starts: sessions past it decode one row
+        let c = cli(&[
+            "--backend",
+            "engine",
+            "--max-model-len",
+            "1048576",
+            "--draft-fold",
+            "/fold.bin",
+        ]);
+        validate_length_flags(&c).expect("max-model-len above the drafter's positions starts");
+    }
 
     #[test]
     fn mock_tool_call_flag_takes_a_name_and_a_json_object() {

@@ -18,7 +18,7 @@ use ink_runtime::RuntimeAdapter;
 use ink_sched::{Config, Drafting, EngineBackend, ModelRuntime, SegKind, Segment, StepError, StepPlan, Stop};
 
 /// What the fake engine saw, shared with the test.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Log {
     resets: Vec<usize>,
     forwards: Vec<Vec<(usize, Vec<i32>, usize)>>,
@@ -32,6 +32,10 @@ struct Log {
     /// Checkpoints taken and rollbacks made.
     checkpoints: Vec<(usize, usize)>,
     rollbacks: Vec<(usize, usize)>,
+    /// Saved token rows (slot).
+    saves: Vec<usize>,
+    /// `use_saved_row` calls (slot).
+    uses: Vec<usize>,
     /// The next `argmax_host` fails with this error (a failure after the forward call).
     fail_argmax: Option<RuntimeError>,
 }
@@ -49,11 +53,23 @@ struct FakeEngine {
     rows: Vec<i32>,
     /// Ids masked per logit row of the last call (the device argmax honours them).
     masked: Vec<Vec<i32>>,
+    /// Allow-masks per logit row of the last call (the device argmax honours them).
+    allowed: Vec<Option<Vec<u32>>>,
     /// Per logit row: its segment and the position its token is sampled at.
     row_seg: Vec<(usize, usize)>,
     log: Rc<RefCell<Log>>,
     /// Per slot the checkpoint position, when the engine has slot checkpoints.
     ckpt: Option<Vec<Option<usize>>>,
+    /// Per slot the saved token row (the checkpoint's last prompt token), when the engine has them.
+    saved: Vec<Option<SavedRow>>,
+}
+
+/// One saved token row: the (last prefill segment's) input id and the position the token after the prompt is
+/// sampled at.
+#[derive(Debug, Clone, Copy)]
+struct SavedRow {
+    x: i32,
+    pos: usize,
 }
 
 impl FakeEngine {
@@ -66,9 +82,11 @@ impl FakeEngine {
             committed: true,
             rows: Vec::new(),
             masked: Vec::new(),
+            allowed: Vec::new(),
             row_seg: Vec::new(),
             log,
             ckpt: None,
+            saved: vec![None; slots],
         }
     }
 
@@ -83,11 +101,39 @@ impl SlotCheckpoints for FakeEngine {
         let len = self.lengths[slot];
         assert!(len > 0, "checkpoint of an empty slot");
         self.ckpt.as_mut().expect("checkpoints")[slot] = Some(len);
+        self.saved[slot] = None;
         self.log.borrow_mut().checkpoints.push((slot, len));
         Ok(())
     }
     fn checkpoint_pos(&self, slot: usize) -> Option<usize> {
         self.ckpt.as_ref().and_then(|c| c[slot])
+    }
+    fn saved_row_supported(&self) -> bool {
+        true
+    }
+    fn save_token_row(&mut self, slot: usize, row: usize) -> Result<(), RuntimeError> {
+        let Some(&x) = self.rows.get(row) else {
+            return Err(RuntimeError::request(format!("row {row} outside the last call")));
+        };
+        let Some(&(_, pos)) = self.row_seg.get(row) else {
+            return Err(RuntimeError::request(format!("row {row} outside the last call")));
+        };
+        self.saved[slot] = Some(SavedRow { x, pos });
+        self.log.borrow_mut().saves.push(slot);
+        Ok(())
+    }
+    fn use_saved_row(&mut self, slot: usize) -> Result<(), RuntimeError> {
+        let Some(saved) = self.saved[slot] else {
+            return Err(RuntimeError::request(format!("slot {slot} has no saved row")));
+        };
+        self.log.borrow_mut().uses.push(slot);
+        self.rows = vec![saved.x];
+        self.row_seg = vec![(0, saved.pos)];
+        self.masked = vec![Vec::new()];
+        self.allowed = vec![None];
+        self.pending = vec![(slot, 0)];
+        self.committed = false;
+        Ok(())
     }
     fn rollback(&mut self, slot: usize, pos: usize) -> Result<(), RuntimeError> {
         if self.checkpoint_pos(slot) != Some(pos) || pos > self.lengths[slot] {
@@ -120,6 +166,7 @@ impl Runtime for FakeEngine {
         if let Some(c) = &mut self.ckpt {
             c[slot] = None;
         }
+        self.saved[slot] = None;
         self.log.borrow_mut().resets.push(slot);
         Ok(())
     }
@@ -151,6 +198,7 @@ impl Runtime for FakeEngine {
             .map(|s| *s.ids.last().expect("rows"))
             .collect();
         self.masked = vec![Vec::new(); self.rows.len()];
+        self.allowed = vec![None; self.rows.len()];
         self.row_seg = segs
             .iter()
             .enumerate()
@@ -209,11 +257,27 @@ impl Runtime for FakeEngine {
         self.log.borrow_mut().argmax_reads += 1;
         out.clear();
         out.extend(
-            self.rows.iter().zip(&self.masked).take(rows).map(
-                |(&x, m)| {
-                    if m.contains(&next_of(x)) { x % 7 } else { next_of(x) }
-                },
-            ),
+            self.rows
+                .iter()
+                .zip(&self.masked)
+                .zip(&self.allowed)
+                .take(rows)
+                .map(|((&x, m), a)| {
+                    let mut t = if m.contains(&next_of(x)) { x % 7 } else { next_of(x) };
+                    if let Some(a) = a {
+                        // an id whose bit is clear is never sampled: the argmax downgrades to the lowest admitted one
+                        let clear = |v: usize| v / 32 >= a.len() || a[v / 32] & (1 << (v % 32)) == 0;
+                        if clear(t as usize) {
+                            for v in 0..32 * a.len() {
+                                if !clear(v) {
+                                    t = v as i32;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    t
+                }),
         );
         Ok(())
     }
@@ -222,6 +286,14 @@ impl Runtime for FakeEngine {
             m.extend_from_slice(ids);
         }
         self.log.borrow_mut().masks.push((first, rows, ids.to_vec()));
+        Ok(())
+    }
+    fn mask_allowed(&mut self, row: usize, allowed: &[u32]) -> Result<(), RuntimeError> {
+        let slot = self
+            .allowed
+            .get_mut(row)
+            .ok_or_else(|| RuntimeError::request(format!("row {row} outside the last call")))?;
+        *slot = Some(allowed.to_vec());
         Ok(())
     }
     fn logits_host(&self, rows: usize, out: &mut Vec<f32>) -> Result<(), RuntimeError> {
@@ -294,6 +366,7 @@ fn seg(seq: u64, slot: u32, kind: SegKind, pos0: u32, tokens: Vec<i32>, samples:
             ..SamplingParams::default()
         },
         stop: Stop::default(),
+        allowed: None,
     }
 }
 
@@ -797,4 +870,601 @@ fn min_tokens_masks_stop_ids_before_sampling() {
         (2, vec![21, 6])
     );
     assert_eq!((log.borrow().logit_copies, log.borrow().masks.len()), (1, 1));
+}
+
+/// The scheduler configuration a test derives from the adapter's caps.
+fn sched_for(a: &RuntimeAdapter) -> ink_sched::Scheduler {
+    let c = a.caps();
+    ink_sched::Scheduler::new(Config {
+        slots: c.max_slots,
+        max_running: c.max_slots.min(4),
+        max_decode_rows: c.max_decode_rows,
+        spec_k: 0,
+        pool_tokens: 16 * 1024,
+        session_cap_tokens: 16 * 1024,
+        drafting: c.drafter,
+        trim_parked_pages: false,
+        prefix_reuse: ink_sched::PrefixReuse::ExactResume,
+        ..Config::default()
+    })
+    .expect("config")
+}
+
+/// A constrained segment of a plain call reports its mask computations and microseconds; an unconstrained segment
+/// reports zeros. The constraint sleeps 2 ms in `allowed` (one test only).
+#[test]
+fn plain_call_reports_mask_stats_for_a_constrained_segment() {
+    use ink_backend::TokenConstraint;
+
+    #[derive(Debug)]
+    struct Sleepy;
+    impl TokenConstraint for Sleepy {
+        fn allowed(&self) -> Option<Arc<[u32]>> {
+            std::thread::sleep(Duration::from_millis(2));
+            Some(vec![1].into())
+        }
+        fn advance(&mut self, _token: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn boxed_clone(&self) -> Box<dyn TokenConstraint> {
+            Box::new(Self)
+        }
+    }
+
+    let (mut a, _) = adapter(2);
+    let mut s = sched_for(&a);
+    let constrained = GenRequest {
+        id: 1,
+        prompt: vec![10, 11, 12],
+        max_new_tokens: 8,
+        sampling: SamplingParams {
+            temperature: 0.0,
+            ..SamplingParams::default()
+        },
+        constraint: Some(Box::new(Sleepy)),
+        ..GenRequest::default()
+    };
+    let plain = GenRequest {
+        id: 2,
+        prompt: vec![20, 21],
+        max_new_tokens: 8,
+        sampling: SamplingParams {
+            temperature: 0.0,
+            ..SamplingParams::default()
+        },
+        ..GenRequest::default()
+    };
+    s.add(constrained, 0.0).expect("add");
+    s.add(plain, 0.0).expect("add");
+    let mut found = false;
+    let mut step = 0_u32;
+    while !found {
+        let p = s.plan(f64::from(step));
+        assert!(!p.is_empty(), "an empty plan with two live requests");
+        let r = a.step(&p).expect("step");
+        for (res, g) in r.iter().zip(p.segs.iter().filter(|g| g.samples)) {
+            if g.allowed.is_some() {
+                assert!(res.masks.count >= 1, "{res:?}");
+                assert!(res.masks.micros > 0, "{res:?}");
+                assert!(res.masks.max_micros >= res.masks.micros, "{res:?}");
+                found = true;
+            } else {
+                assert_eq!(res.masks, Default::default());
+            }
+        }
+        if found {
+            break;
+        }
+        let _ = s.commit(&p, &r, f64::from(step));
+        step += 1;
+        assert!(step < 100, "no progress");
+    }
+}
+
+/// A verify segment whose rows pass the drafter's `max_ctx` is refused: the drafter's positions are its ceiling and
+/// the adapter never runs a verify segment past them (the scheduler plans one-row decodes there instead).
+#[test]
+fn a_verify_segment_past_the_drafter_positions_is_refused() {
+    use ink_rt_api::{
+        AcceptBufs, DRAFTS, DevBuf, DevSeg, DraftConfig, Drafter, HeadPrecision, KvPrecision, VerifyWidth,
+    };
+    /// A minimal stand-in drafter: nothing is ever drafted here, so the refusal must happen before any of it.
+    #[derive(Debug)]
+    struct StubDrafter {
+        drafts: DevBuf,
+    }
+    impl Drafter for StubDrafter {
+        unsafe fn commit_rows(
+            &mut self,
+            _feats: DevBuf,
+            _pos: DevBuf,
+            _sess: DevBuf,
+            _n: usize,
+        ) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn frnn(&mut self, _feats: DevBuf) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        unsafe fn set_state(&mut self, _anchor: DevBuf, _pos: DevBuf) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn draft(&mut self) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn draft_sessions(&mut self, _sessions: &[usize]) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn drafts(&self) -> DevBuf {
+            self.drafts
+        }
+    }
+
+    /// A model-free device: allocations hand out made-up addresses; nothing is ever read.
+    struct StubEngine {
+        lengths: Vec<usize>,
+        pages: Vec<usize>,
+        free_pages: usize,
+        next: u64,
+        /// Slots and row counts of the last forward call.
+        last: Vec<(usize, usize)>,
+    }
+    impl StubEngine {
+        fn new(slots: usize) -> Self {
+            Self {
+                lengths: vec![0; slots],
+                pages: vec![0; slots],
+                free_pages: 16,
+                next: 0x8000,
+                last: Vec::new(),
+            }
+        }
+    }
+    impl Runtime for StubEngine {
+        fn identity(&self) -> Source {
+            Source::this_build()
+        }
+        fn reset_slot(&mut self, slot: usize) -> Result<(), RuntimeError> {
+            self.lengths[slot] = 0;
+            self.pages[slot] = 0;
+            Ok(())
+        }
+        fn length(&self, slot: usize) -> Result<usize, RuntimeError> {
+            self.lengths
+                .get(slot)
+                .copied()
+                .ok_or_else(|| RuntimeError::request("no slot"))
+        }
+        fn free_pages(&self) -> Result<usize, RuntimeError> {
+            Ok(self.free_pages)
+        }
+        fn forward(&mut self, segs: &[SegIn<'_>]) -> Result<usize, RuntimeError> {
+            for s in segs {
+                let need = (self.lengths[s.slot] + s.ids.len()).div_ceil(1024);
+                while self.pages[s.slot] < need {
+                    if self.free_pages == 0 {
+                        return Err(RuntimeError::request("page pool exhausted"));
+                    }
+                    self.free_pages -= 1;
+                    self.pages[s.slot] += 1;
+                }
+            }
+            self.last = segs.iter().map(|s| (s.slot, s.ids.len())).collect();
+            Ok(segs.iter().map(|s| if s.logits == 1 { 1 } else { 0 }).sum::<usize>())
+        }
+        fn commit(&mut self, kept: &[u32]) -> Result<(), RuntimeError> {
+            for (&(slot, m), &k) in self.last.iter().zip(kept) {
+                assert!(k as usize <= m);
+                self.lengths[slot] += k as usize;
+            }
+            Ok(())
+        }
+        fn logits_host(&self, _rows: usize, _out: &mut Vec<f32>) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn argmax_host(&self, rows: usize, out: &mut Vec<i32>) -> Result<(), RuntimeError> {
+            out.extend(std::iter::repeat_n(0, rows));
+            Ok(())
+        }
+        fn set_graphs(&mut self, _: Graphs) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn set_glue(&mut self, _: Glue) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn set_tap(&mut self, _: Option<TapFn>) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn stats(&self) -> Result<RuntimeStats, RuntimeError> {
+            Ok(RuntimeStats::default())
+        }
+        fn marks(&mut self) -> Result<Vec<(String, f32)>, RuntimeError> {
+            Ok(Vec::new())
+        }
+        fn dump(&mut self, _: Dump, _: &std::path::Path) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn spec(&mut self) -> Option<&mut dyn SpecRuntime> {
+            Some(self)
+        }
+    }
+    impl SpecRuntime for StubEngine {
+        fn alloc(&mut self, bytes: usize) -> Result<DevBuf, RuntimeError> {
+            self.next += bytes.max(4) as u64 + 256;
+            Ok(DevBuf::new(self.next, bytes))
+        }
+        fn upload(&mut self, _dst: DevBuf, _src: &[i32]) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn download(&mut self, _src: DevBuf, dst: &mut [i32]) -> Result<(), RuntimeError> {
+            dst.fill(0);
+            Ok(())
+        }
+        unsafe fn forward_dev(&mut self, _segs: &[DevSeg]) -> Result<usize, RuntimeError> {
+            Ok(0)
+        }
+        fn build_verify_ids(
+            &mut self,
+            _anchor: DevBuf,
+            _drafts: DevBuf,
+            _vids: DevBuf,
+            _n: usize,
+            _k: usize,
+        ) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn spec_accept(&mut self, _b: &AcceptBufs, _k: usize, _res: &mut Vec<i32>) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        unsafe fn gather_feats(&mut self, _rows: DevBuf, _n: usize, _dst: DevBuf) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn create_drafter(&mut self, _config: &DraftConfig) -> Result<Box<dyn Drafter>, RuntimeError> {
+            Ok(Box::new(StubDrafter {
+                drafts: DevBuf::new(0x4000, DRAFTS * 4),
+            }))
+        }
+    }
+
+    const CTX: u32 = 2048;
+    let rt = StubEngine::new(2);
+    let config = config(2);
+    let draft = DraftConfig {
+        model_dir: std::path::PathBuf::from("/model"),
+        fold_bin: std::path::PathBuf::from("/fold.bin"),
+        dflash2_dir: None,
+        drafter_arch: ink_rt_api::DrafterArch::Auto,
+        sessions: 2,
+        max_ctx: CTX,
+        head: HeadPrecision::Int8,
+        global_kv: KvPrecision::Bf16,
+        verify: VerifyWidth::Full,
+        lookup: 0,
+        lookup_min: 8,
+    };
+    let mut a = RuntimeAdapter::with_drafter(Box::new(rt), &config, &draft, None).expect("drafter");
+    // fill slot 0 with rows below the drafter's positions
+    let fill = plan(
+        vec![seg(1, 0, SegKind::Prefill, 0, vec![0; 2044], false, true)],
+        vec![1],
+    );
+    a.step(&fill).expect("fill");
+    // a verify segment whose rows pass the positions: the drafter's ceiling, refused
+    let pos0 = CTX - 4;
+    let mut verify = seg(1, 0, SegKind::Decode, pos0, vec![7], true, false);
+    verify.width = 8;
+    verify.pages = (0..(pos0 as usize + 8).div_ceil(1024)).map(|p| p as u32).collect();
+    let e = a.step(&plan(vec![verify], vec![])).expect_err("refused");
+    assert!(e.to_string().contains("the rows pass the drafter's positions"), "{e}");
+}
+
+// ---------------------------------------------------------------------------
+// exact retry: serve an identical re-sent prompt from the parked slot's saved row
+// ---------------------------------------------------------------------------
+
+struct RetryRig {
+    a: RuntimeAdapter,
+    s: ink_sched::Scheduler,
+    log: Rc<RefCell<Log>>,
+    now: f64,
+}
+
+/// Scheduler + adapter pair for the exact-retry tests: slot checkpoints, the saved-token-row path on.
+fn retry_rig(slots: u32, exact_retry: bool) -> RetryRig {
+    let log = Rc::new(RefCell::new(Log::default()));
+    let rt = FakeEngine::new(slots as usize, Rc::clone(&log)).with_checkpoints();
+    let a = RuntimeAdapter::new(Box::new(rt), &config(slots));
+    assert!(a.caps().slot_rollback);
+    assert_eq!(a.caps().exact_retry, exact_retry, "cap follows the runtime's support");
+    let caps = a.caps();
+    let mut cfg = Config {
+        slots: caps.max_slots,
+        max_running: 2,
+        pool_tokens: u64::from(caps.kv_pages.expect("own pages")) * 1024,
+        session_cap_tokens: 16 * 1024,
+        spec_k: 0,
+        prefix_reuse: ink_sched::PrefixReuse::SlotRollback,
+        trim_parked_pages: false,
+        exact_retry,
+        ..Config::default()
+    };
+    cfg.max_chunk = 2048;
+    let s = ink_sched::Scheduler::new(cfg).expect("config");
+    RetryRig { a, s, log, now: 0.0 }
+}
+
+fn greedy_request(id: u64, prompt: Vec<i32>, max_new: u32) -> GenRequest {
+    GenRequest {
+        id,
+        prompt,
+        max_new_tokens: max_new,
+        sampling: SamplingParams {
+            temperature: 0.0,
+            ..SamplingParams::default()
+        },
+        ..GenRequest::default()
+    }
+}
+
+/// Drives one sequence to its finish event; returns its tokens and the first event's cached count.
+fn run_to_done(rig: &mut RetryRig, id: u64) -> (Vec<i32>, Option<u32>) {
+    let mut toks = Vec::new();
+    let mut cached = None;
+    loop {
+        let p = rig.s.plan(rig.now);
+        if p.is_empty() {
+            rig.now += 10.0;
+            continue;
+        }
+        let r = rig.a.step(&p).expect("step");
+        let events = rig.s.commit(&p, &r, rig.now);
+        let mut finished = false;
+        for e in events {
+            if e.seq != id {
+                continue;
+            }
+            if cached.is_none() {
+                cached = e.num_cached_tokens;
+            }
+            toks.extend(e.tokens.iter().copied());
+            finished |= e.finish.is_some();
+        }
+        rig.now += 10.0;
+        if finished {
+            return (toks, cached);
+        }
+    }
+}
+
+/// The same request driven cold (fresh rig, fresh scheduler): no reuse, no parked sequence.
+fn cold_run(r: &GenRequest) -> Vec<i32> {
+    let mut rig = retry_rig(2, true);
+    rig.s.add(r.clone(), 0.0).expect("add");
+    let (toks, _) = run_to_done(&mut rig, r.id);
+    toks
+}
+
+#[test]
+fn an_exact_retry_reuses_the_whole_prompt_and_matches_a_cold_run() {
+    let prompt: Vec<i32> = (0..3000).map(|i| (i * 7) % 900 + 1).collect();
+    let mut rig = retry_rig(2, true);
+    rig.s.add(greedy_request(1, prompt.clone(), 5), 0.0).expect("add");
+    let (_, _) = run_to_done(&mut rig, 1);
+    rig.s.add(greedy_request(2, prompt.clone(), 5), rig.now).expect("add");
+    let (toks, cached) = run_to_done(&mut rig, 2);
+    let want = cold_run(&greedy_request(2, prompt.clone(), 5));
+    assert_eq!(toks, want, "the retry's tokens equal a cold run of the same request");
+    assert_eq!(cached, Some(3000), "the whole prompt (P) is cached, not P - 1");
+}
+
+#[test]
+fn an_exact_retry_after_a_follow_up_turn() {
+    let prompt: Vec<i32> = (0..3000).map(|i| (i * 13) % 900 + 1).collect();
+    let mut rig = retry_rig(2, true);
+    rig.s.add(greedy_request(1, prompt.clone(), 3), 0.0).expect("add");
+    let (_, _) = run_to_done(&mut rig, 1);
+    // the first retry: runs to its budget and parks again
+    rig.s.add(greedy_request(2, prompt.clone(), 5), rig.now).expect("add");
+    let (first, cached) = run_to_done(&mut rig, 2);
+    assert_eq!(cached, Some(3000));
+    // a second retry of the same prompt, after the first retry parked
+    rig.s.add(greedy_request(3, prompt.clone(), 5), rig.now).expect("add");
+    let (toks, cached) = run_to_done(&mut rig, 3);
+    let want = cold_run(&greedy_request(3, prompt.clone(), 5));
+    assert_eq!(toks, want, "the second retry's tokens equal a cold run");
+    assert_eq!(cached, Some(3000), "the whole prompt (P) is cached");
+    let want2 = cold_run(&greedy_request(2, prompt.clone(), 5));
+    assert_eq!(first, want2, "the first retry matches a cold run of the same request");
+}
+
+#[test]
+fn a_retry_samples_with_its_own_parameters_and_masks() {
+    let prompt: Vec<i32> = (0..2000).map(|i| (i * 17) % 900 + 1).collect();
+    // (a) different temperature and seed
+    let sampled = GenRequest {
+        id: 2,
+        prompt: prompt.clone(),
+        max_new_tokens: 4,
+        sampling: SamplingParams {
+            temperature: 1.0,
+            seed: Some(7),
+            ..SamplingParams::default()
+        },
+        ..GenRequest::default()
+    };
+    let mut rig = retry_rig(2, true);
+    rig.s.add(greedy_request(1, prompt.clone(), 4), 0.0).expect("add");
+    let _ = run_to_done(&mut rig, 1);
+    rig.s.add(sampled.clone(), rig.now).expect("add");
+    let (toks, cached) = run_to_done(&mut rig, 2);
+    assert_eq!(
+        toks,
+        cold_run(&sampled),
+        "retry with temperature and seed samples with ITS parameters"
+    );
+    assert_eq!(cached, Some(2000));
+    // (b) its own min-tokens mask, applied to the saved row before the draw
+    let next = next_of(*prompt.last().expect("prompt"));
+    let masked = GenRequest {
+        id: 2,
+        prompt: prompt.clone(),
+        max_new_tokens: 4,
+        sampling: SamplingParams {
+            temperature: 0.0,
+            ..SamplingParams::default()
+        },
+        stop_token_ids: vec![next],
+        min_new_tokens: 2,
+        min_tokens_masked: vec![next],
+        ..GenRequest::default()
+    };
+    let mut rig = retry_rig(2, true);
+    rig.s.add(greedy_request(1, prompt.clone(), 4), 0.0).expect("add");
+    let _ = run_to_done(&mut rig, 1);
+    rig.s.add(masked.clone(), rig.now).expect("add");
+    let (toks, _) = run_to_done(&mut rig, 2);
+    assert_eq!(toks, cold_run(&masked), "the retry's mask is applied to its own row");
+    assert_ne!(toks[0], next, "the stop id is masked before the draw");
+}
+
+#[test]
+fn a_strict_prefix_shorter_than_the_checkpoint_does_not_use_the_saved_row() {
+    let prompt: Vec<i32> = (0..3000).map(|i| (i * 11) % 900 + 1).collect();
+    let mut rig = retry_rig(2, true);
+    rig.s.add(greedy_request(1, prompt.clone(), 1), 0.0).expect("add");
+    let _ = run_to_done(&mut rig, 1);
+    let prefix = prompt[..2500].to_vec();
+    rig.s.add(greedy_request(2, prefix.clone(), 3), rig.now).expect("add");
+    let p = rig.s.plan(rig.now);
+    assert!(
+        p.segs.iter().all(|g| g.kind != SegKind::Reuse),
+        "no retry for a strict prefix shorter than the checkpoint: {p:?}"
+    );
+    let (toks, cached) = run_to_done(&mut rig, 2);
+    assert_eq!(cached, Some(0), "a strict prefix gets no cached tokens");
+    assert_eq!(toks, cold_run(&greedy_request(2, prefix.clone(), 3)));
+    assert!(
+        rig.log.borrow().uses.is_empty(),
+        "the saved row is not used: {:?}",
+        rig.log.borrow().uses
+    );
+}
+
+// ------------------------------------------------------------------
+// normal path: the same calls as master for a cold request and a follow-up
+// ------------------------------------------------------------------
+
+fn drive_normal(exact_retry: bool, follow_up: bool) -> Log {
+    let log = Rc::new(RefCell::new(Log::default()));
+    let rt = FakeEngine::new(1, Rc::clone(&log)).with_checkpoints();
+    let mut a = RuntimeAdapter::new(Box::new(rt), &config(1));
+    let caps = a.caps();
+    let mut cfg = Config {
+        slots: caps.max_slots,
+        max_running: 1,
+        pool_tokens: u64::from(caps.kv_pages.expect("own pages")) * 1024,
+        session_cap_tokens: 16 * 1024,
+        spec_k: 0,
+        prefix_reuse: ink_sched::PrefixReuse::SlotRollback,
+        trim_parked_pages: false,
+        exact_retry,
+        ..Config::default()
+    };
+    cfg.max_chunk = 2048;
+    let mut s = ink_sched::Scheduler::new(cfg).expect("config");
+    let mut now = 0.0;
+    let prompt: Vec<i32> = (0..3000).map(|i| (i * 5) % 900 + 1).collect();
+    s.add(greedy_request(1, prompt.clone(), 2), 0.0).expect("add");
+    loop {
+        let p = s.plan(now);
+        if p.is_empty() {
+            now += 10.0;
+            continue;
+        }
+        let r = a.step(&p).expect("step");
+        let events = s.commit(&p, &r, now);
+        now += 10.0;
+        if events.iter().any(|e| e.seq == 1 && e.finish.is_some()) {
+            break;
+        }
+    }
+    if follow_up {
+        let mut suffix = prompt.clone();
+        suffix.extend([41, 42, 43]);
+        s.add(greedy_request(2, suffix, 1), now).expect("add");
+        loop {
+            let p = s.plan(now);
+            if p.is_empty() {
+                now += 10.0;
+                continue;
+            }
+            let r = a.step(&p).expect("step");
+            let events = s.commit(&p, &r, now);
+            now += 10.0;
+            if events.iter().any(|e| e.seq == 2 && e.finish.is_some()) {
+                break;
+            }
+        }
+    }
+    let _ = a;
+    log.borrow().clone()
+}
+
+type CallPins = (
+    Vec<Vec<(usize, Vec<i32>, usize)>>,
+    Vec<Vec<u32>>,
+    usize,
+    usize,
+    Vec<(usize, usize)>,
+    Vec<usize>,
+);
+
+fn log_pins(log: &Log) -> CallPins {
+    (
+        log.forwards.clone(),
+        log.commits.clone(),
+        log.argmax_reads,
+        log.sample_reads,
+        log.checkpoints.clone(),
+        log.uses.clone(),
+    )
+}
+
+#[test]
+fn the_normal_path_issues_the_same_calls_as_master_for_a_cold_request() {
+    let off = drive_normal(false, false);
+    let on = drive_normal(true, false);
+    assert_eq!(
+        log_pins(&off),
+        log_pins(&on),
+        "cold request: forwards, commits, argmax, sample, checkpoints identical"
+    );
+    assert!(
+        on.uses.is_empty(),
+        "the normal path never uses the saved row: {:?}",
+        on.uses
+    );
+    assert_eq!(on.saves.len(), on.checkpoints.len(), "the saves follow the checkpoints");
+}
+
+#[test]
+fn the_normal_path_issues_the_same_calls_as_master_for_a_longer_follow_up() {
+    let off = drive_normal(false, true);
+    let on = drive_normal(true, true);
+    assert_eq!(
+        log_pins(&off),
+        log_pins(&on),
+        "follow-up: forwards, commits, argmax, sample, checkpoints identical"
+    );
+    assert!(
+        on.uses.is_empty(),
+        "the normal path never uses the saved row: {:?}",
+        on.uses
+    );
+    assert_eq!(
+        on.rollbacks,
+        vec![(0, 3000)],
+        "the follow-up rolls back to the prompt end"
+    );
+    assert_eq!(on.saves.len(), on.checkpoints.len());
 }

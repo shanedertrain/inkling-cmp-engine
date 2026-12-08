@@ -183,3 +183,25 @@ fn chat_outputs_decode_to_config_b_text() {
     println!("PARITY chat outputs: exact {exact}, trailing white space {ws}, stop string {stop}, tool call {tool}");
     report("chat outputs: ids -> reasoning+content prefix", &bad, cases.len());
 }
+
+/// `Tokenizer::token_bytes` (the constrained decoder's vocabulary): every id of the real vocabulary has bytes; they
+/// decode to the tokenizer's own text of that id (lossy where the token ends inside a character); and the bytes of an
+/// encoding concatenate to the exact text, multi-byte characters split across tokens included.
+#[test]
+fn token_bytes_are_the_exact_bytes() {
+    let Some(tok) = tokenizer() else { return };
+    let n = u32::try_from(tok.vocab_size()).expect("fits");
+    let mut partial = 0;
+    for id in 0..n {
+        let bytes = tok.token_bytes(id).unwrap_or_else(|| panic!("id {id} has bytes"));
+        let text = tok.decode(&[id], false).expect("decodes");
+        assert_eq!(String::from_utf8_lossy(&bytes), text, "id {id}");
+        partial += usize::from(std::str::from_utf8(&bytes).is_err());
+    }
+    println!("TOKEN_BYTES {n} ids, {partial} not valid UTF-8 on their own");
+    assert!(partial > 0, "the vocabulary has tokens that end inside a character");
+    let s = "naïve café 漢字 😀 𝔘𝔫𝔦𝔠𝔬𝔡𝔢 ‽‽ ﷽ {\"k\": [1, 2.5e-3]}\n";
+    let ids = tok.encode(s, Specials::Literal).expect("encodes");
+    let bytes: Vec<u8> = ids.iter().flat_map(|&id| tok.token_bytes(id).expect("bytes")).collect();
+    assert_eq!(bytes, s.as_bytes());
+}

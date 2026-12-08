@@ -222,12 +222,10 @@ fn identity_round_trips_through_json() {
 fn this_build_is_a_valid_identity_and_matches_the_version_line() {
     let src = Source::this_build();
     let id = Identity::new(src.clone(), "M2", []);
-    id.validate().expect("the embedded build identity is valid");
-    if let Ok(text) = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../BUILD_ID.json")) {
-        let build_id: Value = serde_json::from_str(&text).expect("BUILD_ID.json is json");
-        assert_eq!(id.lock_sha256, build_id["lock"].as_str().expect("lock"));
-        assert_eq!(id.vendor_sha256, build_id["vendor"].as_str().expect("vendor"));
-    }
+    id.validate().expect("the embedded BUILD_ID.json is valid");
+    let build_id: Value = serde_json::from_str(include_str!("../../../BUILD_ID.json")).expect("BUILD_ID.json is json");
+    assert_eq!(id.lock_sha256, build_id["lock"].as_str().expect("lock"));
+    assert_eq!(id.vendor_sha256, build_id["vendor"].as_str().expect("vendor"));
     assert!(BUILD_LINE.contains(&format!("commit={}", src.commit)), "{BUILD_LINE}");
     assert!(
         BUILD_LINE.starts_with(&format!("rust version={}", src.version)),

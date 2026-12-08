@@ -725,3 +725,62 @@ async fn http_malformed_bodies_are_client_errors() {
     eprintln!("malformed-input table ({} cases):\n{}", table.len(), table.join("\n"));
     assert_eq!(fetch(addr, Req::get("/health")).await.status, 200);
 }
+/// The operator's length flag, reported and enforced through the front end.
+/// A fitting request runs; a prompt plus max_tokens over the cap is the existing HTTP 400 path.
+#[tokio::test]
+async fn http_max_model_len_is_reported_and_enforced() {
+    for cap in [300_000u32, 524_288u32, 1_048_576u32] {
+        let tok = mini_tokenizer();
+        let backend = Arc::new(MockBackend::new());
+        backend.push(reply(&tok, "R.", "ok", 3));
+        let cfg = ServerConfig {
+            eos_token_id: u32::try_from(special(&tok, "<|content_model_end_sampling|>")).expect("small id"),
+            max_model_len: cap,
+            ..ServerConfig::default()
+        };
+        let fe = Frontend::new(Arc::clone(&tok), cfg, backend, fixed_hooks()).expect("front end");
+        let addr = serve(fe).await;
+        let models = fetch(addr, Req::get("/v1/models")).await;
+        assert_eq!(models.status, 200);
+        assert!(
+            models.text().contains(&format!("\"max_model_len\":{cap}")),
+            "cap {cap}: {}",
+            models.text()
+        );
+        // prompt + max_tokens over the cap -> the existing HTTP 400 path
+        let body = format!(
+            "{{\"model\":\"inkling-2-mini\",\"messages\":[{{\"role\":\"user\",\"content\":\"Hi\"}}],\"max_tokens\":{cap}}}"
+        );
+        let r = fetch(addr, Req::post("/v1/chat/completions", body.as_bytes())).await;
+        assert_eq!(r.status, 400, "cap {cap}: {}", r.text());
+        assert_eq!(r.header("content-type"), Some("application/json"));
+        // a fitting request runs
+        let body =
+            "{\"model\":\"inkling-2-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"max_tokens\":5}"
+                .to_string();
+        let r = fetch(addr, Req::post("/v1/chat/completions", body.as_bytes())).await;
+        assert_eq!(r.status, 200, "cap {cap}: {}", r.text());
+    }
+}
+
+/// A prompt just under the cap (300,000 tokens, one per byte) is admitted, not rejected.
+#[tokio::test]
+async fn http_prompt_at_the_300k_cap_is_admitted() {
+    let cap = 300_000u32;
+    let tok = mini_tokenizer();
+    let backend = Arc::new(MockBackend::new());
+    backend.push(reply(&tok, "R.", "ok", 3));
+    let cfg = ServerConfig {
+        eos_token_id: u32::try_from(special(&tok, "<|content_model_end_sampling|>")).expect("small id"),
+        max_model_len: cap,
+        ..ServerConfig::default()
+    };
+    let fe = Frontend::new(Arc::clone(&tok), cfg, backend, fixed_hooks()).expect("front end");
+    let addr = serve(fe).await;
+    let body = format!(
+        "{{\"model\":\"inkling-2-mini\",\"messages\":[{{\"role\":\"user\",\"content\":\"{}\"}}],\"max_tokens\":2}}",
+        "x".repeat(cap as usize - 2000)
+    );
+    let r = fetch(addr, Req::post("/v1/chat/completions", body.as_bytes())).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+}

@@ -1,0 +1,2 @@
+# rustfmt defaults (max_width 100), not the workspace's 120: keeps this vendored copy byte-identical to its source repo
+# (PROVENANCE.md) so fixes flow both ways unchanged.

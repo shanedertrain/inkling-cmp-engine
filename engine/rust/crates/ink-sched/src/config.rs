@@ -106,6 +106,11 @@ pub struct Config {
     pub park_on_cancel: bool,
     /// What resident KV a new request may reuse.
     pub prefix_reuse: PrefixReuse,
+    /// An exact retry of a parked sequence's prompt (in `PrefixReuse::SlotRollback` mode, a prompt equal to the
+    /// parked sequence's tokens up to its checkpoint) is served from the slot's saved token row: the whole prompt is
+    /// cached, and its first token is sampled from the saved row of the checkpoint's last prompt token. Needs a
+    /// runtime with saved rows; otherwise an exact retry re-computes its last token as usual.
+    pub exact_retry: bool,
     /// Partial reuse recomputes this window (the SWA ring) from a page-boundary checkpoint.
     pub swa_recompute_tokens: u32,
     /// Eviction score = age_ms + weight x pages (0 = pure LRU).
@@ -114,6 +119,15 @@ pub struct Config {
     /// stale parked slots (age >= grace) are stolen first by LRU; when all stealable slots are
     /// within the grace window, the smallest `num_computed` slot is stolen first to protect long prefixes.
     pub slot_steal_grace_ms: f64,
+    /// A single mask computation over this many ms fails the request at once (constrained decoding); 0 disables.
+    pub mask_ms_hard: f64,
+    /// Minimum number of mask computations before the mean limit applies (constrained decoding).
+    pub mask_budget_min_masks: u32,
+    /// Mean mask-computation cost limit, ms (constrained decoding); 0 disables.
+    pub mask_ms_mean: f64,
+    /// Cap on the step's global prefill-attention partials (the engine's workspace), as the runtime reported it.
+    /// `None`: the scheduler falls back to the [`crate::pa_partials_cap_fallback`] formula.
+    pub pa_partials_cap: Option<usize>,
 }
 
 impl Default for Config {
@@ -147,9 +161,14 @@ impl Default for Config {
             park_on_finish: true,
             park_on_cancel: false,
             prefix_reuse: PrefixReuse::Shared,
+            exact_retry: false,
             swa_recompute_tokens: 1024,
             evict_size_weight: 0.0,
             slot_steal_grace_ms: 150.0,
+            mask_ms_hard: 250.0,
+            mask_budget_min_masks: 32,
+            mask_ms_mean: 2.0,
+            pa_partials_cap: None,
         }
     }
 }

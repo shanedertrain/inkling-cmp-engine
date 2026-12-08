@@ -208,6 +208,7 @@ fn main() -> Result<()> {
         model_dir: cli.model.clone(),
         fold_bin: cli.fold.clone(),
         dflash2_dir: None,
+        drafter_arch: ink_rt_api::DrafterArch::Auto,
         sessions: h.sessions,
         max_ctx: h.max_ctx,
         head: if h.int8 {

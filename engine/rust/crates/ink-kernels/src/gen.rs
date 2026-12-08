@@ -8,7 +8,7 @@ use ink_cuda::{Bf16, DevPtr, KernelArgs, LaunchCfg, Result, Stream};
 use crate::{CubinInfo, F16, KernelInfo, Kernels, Ptr, push_ptr};
 
 /// Id of the kernel pack this file was generated from (`manifest.json` `kpack_id`).
-pub const KPACK_ID: &str = "46748cf1c41db0dd496b02193ce5d3b5ffa25d196e8d584fc3cb45d19b91bb70";
+pub const KPACK_ID: &str = "fa0ac41a61749f6d0963dd783a5406d81cca4267ffd23709896abb83f765d0c4";
 
 /// FNV-1a 64 of the generator's sources (`xtask/src/kernels/`), checked by `check_fresh.py`: a gen.rs written
 /// by another generator version is stale even when the pack is not.
@@ -19,16 +19,16 @@ pub const CUBINS: [CubinInfo; 2] = [
     CubinInfo {
         tu: "engine",
         file: "pack_engine.cubin",
-        bytes: 26108704,
-        sha256: "de97c922eacf1ef481c231876d78976021f42585aa6f7f325c5c2e21ec17f1bd",
-        fnv1a64: 0x6194ee0bac59029a,
+        bytes: 26116768,
+        sha256: "87929a62c7772dbbb1d5f7a8a588600cbc2650e6b3ae18848ade411397a77f91",
+        fnv1a64: 0xa1e82863fa597df8,
     },
     CubinInfo {
         tu: "drafter",
         file: "pack_drafter.cubin",
-        bytes: 16568272,
-        sha256: "67f5f647032d2a7162733ee2f87ef7a7f273fbd937bef42bff356c2b126d7158",
-        fnv1a64: 0xccb65c2b14c16fb5,
+        bytes: 16803600,
+        sha256: "5c62667a009620962a40a9cc243a003a213b1bb1afddb3b92f7a5c265fa2f7c8",
+        fnv1a64: 0x85b0453147330fcd,
     },
 ];
 
@@ -239,6 +239,8 @@ pub enum KernelId {
     InkGatherFeatsKernel,
     /// `ink::(anonymous namespace)::last_feat_kernel(__nv_bfloat16 const*, int const*, int const*, int const*, __nv_bfloat16*, int)`
     InkLastFeatKernel,
+    /// `ink::(anonymous namespace)::mask_rows_kernel(float*, int, unsigned int const*, int, int, int const*, int const*)`
+    InkMaskRowsKernel,
     /// `ink::(anonymous namespace)::proj_split_kernel(__nv_bfloat16 const*, int, int, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*)`
     InkProjSplitKernel,
     /// `ink::(anonymous namespace)::rmsnorm_f32out_kernel(float const*, float const*, float*, float)`
@@ -821,10 +823,28 @@ pub enum KernelId {
     Df2Topk16Stage2Kernel,
     /// `df2::selector_walk_kernel(int const*, float const*, float const*, float const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, int const*, float const*, float const*, unsigned long long const*, int*, int*, unsigned int*, float*, int, int)`
     Df2SelectorWalkKernel,
+    /// `photon::bounded_local_attn_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, __nv_bfloat16*, float*, float*, int, int, int, int)`
+    PhotonBoundedLocalAttnKernel,
+    /// `photon::commit_coarse_chunk_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, float const*, __nv_bfloat16*, int, int)`
+    PhotonCommitCoarseChunkKernel,
+    /// `photon::store_local_chunk_kv_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, __nv_bfloat16*, __nv_bfloat16*, int)`
+    PhotonStoreLocalChunkKvKernel,
+    /// `photon::prepare_coarse_parent_kernel(int const*, int const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int*, __nv_bfloat16*, int, int)`
+    PhotonPrepareCoarseParentKernel,
+    /// `photon::converter_silu_res_norm_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16*, int)`
+    PhotonConverterSiluResNormKernel,
+    /// `photon::conv_kv_norm_rope_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, __nv_bfloat16*, __nv_bfloat16*, int, int)`
+    PhotonConvKvNormRopeKernel,
+    /// `photon::scatter_chunk_ctx_kernel(__nv_bfloat16 const*, int const*, int const*, __nv_bfloat16*, int, int)`
+    PhotonScatterChunkCtxKernel,
+    /// `photon::coarse_rope_table_kernel(__nv_bfloat16*, int, int, float)`
+    PhotonCoarseRopeTableKernel,
+    /// `photon::merge_coarse_and_local_attn_kernel(float const*, float const*, float const*, float const*, __nv_bfloat16*, int, int)`
+    PhotonMergeCoarseAndLocalAttnKernel,
 }
 
 /// Kernel table, in [`KernelId`] order.
-pub static KERNELS: [KernelInfo; 393] = [
+pub static KERNELS: [KernelInfo; 403] = [
     KernelInfo {
         key: "da_combine_kernel",
         tu: 0,
@@ -1846,6 +1866,22 @@ pub static KERNELS: [KernelInfo; 393] = [
             "int",
         ],
         param_bytes: 44,
+        coop: false,
+    },
+    KernelInfo {
+        key: "ink_mask_rows_kernel",
+        tu: 0,
+        symbol: "_ZN3ink47_GLOBAL__N__0f761cec_14_pack_engine_cu_58abf99816mask_rows_kernelEPfiPKjiiPKiS5_",
+        params: &[
+            "float*",
+            "int",
+            "unsigned int const*",
+            "int",
+            "int",
+            "int const*",
+            "int const*",
+        ],
+        param_bytes: 48,
         coop: false,
     },
     KernelInfo {
@@ -4791,6 +4827,152 @@ pub static KERNELS: [KernelInfo; 393] = [
             "int",
         ],
         param_bytes: 136,
+        coop: false,
+    },
+    KernelInfo {
+        key: "photon_bounded_local_attn_kernel",
+        tu: 1,
+        symbol: "_ZN6photon25bounded_local_attn_kernelEPK13__nv_bfloat16S2_S2_S2_S2_S2_S2_PKiS4_PS0_PfS6_iiii",
+        params: &[
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "int const*",
+            "int const*",
+            "__nv_bfloat16*",
+            "float*",
+            "float*",
+            "int",
+            "int",
+            "int",
+            "int",
+        ],
+        param_bytes: 112,
+        coop: false,
+    },
+    KernelInfo {
+        key: "photon_commit_coarse_chunk_kernel",
+        tu: 1,
+        symbol: "_ZN6photon26commit_coarse_chunk_kernelEPK13__nv_bfloat16S2_S2_PKfPS0_ii",
+        params: &[
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "float const*",
+            "__nv_bfloat16*",
+            "int",
+            "int",
+        ],
+        param_bytes: 48,
+        coop: false,
+    },
+    KernelInfo {
+        key: "photon_store_local_chunk_kv_kernel",
+        tu: 1,
+        symbol: "_ZN6photon27store_local_chunk_kv_kernelEPK13__nv_bfloat16S2_S2_PKiS4_PS0_S5_i",
+        params: &[
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "int const*",
+            "int const*",
+            "__nv_bfloat16*",
+            "__nv_bfloat16*",
+            "int",
+        ],
+        param_bytes: 60,
+        coop: false,
+    },
+    KernelInfo {
+        key: "photon_prepare_coarse_parent_kernel",
+        tu: 1,
+        symbol: "_ZN6photon28prepare_coarse_parent_kernelEPKiS1_PK13__nv_bfloat16S4_PiPS2_ii",
+        params: &[
+            "int const*",
+            "int const*",
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "int*",
+            "__nv_bfloat16*",
+            "int",
+            "int",
+        ],
+        param_bytes: 56,
+        coop: false,
+    },
+    KernelInfo {
+        key: "photon_converter_silu_res_norm_kernel",
+        tu: 1,
+        symbol: "_ZN6photon30converter_silu_res_norm_kernelEPK13__nv_bfloat16S2_S2_PS0_i",
+        params: &[
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16*",
+            "int",
+        ],
+        param_bytes: 36,
+        coop: false,
+    },
+    KernelInfo {
+        key: "photon_conv_kv_norm_rope_kernel",
+        tu: 1,
+        symbol: "_ZN6photon24conv_kv_norm_rope_kernelEPK13__nv_bfloat16S2_S2_PKiS4_PS0_S5_ii",
+        params: &[
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "int const*",
+            "int const*",
+            "__nv_bfloat16*",
+            "__nv_bfloat16*",
+            "int",
+            "int",
+        ],
+        param_bytes: 64,
+        coop: false,
+    },
+    KernelInfo {
+        key: "photon_scatter_chunk_ctx_kernel",
+        tu: 1,
+        symbol: "_ZN6photon24scatter_chunk_ctx_kernelEPK13__nv_bfloat16PKiS4_PS0_ii",
+        params: &[
+            "__nv_bfloat16 const*",
+            "int const*",
+            "int const*",
+            "__nv_bfloat16*",
+            "int",
+            "int",
+        ],
+        param_bytes: 40,
+        coop: false,
+    },
+    KernelInfo {
+        key: "photon_coarse_rope_table_kernel",
+        tu: 1,
+        symbol: "_ZN6photon24coarse_rope_table_kernelEP13__nv_bfloat16iif",
+        params: &["__nv_bfloat16*", "int", "int", "float"],
+        param_bytes: 20,
+        coop: false,
+    },
+    KernelInfo {
+        key: "photon_merge_coarse_and_local_attn_kernel",
+        tu: 1,
+        symbol: "_ZN6photon34merge_coarse_and_local_attn_kernelEPKfS1_S1_S1_P13__nv_bfloat16ii",
+        params: &[
+            "float const*",
+            "float const*",
+            "float const*",
+            "float const*",
+            "__nv_bfloat16*",
+            "int",
+            "int",
+        ],
+        param_bytes: 48,
         coop: false,
     },
 ];
@@ -7968,6 +8150,24 @@ pub struct InkLastFeatKernelArgs<'a> {
     pub RS: i32,
 }
 
+/// Arguments of [`Kernels::ink_mask_rows_kernel`] by C++ parameter name (`ink::(anonymous namespace)::mask_rows_kernel(float*, int, unsigned int const*, int, int, int const*, int const*)`).
+pub struct InkMaskRowsKernelArgs<'a> {
+    /// `float*`
+    pub lg: Ptr<'a, f32>,
+    /// `int`
+    pub ld: i32,
+    /// `unsigned int const*`
+    pub allow: Ptr<'a, u32>,
+    /// `int`
+    pub nwords: i32,
+    /// `int`
+    pub vocab: i32,
+    /// `int const*`
+    pub rows: Ptr<'a, i32>,
+    /// `int const*`
+    pub midx: Ptr<'a, i32>,
+}
+
 /// Arguments of [`Kernels::ink_proj_split_kernel`] by C++ parameter name (`ink::(anonymous namespace)::proj_split_kernel(__nv_bfloat16 const*, int, int, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*)`).
 pub struct InkProjSplitKernelArgs<'a> {
     /// `__nv_bfloat16 const*`
@@ -10312,6 +10512,182 @@ pub struct Df2SelectorWalkKernelArgs<'a> {
     pub conf_mode: i32,
     /// `int`
     pub k: i32,
+}
+
+/// Arguments of [`Kernels::photon_bounded_local_attn_kernel`] by C++ parameter name (`photon::bounded_local_attn_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, __nv_bfloat16*, float*, float*, int, int, int, int)`).
+pub struct PhotonBoundedLocalAttnKernelArgs<'a> {
+    /// `__nv_bfloat16 const*`
+    pub q_blk: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub k_blk: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub v_blk: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub k_conv: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub v_conv: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub k_loc_ring: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub v_loc_ring: Ptr<'a, Bf16>,
+    /// `int const*`
+    pub pos: Ptr<'a, i32>,
+    /// `int const*`
+    pub sel: Ptr<'a, i32>,
+    /// `__nv_bfloat16*`
+    pub attn_out: Ptr<'a, Bf16>,
+    /// `float*`
+    pub part_ml: Ptr<'a, f32>,
+    /// `float*`
+    pub part_o: Ptr<'a, f32>,
+    /// `int`
+    pub k: i32,
+    /// `int`
+    pub chunk_size: i32,
+    /// `int`
+    pub out_split: i32,
+    /// `int`
+    pub total_splits: i32,
+}
+
+/// Arguments of [`Kernels::photon_commit_coarse_chunk_kernel`] by C++ parameter name (`photon::commit_coarse_chunk_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, float const*, __nv_bfloat16*, int, int)`).
+pub struct PhotonCommitCoarseChunkKernelArgs<'a> {
+    /// `__nv_bfloat16 const*`
+    pub chunks_ctx: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub norm_in_w: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub pool_q: Ptr<'a, Bf16>,
+    /// `float const*`
+    pub pos_bias: Ptr<'a, f32>,
+    /// `__nv_bfloat16*`
+    pub pooled_out: Ptr<'a, Bf16>,
+    /// `int`
+    pub num_chunks: i32,
+    /// `int`
+    pub chunk_size: i32,
+}
+
+/// Arguments of [`Kernels::photon_store_local_chunk_kv_kernel`] by C++ parameter name (`photon::store_local_chunk_kv_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, __nv_bfloat16*, __nv_bfloat16*, int)`).
+pub struct PhotonStoreLocalChunkKvKernelArgs<'a> {
+    /// `__nv_bfloat16 const*`
+    pub kv: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub k_norm: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub cos_sin: Ptr<'a, Bf16>,
+    /// `int const*`
+    pub pos: Ptr<'a, i32>,
+    /// `int const*`
+    pub sess: Ptr<'a, i32>,
+    /// `__nv_bfloat16*`
+    pub k_loc_ring: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16*`
+    pub v_loc_ring: Ptr<'a, Bf16>,
+    /// `int`
+    pub n: i32,
+}
+
+/// Arguments of [`Kernels::photon_prepare_coarse_parent_kernel`] by C++ parameter name (`photon::prepare_coarse_parent_kernel(int const*, int const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int*, __nv_bfloat16*, int, int)`).
+pub struct PhotonPrepareCoarseParentKernelArgs<'a> {
+    /// `int const*`
+    pub pos: Ptr<'a, i32>,
+    /// `int const*`
+    pub sel: Ptr<'a, i32>,
+    /// `__nv_bfloat16 const*`
+    pub z_last_per_sess: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub z_start: Ptr<'a, Bf16>,
+    /// `int*`
+    pub coarse_pos_out: Ptr<'a, i32>,
+    /// `__nv_bfloat16*`
+    pub z_parent_out: Ptr<'a, Bf16>,
+    /// `int`
+    pub k: i32,
+    /// `int`
+    pub chunk_size: i32,
+}
+
+/// Arguments of [`Kernels::photon_converter_silu_res_norm_kernel`] by C++ parameter name (`photon::converter_silu_res_norm_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16*, int)`).
+pub struct PhotonConverterSiluResNormKernelArgs<'a> {
+    /// `__nv_bfloat16 const*`
+    pub raw: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub z_parent: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub slot_norm_w: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16*`
+    pub u_out: Ptr<'a, Bf16>,
+    /// `int`
+    pub k: i32,
+}
+
+/// Arguments of [`Kernels::photon_conv_kv_norm_rope_kernel`] by C++ parameter name (`photon::conv_kv_norm_rope_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, __nv_bfloat16*, __nv_bfloat16*, int, int)`).
+pub struct PhotonConvKvNormRopeKernelArgs<'a> {
+    /// `__nv_bfloat16 const*`
+    pub kv: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub k_norm: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub cos_sin: Ptr<'a, Bf16>,
+    /// `int const*`
+    pub pos: Ptr<'a, i32>,
+    /// `int const*`
+    pub sel: Ptr<'a, i32>,
+    /// `__nv_bfloat16*`
+    pub k_conv: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16*`
+    pub v_conv: Ptr<'a, Bf16>,
+    /// `int`
+    pub k: i32,
+    /// `int`
+    pub chunk_size: i32,
+}
+
+/// Arguments of [`Kernels::photon_scatter_chunk_ctx_kernel`] by C++ parameter name (`photon::scatter_chunk_ctx_kernel(__nv_bfloat16 const*, int const*, int const*, __nv_bfloat16*, int, int)`).
+pub struct PhotonScatterChunkCtxKernelArgs<'a> {
+    /// `__nv_bfloat16 const*`
+    pub ctx_norm: Ptr<'a, Bf16>,
+    /// `int const*`
+    pub pos: Ptr<'a, i32>,
+    /// `int const*`
+    pub sess: Ptr<'a, i32>,
+    /// `__nv_bfloat16*`
+    pub chunk_buf: Ptr<'a, Bf16>,
+    /// `int`
+    pub n: i32,
+    /// `int`
+    pub chunk_size: i32,
+}
+
+/// Arguments of [`Kernels::photon_coarse_rope_table_kernel`] by C++ parameter name (`photon::coarse_rope_table_kernel(__nv_bfloat16*, int, int, float)`).
+pub struct PhotonCoarseRopeTableKernelArgs<'a> {
+    /// `__nv_bfloat16*`
+    pub cos_sin_coarse: Ptr<'a, Bf16>,
+    /// `int`
+    pub max_chunks: i32,
+    /// `int`
+    pub chunk_size: i32,
+    /// `float`
+    pub theta: f32,
+}
+
+/// Arguments of [`Kernels::photon_merge_coarse_and_local_attn_kernel`] by C++ parameter name (`photon::merge_coarse_and_local_attn_kernel(float const*, float const*, float const*, float const*, __nv_bfloat16*, int, int)`).
+pub struct PhotonMergeCoarseAndLocalAttnKernelArgs<'a> {
+    /// `float const*`
+    pub part_ml: Ptr<'a, f32>,
+    /// `float const*`
+    pub part_o: Ptr<'a, f32>,
+    /// `float const*`
+    pub loc_ml: Ptr<'a, f32>,
+    /// `float const*`
+    pub loc_o: Ptr<'a, f32>,
+    /// `__nv_bfloat16*`
+    pub out: Ptr<'a, Bf16>,
+    /// `int`
+    pub k: i32,
+    /// `int`
+    pub g_splits: i32,
 }
 
 impl Kernels {
@@ -12825,6 +13201,35 @@ impl Kernels {
         // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
         // the kernel's memory contract is the caller's (# Safety).
         unsafe { stream.launch(self.function(KernelId::InkLastFeatKernel), cfg, &mut args) }
+    }
+
+    /// `ink::(anonymous namespace)::mask_rows_kernel(float*, int, unsigned int const*, int, int, int const*, int const*)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn ink_mask_rows_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: InkMaskRowsKernelArgs<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.lg);
+        args.value(&a.ld);
+        push_ptr(&mut args, a.allow);
+        args.value(&a.nwords);
+        args.value(&a.vocab);
+        push_ptr(&mut args, a.rows);
+        push_ptr(&mut args, a.midx);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::InkMaskRowsKernel), cfg, &mut args) }
     }
 
     /// `ink::(anonymous namespace)::proj_split_kernel(__nv_bfloat16 const*, int, int, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*)` in `pack_engine.cubin`.
@@ -19410,5 +19815,285 @@ impl Kernels {
         // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
         // the kernel's memory contract is the caller's (# Safety).
         unsafe { stream.launch(self.function(KernelId::Df2SelectorWalkKernel), cfg, &mut args) }
+    }
+
+    /// `photon::bounded_local_attn_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, __nv_bfloat16*, float*, float*, int, int, int, int)` in `pack_drafter.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn photon_bounded_local_attn_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: PhotonBoundedLocalAttnKernelArgs<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.q_blk);
+        push_ptr(&mut args, a.k_blk);
+        push_ptr(&mut args, a.v_blk);
+        push_ptr(&mut args, a.k_conv);
+        push_ptr(&mut args, a.v_conv);
+        push_ptr(&mut args, a.k_loc_ring);
+        push_ptr(&mut args, a.v_loc_ring);
+        push_ptr(&mut args, a.pos);
+        push_ptr(&mut args, a.sel);
+        push_ptr(&mut args, a.attn_out);
+        push_ptr(&mut args, a.part_ml);
+        push_ptr(&mut args, a.part_o);
+        args.value(&a.k);
+        args.value(&a.chunk_size);
+        args.value(&a.out_split);
+        args.value(&a.total_splits);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::PhotonBoundedLocalAttnKernel), cfg, &mut args) }
+    }
+
+    /// `photon::commit_coarse_chunk_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, float const*, __nv_bfloat16*, int, int)` in `pack_drafter.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn photon_commit_coarse_chunk_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: PhotonCommitCoarseChunkKernelArgs<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.chunks_ctx);
+        push_ptr(&mut args, a.norm_in_w);
+        push_ptr(&mut args, a.pool_q);
+        push_ptr(&mut args, a.pos_bias);
+        push_ptr(&mut args, a.pooled_out);
+        args.value(&a.num_chunks);
+        args.value(&a.chunk_size);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::PhotonCommitCoarseChunkKernel), cfg, &mut args) }
+    }
+
+    /// `photon::store_local_chunk_kv_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, __nv_bfloat16*, __nv_bfloat16*, int)` in `pack_drafter.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn photon_store_local_chunk_kv_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: PhotonStoreLocalChunkKvKernelArgs<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.kv);
+        push_ptr(&mut args, a.k_norm);
+        push_ptr(&mut args, a.cos_sin);
+        push_ptr(&mut args, a.pos);
+        push_ptr(&mut args, a.sess);
+        push_ptr(&mut args, a.k_loc_ring);
+        push_ptr(&mut args, a.v_loc_ring);
+        args.value(&a.n);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::PhotonStoreLocalChunkKvKernel), cfg, &mut args) }
+    }
+
+    /// `photon::prepare_coarse_parent_kernel(int const*, int const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int*, __nv_bfloat16*, int, int)` in `pack_drafter.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn photon_prepare_coarse_parent_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: PhotonPrepareCoarseParentKernelArgs<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.pos);
+        push_ptr(&mut args, a.sel);
+        push_ptr(&mut args, a.z_last_per_sess);
+        push_ptr(&mut args, a.z_start);
+        push_ptr(&mut args, a.coarse_pos_out);
+        push_ptr(&mut args, a.z_parent_out);
+        args.value(&a.k);
+        args.value(&a.chunk_size);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::PhotonPrepareCoarseParentKernel), cfg, &mut args) }
+    }
+
+    /// `photon::converter_silu_res_norm_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16*, int)` in `pack_drafter.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn photon_converter_silu_res_norm_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: PhotonConverterSiluResNormKernelArgs<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.raw);
+        push_ptr(&mut args, a.z_parent);
+        push_ptr(&mut args, a.slot_norm_w);
+        push_ptr(&mut args, a.u_out);
+        args.value(&a.k);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe {
+            stream.launch(
+                self.function(KernelId::PhotonConverterSiluResNormKernel),
+                cfg,
+                &mut args,
+            )
+        }
+    }
+
+    /// `photon::conv_kv_norm_rope_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, __nv_bfloat16*, __nv_bfloat16*, int, int)` in `pack_drafter.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn photon_conv_kv_norm_rope_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: PhotonConvKvNormRopeKernelArgs<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.kv);
+        push_ptr(&mut args, a.k_norm);
+        push_ptr(&mut args, a.cos_sin);
+        push_ptr(&mut args, a.pos);
+        push_ptr(&mut args, a.sel);
+        push_ptr(&mut args, a.k_conv);
+        push_ptr(&mut args, a.v_conv);
+        args.value(&a.k);
+        args.value(&a.chunk_size);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::PhotonConvKvNormRopeKernel), cfg, &mut args) }
+    }
+
+    /// `photon::scatter_chunk_ctx_kernel(__nv_bfloat16 const*, int const*, int const*, __nv_bfloat16*, int, int)` in `pack_drafter.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn photon_scatter_chunk_ctx_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: PhotonScatterChunkCtxKernelArgs<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.ctx_norm);
+        push_ptr(&mut args, a.pos);
+        push_ptr(&mut args, a.sess);
+        push_ptr(&mut args, a.chunk_buf);
+        args.value(&a.n);
+        args.value(&a.chunk_size);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::PhotonScatterChunkCtxKernel), cfg, &mut args) }
+    }
+
+    /// `photon::coarse_rope_table_kernel(__nv_bfloat16*, int, int, float)` in `pack_drafter.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn photon_coarse_rope_table_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: PhotonCoarseRopeTableKernelArgs<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.cos_sin_coarse);
+        args.value(&a.max_chunks);
+        args.value(&a.chunk_size);
+        args.value(&a.theta);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::PhotonCoarseRopeTableKernel), cfg, &mut args) }
+    }
+
+    /// `photon::merge_coarse_and_local_attn_kernel(float const*, float const*, float const*, float const*, __nv_bfloat16*, int, int)` in `pack_drafter.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn photon_merge_coarse_and_local_attn_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: PhotonMergeCoarseAndLocalAttnKernelArgs<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.part_ml);
+        push_ptr(&mut args, a.part_o);
+        push_ptr(&mut args, a.loc_ml);
+        push_ptr(&mut args, a.loc_o);
+        push_ptr(&mut args, a.out);
+        args.value(&a.k);
+        args.value(&a.g_splits);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe {
+            stream.launch(
+                self.function(KernelId::PhotonMergeCoarseAndLocalAttnKernel),
+                cfg,
+                &mut args,
+            )
+        }
     }
 }

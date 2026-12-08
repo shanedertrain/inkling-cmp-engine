@@ -1,5 +1,12 @@
 //! Inkling-2-Mini dimensions and the layer visit plan (port of `engine/native/src/model.hpp` @ 66fe353).
 
+/// Maximum session length the model serves (the model's `model_max_length`): 1,048,576 tokens.
+pub const MAX_SESSION_TOKENS: usize = 1_048_576;
+/// Decode segment row bound: segments of at most this many rows use decode attention (`ink-runtime`'s
+/// `CallSeg::dec` and `decode_gx`'s first-position + rows arithmetic both key off this).
+pub const MAX_DEC_ROWS: usize = 16;
+/// Context at which the global decode-attention chunk shift moves from 10 (1,024-key chunks) to 12 (4,096-key chunks).
+pub const DECODE_SHIFT12_CTX: usize = 98_304;
 /// Hidden size.
 pub const H: usize = 2304;
 /// Query heads.

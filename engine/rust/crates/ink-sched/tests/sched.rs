@@ -209,6 +209,7 @@ impl SlotModel {
                     let toks = r.iter().find(|x| x.seq == g.seq).map_or(&[][..], |x| &x.tokens[..]);
                     g.stop.keep(&toks[..toks.len().min(g.width as usize)])
                 }
+                SegKind::Reuse => 0,
             };
             self.len[i] += kept;
             if g.kind == SegKind::Prefill && g.samples {
@@ -1293,6 +1294,97 @@ fn exact_resume_reuses_parked_prefixes_only() {
     assert_eq!(sim.cached[&5], 5000 + 50 + 2000 + 30 - 1);
 }
 
+/// `PrefixReuse::SlotRollback` with `exact_retry`: an exact retry of a parked prompt is served from the slot's
+/// checkpoint without re-prefilling it (the whole prompt is cached), a strict prefix shorter than the checkpoint
+/// and a longer follow-up take the pristine slot-rollback path instead. Every plan is checked against the slot
+/// model (lengths, rollbacks only to a checkpoint, pages per slot).
+#[test]
+fn exact_retry_reuses_the_whole_prompt_and_other_prompts_keep_the_rollback_path() {
+    let mut sim = Sim::new(Config {
+        prefix_reuse: PrefixReuse::SlotRollback,
+        exact_retry: true,
+        trim_parked_pages: false,
+        spec_k: 7,
+        drafting: Drafting::Any,
+        ..Config::default()
+    });
+    sim.slot_model = Some(SlotModel::new(8));
+    let p1 = prompt_of(10, 3000);
+    sim.add(req(1, p1.clone(), 5, "S", 0, "")).expect("ok");
+    assert!(sim.until_done(1));
+    // an exact retry of the parked prompt: the whole prompt (P) is cached, not P - 1
+    sim.add(req(2, p1.clone(), 5, "S", 0, "")).expect("ok");
+    assert!(sim.until_done(2));
+    assert_eq!(sim.cached[&2], 3000, "the whole prompt (P) is cached");
+    // a strict prefix shorter than the checkpoint: not an exact retry, it takes the pristine path
+    let prefix = p1[..2500].to_vec();
+    sim.add(req(3, prefix, 5, "S", 0, "")).expect("ok");
+    assert!(sim.until_done(3));
+    assert_eq!(
+        sim.cached[&3], 0,
+        "a strict prefix shorter than the checkpoint reuses nothing"
+    );
+    // a longer follow-up resumes in the parked slot at the checkpoint (the pristine rollback path)
+    let mut p4 = p1.clone();
+    p4.extend(prompt_of(11, 2000));
+    sim.add(req(4, p4, 5, "S", 0, "")).expect("ok");
+    assert!(sim.until_done(4));
+    assert_eq!(
+        sim.cached[&4], 3000,
+        "a longer follow-up resumes at the previous prompt's end (the checkpoint)"
+    );
+}
+
+/// The measured follow-up case: a turn is re-sent while the previous turn's parked slot still offers a rollback
+/// into its prompt end (here it reuses `len - 20`) and a re-sent turn's own parked slot offers the saved row. The
+/// saved-row path is taken because it reuses the whole prompt (`c == tokens.len()`), while every prefill-start path
+/// is capped at `len - 1` by `limit`, so no other path can give at least as many reused tokens. The plan is a single
+/// Reuse segment with no prefill, no decode and no adoption, and the seq's first event carries the whole prompt as
+/// cached; the saved-row start speculates, so preferring it is also the faster choice.
+#[test]
+fn exact_retry_path_with_both_candidates_emits_the_reuse_segment() {
+    let mut sim = Sim::new(Config {
+        prefix_reuse: PrefixReuse::SlotRollback,
+        exact_retry: true,
+        trim_parked_pages: false,
+        spec_k: 7,
+        drafting: Drafting::Any,
+        ..Config::default()
+    });
+    sim.slot_model = Some(SlotModel::new(8));
+    let p1 = prompt_of(10, 3000);
+    sim.add(req(1, p1.clone(), 5, "S", 0, "")).expect("ok");
+    assert!(sim.until_done(1));
+    // a follow-up turn: its pristine rollback candidate (the first turn's parked slot) reuses 3,000 of its 3,020
+    // tokens and prefills the 20 new ones; its own checkpoint is at 3,020
+    let mut p2 = p1.clone();
+    p2.extend(prompt_of(11, 20));
+    sim.add(req(2, p2.clone(), 5, "S", 0, "")).expect("ok");
+    assert!(sim.until_done(2));
+    assert_eq!(
+        sim.cached[&2], 3000,
+        "the follow-up rolls back to the first turn's prompt end"
+    );
+    // re-sending the follow-up: its saved row reuses the whole 3,020 tokens, more than the rollback candidate's
+    // 3,000; the first plan is a single Reuse segment, no prefill, no decode
+    sim.add(req(3, p2.clone(), 5, "S", 0, "")).expect("ok");
+    let mut seen = false;
+    sim.run_manual(|p| {
+        if p.segs.iter().any(|g| g.seq == 3) && !seen {
+            seen = true;
+            assert!(
+                p.segs.iter().all(|g| g.kind == SegKind::Reuse),
+                "the exact retry's plan carries only the Reuse segment: {:?}",
+                p
+            );
+            assert_eq!(p.prefill_rows, 0, "the exact retry prefills nothing");
+            assert_eq!(p.decode_rows, 0, "the Reuse segment carries no decode rows");
+        }
+    });
+    assert!(seen, "the exact-retry seq was planned");
+    assert_eq!(sim.cached.get(&3).copied(), Some(3020));
+}
+
 /// `PrefixReuse::SlotRollback`: a follow-up turn whose prompt extends the previous prompt but not the previous
 /// reply resumes in the parked slot at the previous prompt's end (the checkpoint); a whole-sequence prefix still
 /// resumes exactly; another session or salt gets nothing. Every plan is checked against a model of the runtime's
@@ -2040,7 +2132,7 @@ fn multi_prefill_throttled_respects_stall_budget() {
 #[test]
 fn multi_prefill_respects_pa_partials_cap_at_long_ctx() {
     // 8 sessions all continuing from 240K context: packing all 8 segments of 256 tokens (8 * 6 = 48 tiles * 17 = 816
-    // partials vs cap (3*2112/128+2)*18 = 918) vs 8 segments of 43 tokens + 1747 would exceed cap without the guard.
+    // partials vs cap (3*2112/128+2)*17 = 867) vs 8 segments of 43 tokens + 1747 would exceed cap without the guard.
     let c = Config {
         max_running: 8,
         slots: 8,
@@ -2068,10 +2160,10 @@ fn multi_prefill_respects_pa_partials_cap_at_long_ctx() {
         p.extend(prompt_of(200 + i, add));
         sim.add(req(10 + i, p, 5, &format!("s{i}"), 0, "")).expect("ok");
     }
-    // Check that the step plan's exact global prefill_attn partials stay within (3 * t_max / 128 + 2) * 18 = 918.
+    // Check that the step plan's exact global prefill_attn partials stay within (3 * t_max / 128 + 2) * 17 = 867.
     let p = sim.s.plan(sim.rt.now_ms());
     sim.s.check_plan(&p).expect("plan valid");
-    let parts_cap = (3 * 2112 / 128 + 2) * 18;
+    let parts_cap = (3 * 2112 / 128 + 2) * 17;
     let mut parts = 0usize;
     for g in p.segs.iter().filter(|g| g.kind == SegKind::Prefill && g.width > 16) {
         let (pos0, m) = (g.pos0 as usize, g.width as usize);
@@ -2107,6 +2199,74 @@ fn multi_prefill_respects_pa_partials_cap_at_long_ctx() {
 }
 
 #[test]
+fn chunk_sized_prefill_at_the_ceiling_is_planned() {
+    // A session at the model ceiling (prompt = ceiling - 1: 1,040,384 + 8,191 = 127 full chunks of 8,192 plus a
+    // tail): the prefill segment of the configured chunk in the final step is planned, never silently skipped by
+    // the partials guard, and its exact global prefill_attn partials fit the derived cap.
+    let c = Config {
+        max_running: 1,
+        slots: 1,
+        pool_tokens: 1_048_576 + 2_048,
+        session_cap_tokens: 1_048_576,
+        max_chunk: 8192,
+        max_prefill_rows: 8192,
+        t_max: 8192 + 128,
+        max_decode_rows: 16,
+        ..Config::default()
+    };
+    let mut sim = Sim::new(c);
+    sim.add(plain(1, prompt_of(1, 1_048_575), 1)).expect("ok");
+    // the exact cap the scheduler guard applies to a ceiling-sized segment: (3 * t_max / 128 + 2) tiles x
+    // (40 derived splits at 1,048,576 keys + 1), mirroring scheduler.rs.
+    let cap = (3 * 8320 / 128 + 2) * 41;
+    let mut final_segment_parts = 0usize;
+    loop {
+        let p = sim.s.plan(sim.rt.now_ms());
+        if p.is_empty() {
+            panic!("no plan produced the ceiling segment");
+        }
+        sim.s.check_plan(&p).expect("plan valid");
+        if let Some(g) = p
+            .segs
+            .iter()
+            .find(|g| g.kind == SegKind::Prefill && g.pos0 == 1_040_384 && g.width == 8_191)
+        {
+            let mut r0 = 0usize;
+            while r0 < 3 * g.width as usize {
+                let qmax = g.pos0 as usize + (r0 + 127).min(3 * g.width as usize - 1) / 3;
+                let b1 = qmax / 64 + 1;
+                let mut cuts = 1usize;
+                let mut x = 0usize;
+                while x < b1 {
+                    if x > 0 {
+                        cuts += 1;
+                    }
+                    x += if x < 8 * 128 {
+                        128
+                    } else if x < 16 * 128 {
+                        256
+                    } else {
+                        512
+                    };
+                }
+                if cuts > 1 {
+                    final_segment_parts += cuts;
+                }
+                r0 += 128;
+            }
+            break;
+        }
+        let r = sim.rt.step(&p).expect("fake runtime never fails");
+        let events = sim.s.commit(&p, &r, sim.rt.now_ms());
+        sim.handle(events);
+    }
+    assert!(
+        final_segment_parts <= cap,
+        "segment at the ceiling produced {final_segment_parts} parts > cap {cap}"
+    );
+}
+
+#[test]
 fn multi_prefill_does_not_evict_parked_prefix_cache() {
     // Pool holds 6 pages (6 * 1024 = 6144 tokens). Park a 4-page session (4096 tokens), leaving 2 free pages.
     // Two new 1500-token prompts (2 pages each) arrive together: step 0 prefills the first (uses the 2 free pages)
@@ -2137,4 +2297,812 @@ fn multi_prefill_does_not_evict_parked_prefix_cache() {
         "must not pack 2nd prefill if it would evict parked KV"
     );
     assert_eq!(sim.s.parked(), 1, "parked prefix-cache session preserved");
+}
+
+/// A constrained request speculates: each of its sampling segments carries a handle to the constraint's boxed
+/// clone (not the mask itself), its decode segments carry widths > 1, the constraint is fed exactly the emitted
+/// tokens, and the emitted tokens equal those of the same request without a constraint when the constraint allows
+/// everything.
+#[test]
+fn constrained_requests_speculate_while_masked() {
+    use ink_backend::TokenConstraint;
+
+    /// Allows every token; records what it was fed.
+    #[derive(Clone, Debug)]
+    struct Recording {
+        fed: Arc<Mutex<Vec<u32>>>,
+    }
+    impl TokenConstraint for Recording {
+        fn allowed(&self) -> Option<Arc<[u32]>> {
+            Some(vec![u32::MAX; 4].into())
+        }
+        fn advance(&mut self, token: u32) -> Result<(), String> {
+            self.fed.lock().expect("lock").push(token);
+            Ok(())
+        }
+        fn boxed_clone(&self) -> Box<dyn TokenConstraint> {
+            Box::new(self.clone())
+        }
+    }
+
+    // The same request (id 1, same prompt), once with a constraint and once without. Returns the emitted tokens
+    // and the constraint's feed log, plus the number of verify-width decode segments the plan saw.
+    let run = |constrained: bool| {
+        let fed = Arc::new(Mutex::new(Vec::new()));
+        let mut s = Scheduler::new(Config {
+            spec_k: 3,
+            drafting: Drafting::Any,
+            ..Config::default()
+        })
+        .expect("config");
+        let mut rt = FakeRuntime::default();
+        let mut r = plain(1, prompt_of(1, 300), 40);
+        if constrained {
+            r.constraint = Some(Box::new(Recording { fed: Arc::clone(&fed) }));
+        }
+        s.add(r, 0.0).expect("ok");
+        let mut out = Vec::new();
+        let mut spec_segments = 0usize;
+        for step in 0..500 {
+            let plan = s.plan(f64::from(step));
+            if plan.is_empty() {
+                break;
+            }
+            for g in &plan.segs {
+                if g.samples {
+                    assert_eq!(g.allowed.is_some(), constrained, "{g:?}");
+                    if g.kind == SegKind::Decode && g.width > 1 {
+                        spec_segments += 1;
+                    }
+                } else {
+                    assert!(g.allowed.is_none(), "{g:?}");
+                }
+            }
+            let results = rt.step(&plan).expect("step");
+            for e in s.commit(&plan, &results, f64::from(step)) {
+                out.extend(&e.tokens);
+            }
+        }
+        (out, fed, spec_segments)
+    };
+
+    let (out_c, fed, spec_segments) = run(true);
+    let (out_u, _, _) = run(false);
+    assert!(
+        spec_segments > 0,
+        "the constrained request speculated with verify widths > 1"
+    );
+    assert_eq!(
+        out_c, out_u,
+        "tokens equal those of the same unconstrained request (the constraint allows everything)"
+    );
+    let fed: Vec<i32> = fed
+        .lock()
+        .expect("lock")
+        .iter()
+        .map(|&t| i32::try_from(t).expect("id"))
+        .collect();
+    assert_eq!(fed, out_c, "the constraint was fed exactly the emitted tokens");
+}
+
+/// Allows everything; fed nothing.
+#[derive(Debug)]
+struct Permissive;
+
+impl ink_backend::TokenConstraint for Permissive {
+    fn allowed(&self) -> Option<std::sync::Arc<[u32]>> {
+        Some(vec![u32::MAX; 4].into())
+    }
+    fn advance(&mut self, _token: u32) -> Result<(), String> {
+        Ok(())
+    }
+    fn boxed_clone(&self) -> Box<dyn ink_backend::TokenConstraint> {
+        Box::new(Permissive)
+    }
+}
+
+fn constrained(id: u64, prompt: Vec<i32>, max_new: u32) -> ink_backend::GenRequest {
+    let mut r = plain(id, prompt, max_new);
+    r.constraint = Some(Box::new(Permissive));
+    r
+}
+
+/// Drives a scheduler + FakeRuntime: `plan`/`step`/`commit` until the plan is empty or the request is gone.
+/// Returns per-sequence events in order.
+fn run_steps(s: &mut Scheduler, rt: &mut FakeRuntime, max_steps: usize) -> Vec<SeqEvent> {
+    let mut events = Vec::new();
+    for step in 0..max_steps {
+        let plan = s.plan(step as f64);
+        if plan.is_empty() {
+            break;
+        }
+        let results = rt.step(&plan).expect("step");
+        events.extend(s.commit(&plan, &results, step as f64));
+    }
+    events
+}
+
+/// Constrained decoding, mean limit: one mask per sampling segment driven at 10 ms each, so no failure before 32
+/// computations (the mean of 10 ms breaks the 2.0 ms limit at the 32nd, not earlier).
+#[test]
+fn mask_mean_limit_fails_at_the_min_masks() {
+    let mut s = Scheduler::new(Config {
+        drafting: Drafting::None,
+        ..Config::default()
+    })
+    .expect("config");
+    let mut rt = FakeRuntime::default();
+    rt.set_masks(
+        1,
+        ink_sched::MaskStats {
+            count: 1,
+            micros: 10_000,
+            max_micros: 10_000,
+        },
+    );
+    s.add(constrained(1, prompt_of(1, 300), 60), 0.0).expect("ok");
+
+    let events = run_steps(&mut s, &mut rt, 500);
+    let constrained_events: Vec<&SeqEvent> = events.iter().filter(|e| e.seq == 1).collect();
+    let finish_at = constrained_events
+        .iter()
+        .position(|e| e.finish.is_some())
+        .expect("the constrained request ends with a finish event");
+    assert_eq!(
+        finish_at, 31,
+        "the error arrives exactly at the 32nd mask computation (0-based event index), not before"
+    );
+    let e = constrained_events[finish_at];
+    let Finish::Error(msg) = e.finish.as_ref().expect("finish") else {
+        panic!("the finish must be an error, got {:?}", e.finish)
+    };
+    assert!(
+        msg.starts_with("constrained decoding: the schema is too slow to constrain on this server"),
+        "{msg}"
+    );
+    assert!(msg.contains("over 32 masks"), "{msg}");
+    assert!(msg.contains("limit 2.0 ms"), "{msg}");
+    // the request emitted no further events after the finish
+    assert_eq!(finish_at + 1, constrained_events.len());
+}
+
+/// Constrained decoding, hard limit: one mask over the 250 ms hard limit fails the request at once (the very first
+/// sampling segment reports a 300 ms mask).
+#[test]
+fn mask_hard_limit_fails_immediately() {
+    let mut s = Scheduler::new(Config {
+        drafting: Drafting::None,
+        ..Config::default()
+    })
+    .expect("config");
+    let mut rt = FakeRuntime::default();
+    rt.set_masks(
+        1,
+        ink_sched::MaskStats {
+            count: 1,
+            micros: 300_000,
+            max_micros: 300_000,
+        },
+    );
+    s.add(constrained(1, prompt_of(1, 300), 60), 0.0).expect("ok");
+
+    let events = run_steps(&mut s, &mut rt, 500);
+    let constrained_events: Vec<&SeqEvent> = events.iter().filter(|e| e.seq == 1).collect();
+    assert_eq!(constrained_events.len(), 1, "killed at the first segment");
+    let Finish::Error(msg) = constrained_events[0].finish.as_ref().expect("finish") else {
+        panic!("the finish must be an error, got {:?}", constrained_events[0].finish)
+    };
+    assert!(
+        msg.starts_with("constrained decoding: the schema is too slow to constrain on this server"),
+        "{msg}"
+    );
+    assert!(msg.contains("mean 300.0 ms over 1 masks"), "{msg}");
+    assert!(msg.contains("max 300.0 ms"), "{msg}");
+    assert!(msg.contains("limit 250.0 ms"), "{msg}");
+}
+
+/// An unconstrained request in the same plans finishes normally with the tokens it gets alone, while the constrained
+/// request in the batch is killed by the mean limit.
+#[test]
+fn unconstrained_request_unaffected_by_mask_limit() {
+    let config = Config {
+        drafting: Drafting::None,
+        ..Config::default()
+    };
+    // Reference run: the unconstrained request alone.
+    let mut ref_s = Scheduler::new(config.clone()).expect("config");
+    let mut ref_rt = FakeRuntime::default();
+    ref_s.add(plain(2, prompt_of(2, 300), 40), 0.0).expect("ok");
+    let ref_events = run_steps(&mut ref_s, &mut ref_rt, 500);
+    let ref_tokens: Vec<i32> = ref_events
+        .iter()
+        .filter(|e| e.seq == 2)
+        .flat_map(|e| e.tokens.iter().copied())
+        .collect();
+
+    // Combined run: the constrained request (slow masks) and the unconstrained request in the same plans. The
+    // unconstrained sequence also reports slow mask timings (an over-hard-limit mask every segment): it must still
+    // finish normally, because the masks budget applies to constrained requests only.
+    let mut s = Scheduler::new(config).expect("config");
+    let mut rt = FakeRuntime::default();
+    rt.set_masks(
+        1,
+        ink_sched::MaskStats {
+            count: 1,
+            micros: 10_000,
+            max_micros: 10_000,
+        },
+    );
+    rt.set_masks(
+        2,
+        ink_sched::MaskStats {
+            count: 1,
+            micros: 300_000,
+            max_micros: 300_000,
+        },
+    );
+    s.add(constrained(1, prompt_of(1, 300), 40), 0.0).expect("ok");
+    s.add(plain(2, prompt_of(2, 300), 40), 0.0).expect("ok");
+
+    let events = run_steps(&mut s, &mut rt, 500);
+    let c1: Vec<&SeqEvent> = events.iter().filter(|e| e.seq == 1).collect();
+    let finish = c1.iter().find(|e| e.finish.is_some()).expect("constrained ends");
+    assert!(
+        matches!(finish.finish, Some(Finish::Error(_))),
+        "the constrained request dies on the mean limit: {finish:?}"
+    );
+    let c2: Vec<&SeqEvent> = events.iter().filter(|e| e.seq == 2).collect();
+    assert_eq!(
+        c2.iter().filter(|e| e.finish.is_some()).count(),
+        1,
+        "the unconstrained request finishes exactly once"
+    );
+    assert_eq!(
+        c2.last().unwrap().finish.as_ref(),
+        Some(&Finish::Done),
+        "the unconstrained request finishes normally: {c2:?}"
+    );
+    let combined_tokens: Vec<i32> = c2.iter().flat_map(|e| e.tokens.iter().copied()).collect();
+    assert_eq!(
+        combined_tokens, ref_tokens,
+        "the unconstrained request emits the same tokens in the batch as alone"
+    );
+}
+
+/// Limits of 0 never fail: hard and mean limits are disabled and the request completes normally.
+#[test]
+fn mask_limits_of_zero_never_fail() {
+    let config = Config {
+        drafting: Drafting::None,
+        mask_ms_hard: 0.0,
+        mask_ms_mean: 0.0,
+        mask_budget_min_masks: 32,
+        ..Config::default()
+    };
+    let mut s = Scheduler::new(config).expect("config");
+    let mut rt = FakeRuntime::default();
+    rt.set_masks(
+        1,
+        ink_sched::MaskStats {
+            count: 1,
+            micros: 10_000,
+            max_micros: 10_000,
+        },
+    );
+    s.add(constrained(1, prompt_of(1, 300), 40), 0.0).expect("ok");
+
+    let events = run_steps(&mut s, &mut rt, 500);
+    let constrained_events: Vec<&SeqEvent> = events.iter().filter(|e| e.seq == 1).collect();
+    let tokens: Vec<i32> = constrained_events
+        .iter()
+        .flat_map(|e| e.tokens.iter().copied())
+        .collect();
+    assert_eq!(tokens.len(), 40, "the request emits its full max_new");
+    assert_eq!(
+        constrained_events.last().and_then(|e| e.finish.as_ref()),
+        Some(&Finish::Done),
+        "the constrained request finishes normally: {constrained_events:?}"
+    );
+    assert!(
+        !constrained_events
+            .iter()
+            .any(|e| matches!(e.finish, Some(Finish::Error(_)))),
+        "no mask limit fails the request"
+    );
+}
+
+/// The derived global prefill-attention split cap at a session cap, as `pa_max_splits_cap` in the scheduler
+/// derives it (duplicated here, the scheduler is private to its crate).
+fn derived_splits(cap: u64) -> usize {
+    let b1 = (cap.max(1) - 1) / 64 + 1;
+    let mut cuts = 1usize;
+    let mut x = 0usize;
+    while x < b1 as usize {
+        if x > 0 {
+            cuts += 1;
+        }
+        x += if x < 8 * 128 {
+            128
+        } else if x < 16 * 128 {
+            256
+        } else {
+            512
+        };
+    }
+    cuts + 1
+}
+
+/// The exact global prefill-attention partials of a segment, as the scheduler's `pa_global_partials` does.
+fn manual_partials(pos0: usize, width: usize) -> usize {
+    let mut parts = 0usize;
+    let mut r0 = 0usize;
+    while r0 < 3 * width {
+        let qmax = pos0 + (r0 + 127).min(3 * width - 1) / 3;
+        let b1 = qmax / 64 + 1;
+        let mut cuts = 1usize;
+        let mut x = 0usize;
+        while x < b1 {
+            if x > 0 {
+                cuts += 1;
+            }
+            x += if x < 8 * 128 {
+                128
+            } else if x < 16 * 128 {
+                256
+            } else {
+                512
+            };
+        }
+        if cuts > 1 {
+            parts += cuts;
+        }
+        r0 += 128;
+    }
+    parts
+}
+
+/// 8 sessions continuing from `base` context: the 524K and 1M variants of `multi_prefill_respects_pa_partials_cap_at_long_ctx`
+/// (240K, cap 262,144). Parking 8 long prompts and resuming them all simultaneously with 43-token (7x) + 1747-token
+/// suffixes must keep the exact global partials inside the derived engine cap.
+fn long_context_packing(base: usize, cap: u64) {
+    let c = Config {
+        max_running: 8,
+        slots: 8,
+        pool_tokens: 8 * cap + 2 * 1024,
+        session_cap_tokens: cap,
+        max_chunk: 2048,
+        max_prefill_rows: 2048,
+        t_max: 2112,
+        max_decode_rows: 16,
+        ..Config::default()
+    };
+    let mut sim = Sim::new(c);
+    // Park 8 long prompts (`base` each) and resume them all simultaneously with 43-token (7x) + 1747-token suffixes.
+    let mut bases = Vec::new();
+    for i in 1..=8u64 {
+        let p = prompt_of(100 + i, base);
+        bases.push(p.clone());
+        sim.add(req(i, p, 1, &format!("s{i}"), 0, "")).expect("ok");
+        assert!(sim.until_done(i));
+    }
+    for i in 1..=8u64 {
+        let mut p = bases[(i - 1) as usize].clone();
+        p.extend_from_slice(sim.out(i));
+        let add = if i < 8 { 43 } else { 1747 };
+        p.extend(prompt_of(200 + i, add));
+        sim.add(req(10 + i, p, 5, &format!("s{i}"), 0, "")).expect("ok");
+    }
+    // The step plan's exact global prefill_attn partials must stay within the derived cap.
+    let p = sim.s.plan(sim.rt.now_ms());
+    sim.s.check_plan(&p).expect("plan valid");
+    let parts_cap = (3 * 2112 / 128 + 2) * derived_splits(cap);
+    let mut parts = 0usize;
+    for g in p.segs.iter().filter(|g| g.kind == SegKind::Prefill && g.width > 16) {
+        parts += manual_partials(g.pos0 as usize, g.width as usize);
+    }
+    assert!(parts <= parts_cap, "pa partials {parts} exceeded cap {parts_cap}");
+    sim.run();
+    for i in 11..=18 {
+        assert!(sim.done(i));
+    }
+}
+
+#[test]
+fn multi_prefill_respects_pa_partials_cap_at_524k_ctx() {
+    long_context_packing(500_000, 524_288);
+}
+
+#[test]
+fn multi_prefill_respects_pa_partials_cap_at_1m_ctx() {
+    long_context_packing(1_000_000, 1_048_576);
+}
+
+/// A session of the three long contexts admits, grows page by page as its prefill chunks land, parks, and its
+/// pages are all accounted for — at 300,000, 524,288 and 1,048,576 tokens.
+#[test]
+fn long_context_sessions_admit_and_grow_page_by_page() {
+    for cap in [300_000u64, 524_288u64, 1_048_576u64] {
+        let t = cap as usize;
+        let prompt_len = t - 1024;
+        let c = Config {
+            max_running: 1,
+            slots: 1,
+            pool_tokens: cap + 2 * 1024,
+            session_cap_tokens: cap,
+            max_chunk: 1024,
+            max_prefill_rows: 1024,
+            t_max: 1024 + 64,
+            max_decode_rows: 16,
+            ..Config::default()
+        };
+        let mut sim = Sim::new(c);
+        sim.add(plain(1, prompt_of(1, prompt_len), 1)).expect("ok");
+        let mut pages_before = 0usize;
+        let mut pages_after: Vec<usize> = Vec::new();
+        loop {
+            sim.check();
+            let now = sim.rt.now_ms();
+            let p = sim.s.plan(now);
+            assert!(!p.is_empty(), "a long session is never stuck mid-prefill");
+            if let Err(e) = sim.s.check_plan(&p) {
+                panic!("bad plan at cap {cap}: {e}");
+            }
+            let r = sim.rt.step(&p).expect("fake runtime never fails");
+            let events = sim.s.commit(&p, &r, sim.rt.now_ms());
+            sim.handle(events);
+            sim.check();
+            let used = sim.s.pages_used();
+            if used != pages_before {
+                pages_after.push(used);
+                pages_before = used;
+            }
+            if sim.done(1) {
+                break;
+            }
+        }
+        assert!(sim.done(1));
+        // the session parked with exactly its own pages
+        assert_eq!(sim.s.parked(), 1, "cap {cap}");
+        // the last sampled token has no KV row yet: pages follow the computed tokens, one less than the output
+        let computed_len = prompt_len + sim.out(1).len() - 1;
+        let want_pages = computed_len.div_ceil(1024);
+        assert_eq!(pages_before, want_pages, "cap {cap}: pages accounted");
+        assert_eq!(sim.s.pages_used(), want_pages, "cap {cap}: pages accounted in pool");
+        assert!(
+            pages_after.len() >= 2 && pages_after[0] == 1 && *pages_after.last().unwrap() == want_pages,
+            "cap {cap}: pages grew one at a time ({pages_after:?})"
+        );
+        assert!(
+            pages_after.windows(2).all(|w| w[1] == w[0] + 1),
+            "cap {cap}: each page is added exactly once: {pages_after:?}"
+        );
+    }
+}
+
+/// A long session parked is reused by prefix: turn 2 re-prefills nothing beyond the cached prefix and parks again.
+#[test]
+fn long_context_sessions_are_reused_by_prefix() {
+    for cap in [300_000u64, 524_288u64, 1_048_576u64] {
+        let t = cap as usize;
+        let prompt_len = t - 1024;
+        let c = Config {
+            max_running: 1,
+            slots: 1,
+            pool_tokens: cap + 2 * 1024,
+            session_cap_tokens: cap,
+            max_chunk: 8192,
+            max_prefill_rows: 8192,
+            t_max: 8192 + 128,
+            max_decode_rows: 16,
+            ..Config::default()
+        };
+        let mut sim = Sim::new(c);
+        let p = prompt_of(1, prompt_len);
+        sim.add(req(1, p.clone(), 1, "long", 0, "")).expect("ok");
+        assert!(sim.until_done(1));
+        assert_eq!(sim.s.parked(), 1, "cap {cap}");
+        // turn 2: the whole previous turn + no new tokens, same session
+        let mut p2 = p.clone();
+        p2.extend_from_slice(sim.out(1));
+        sim.add(req(2, p2.clone(), 30, "long", 0, "")).expect("ok");
+        assert!(sim.until_done(2));
+        assert_eq!(
+            sim.cached[&2],
+            u32::try_from(prompt_len + sim.out(1).len() - 1).expect("fits u32"),
+            "cap {cap}: turn 2 reuses the turn-1 prefix"
+        );
+        assert_eq!(sim.s.parked(), 1, "cap {cap}: turn 2 parked, turn 1 dropped");
+    }
+}
+
+/// A long session evicted under pressure loses its KV (its prefix is re-computed); the surviving session keeps
+/// exactly its pages.
+#[test]
+fn long_context_sessions_are_evicted_under_pressure() {
+    for cap in [300_000u64, 524_288u64, 1_048_576u64] {
+        let t = cap as usize;
+        let prompt_len = t - 1024;
+        let c = Config {
+            max_running: 4,
+            slots: 4,
+            pool_tokens: cap + 2 * 1024,
+            session_cap_tokens: cap,
+            max_chunk: 8192,
+            max_prefill_rows: 8192,
+            t_max: 8192 + 128,
+            max_decode_rows: 16,
+            ..Config::default()
+        };
+        let mut sim = Sim::new(c);
+        let p1 = prompt_of(1, prompt_len);
+        sim.add(req(1, p1.clone(), 1, "s1", 0, "")).expect("ok");
+        assert!(sim.until_done(1));
+        assert_eq!(sim.s.parked(), 1, "cap {cap}");
+        // a second session of the same length does not fit in the free pages: it evicts session 1
+        sim.add(req(2, prompt_of(2, prompt_len), 1, "s2", 0, "")).expect("ok");
+        assert!(sim.until_done(2));
+        assert!(sim.s.counters().evictions >= 1, "cap {cap}: session 1 evicted");
+        let want_pages = (prompt_len + sim.out(2).len() - 1).div_ceil(1024);
+        assert_eq!(sim.s.pages_used(), want_pages, "cap {cap}: only session 2 holds pages");
+        // session 1's prefix is gone: a repeat of the same prompt reuses nothing
+        sim.add(req(3, p1.clone(), 1, "s1", 0, "")).expect("ok");
+        assert!(sim.until_done(3));
+        assert_eq!(sim.cached[&3], 0, "cap {cap}: the evicted prefix is re-computed");
+        assert_eq!(sim.s.pages_used(), (prompt_len + sim.out(3).len() - 1).div_ceil(1024));
+    }
+}
+
+/// Long sessions under a tight pool are preempted: finished sessions free their pages, waiting sessions keep
+/// their place, and the pool accounting ends at zero (`park_on_finish: false`).
+#[test]
+fn long_context_sessions_are_preempted_under_pressure() {
+    for cap in [300_000u64, 524_288u64, 1_048_576u64] {
+        let prompt_len = (cap as usize * 3 / 5 / 1024) * 1024;
+        let c = Config {
+            max_running: 2,
+            slots: 2,
+            pool_tokens: cap + 1024,
+            session_cap_tokens: cap,
+            max_chunk: 4096,
+            max_prefill_rows: 4096,
+            t_max: 8192,
+            max_decode_rows: 16,
+            park_on_finish: false,
+            ..Config::default()
+        };
+        let mut sim = Sim::new(c);
+        for i in 1..=3u64 {
+            sim.add(req(i, prompt_of(i, prompt_len), 1024, &format!("s{i}"), 0, ""))
+                .expect("ok");
+        }
+        sim.run();
+        for i in 1..=3u64 {
+            assert!(sim.done(i), "cap {cap}: request {i} did not finish");
+        }
+        assert!(
+            sim.s.counters().preemptions > 0,
+            "cap {cap}: the tight pool forces a preemption"
+        );
+        // the finished sequences hold no pages; the waiting one ends with the pool empty
+        assert_eq!(
+            sim.s.pages_used(),
+            0,
+            "cap {cap}: every finished session freed its pages"
+        );
+        assert_eq!(
+            sim.s.pages_used() + sim.s.pages_free(),
+            sim.s.pages_total(),
+            "cap {cap}: pool accounting"
+        );
+    }
+}
+
+// ---------- Tests for the partials guard against a refusing runtime (the engine's `meta::pa_items` check) ----------
+
+/// A fake backend that refuses a step whose global prefill-attention partials exceed a configured cap, the way the
+/// engine does (`engine::meta::pa_items`: `parts.max(1) <= lim.pa_partials_cap`, refusal message "prefill ws"),
+/// so the scheduler can only pass if it planned inside the cap.
+struct CappedRuntime {
+    cap: usize,
+    inner: FakeRuntime,
+}
+
+impl ModelRuntime for CappedRuntime {
+    fn caps(&self) -> RuntimeCaps {
+        let mut c = self.inner.caps();
+        c.pa_partials_cap = Some(self.cap);
+        c
+    }
+
+    fn step(&mut self, plan: &StepPlan) -> Result<Vec<SegResult>, StepError> {
+        let mut parts = 0usize;
+        for g in plan.segs.iter().filter(|g| g.kind == SegKind::Prefill) {
+            parts += manual_partials(g.pos0 as usize, g.width as usize);
+        }
+        if parts.max(1) > self.cap {
+            return Err(StepError::Request("prefill ws".into()));
+        }
+        self.inner.step(plan)
+    }
+
+    fn now_ms(&self) -> f64 {
+        self.inner.now_ms()
+    }
+}
+
+/// Scheduler and a refusing fake runtime, wired the way `EngineBackend` wires them: the runtime's reported cap
+/// narrows the scheduler's config.
+struct CapHarness {
+    s: Scheduler,
+    rt: CappedRuntime,
+    done: BTreeMap<u64, bool>,
+}
+
+impl CapHarness {
+    fn new(mut c: Config, cap: usize) -> Self {
+        c.pa_partials_cap = Some(cap); // what `EngineBackend` narrows the config with
+        let s = Scheduler::new(c).expect("valid config");
+        let rt = CappedRuntime {
+            cap,
+            inner: FakeRuntime::new(FakeCost::default()),
+        };
+        Self {
+            s,
+            rt,
+            done: BTreeMap::new(),
+        }
+    }
+
+    fn add(&mut self, r: GenRequest) {
+        self.s.add(r, self.rt.now_ms()).expect("ok");
+    }
+
+    fn handle(&mut self, events: Vec<SeqEvent>) {
+        for e in events {
+            if let Some(f) = e.finish {
+                self.done.insert(e.seq, true);
+                if let Finish::Error(msg) = f {
+                    panic!("request {} failed: {msg}", e.seq);
+                }
+            }
+        }
+    }
+
+    fn step(&mut self) -> bool {
+        let events = self.s.take_events();
+        self.handle(events);
+        let p = self.s.plan(self.rt.now_ms());
+        if p.is_empty() {
+            return false;
+        }
+        self.s.check_plan(&p).expect("plan valid");
+        let r = self.rt.step(&p);
+        match r {
+            Ok(r) => {
+                let events = self.s.commit(&p, &r, self.rt.now_ms());
+                self.handle(events);
+                true
+            }
+            Err(StepError::Request(m)) => {
+                panic!("the engine refused a step ({m}) above its reported cap");
+            }
+            Err(StepError::Device(m)) => panic!("device error: {m}"),
+        }
+    }
+
+    fn run_until(&mut self, id: u64) -> bool {
+        while !self.done.get(&id).copied().unwrap_or(false) {
+            if !self.step() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn run(&mut self) {
+        while self.step() {}
+    }
+}
+
+/// The engine's own cap for a configured session length (tiles x the per-tile split cap the workspace is sized
+/// with — `ink_model`'s `pa_ws_bytes_capped` number in partials).
+fn engine_cap(session_cap: u64, t_max: usize) -> usize {
+    (3 * t_max / 128 + 2) * derived_splits(session_cap)
+}
+
+/// A long prefill (prompt = cap - 1) at each long context, with the production chunk (t_max 8,320) and the
+/// 2,112 row limit, must never produce a refused step and still finish.
+#[test]
+fn long_prefill_never_refused_at_long_contexts() {
+    for session_cap in [262_144u64, 524_288u64, 1_048_576u64] {
+        for (t_max, chunk) in [(2_112u32, 2_048u32), (8_320u32, 8_192u32)] {
+            let c = Config {
+                max_running: 1,
+                slots: 1,
+                pool_tokens: 2 * session_cap,
+                session_cap_tokens: session_cap,
+                max_chunk: chunk,
+                max_prefill_rows: chunk,
+                t_max,
+                max_decode_rows: 16,
+                ..Config::default()
+            };
+            let mut harness = CapHarness::new(c, engine_cap(session_cap, t_max as usize));
+            harness.add(plain(1, prompt_of(1, session_cap as usize - 1), 1));
+            assert!(
+                harness.run_until(1),
+                "session cap {session_cap}, t_max {t_max}: the long prefill did not finish"
+            );
+        }
+    }
+}
+
+/// The first segment of a step, which the packed-segment guard never checked, is shrunk to fit the reported cap
+/// instead of refusing: at 524,288 keys with t_max 2,112, the cap the fake backend enforces sits below a
+/// continuation segment's partials, so the run only completes if the scheduler shrinks the segment.
+#[test]
+fn first_segment_shrunk_to_fit_the_reported_cap() {
+    let session_cap = 524_288u64;
+    let c = Config {
+        max_running: 1,
+        slots: 1,
+        pool_tokens: 2 * session_cap,
+        session_cap_tokens: session_cap,
+        max_chunk: 2_048,
+        max_prefill_rows: 2_048,
+        t_max: 2_112,
+        max_decode_rows: 16,
+        ..Config::default()
+    };
+    let cap = 1_000usize;
+    let mut harness = CapHarness::new(c, cap);
+    harness.add(plain(1, prompt_of(1, session_cap as usize - 1), 1));
+    assert!(
+        harness.run_until(1),
+        "the long prefill did not finish within the reported cap"
+    );
+}
+
+/// Several prefill segments in one step still stop at the reported cap (no packed segment past the cap), and each
+/// resumed request still finishes.
+#[test]
+fn packing_still_stops_at_the_reported_cap() {
+    for session_cap in [262_144u64, 524_288u64, 1_048_576u64] {
+        let base = if session_cap == 262_144 {
+            240_000usize
+        } else {
+            (session_cap as usize) / 2
+        };
+        let c = Config {
+            max_running: 8,
+            slots: 8,
+            pool_tokens: 8 * session_cap + 2 * 1024,
+            session_cap_tokens: session_cap,
+            max_chunk: 2_048,
+            max_prefill_rows: 2_048,
+            t_max: 2_112,
+            max_decode_rows: 16,
+            ..Config::default()
+        };
+        let mut harness = CapHarness::new(c, engine_cap(session_cap, 2_112));
+        let mut bases = Vec::new();
+        for i in 1..=8u64 {
+            let p = prompt_of(100 + i, base);
+            bases.push(p.clone());
+            harness.add(req(i, p, 1, &format!("s{i}"), 0, ""));
+            assert!(harness.run_until(i), "parking session {i} did not finish");
+        }
+        for i in 1..=8u64 {
+            let mut p = bases[(i - 1) as usize].clone();
+            p.extend(prompt_of(200 + i, 43));
+            harness.add(req(10 + i, p, 5, &format!("s{i}"), 0, ""));
+        }
+        harness.run();
+        for i in 11..=18u64 {
+            assert!(
+                harness.done.get(&i).copied().unwrap_or(false),
+                "request {i} did not finish"
+            );
+        }
+    }
 }

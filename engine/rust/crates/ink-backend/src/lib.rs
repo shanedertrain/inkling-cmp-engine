@@ -8,6 +8,10 @@
 
 mod mock;
 
+use std::fmt;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 pub use mock::{Ending, Generator, MockBackend, Script};
 
 /// Sampling controls of one request.
@@ -51,8 +55,61 @@ impl Default for SamplingParams {
     }
 }
 
+/// A per-request rule over which token may come next (constrained decoding, e.g. a JSON schema on the content). The
+/// back end asks it before every output token it samples and feeds it every output token it emits, in order. While it
+/// masks, the request does not speculate (every output token is sampled from a masked row).
+pub trait TokenConstraint: Send + Sync + fmt::Debug {
+    /// The tokens allowed as the next output token: bit `v % 32` of word `v / 32` set means token `v` is allowed, and
+    /// ids at or beyond `32 * words` are not. `None`: any token may come next (nothing is masked, nothing is spent).
+    fn allowed(&self) -> Option<Arc<[u32]>>;
+    /// Feeds the output token the back end emitted.
+    ///
+    /// # Errors
+    ///
+    /// The token was not allowed (the back end sampled outside the mask): the message names it.
+    fn advance(&mut self, token: u32) -> Result<(), String>;
+    /// A copy in the same state.
+    fn boxed_clone(&self) -> Box<dyn TokenConstraint>;
+}
+
+/// How the error of a request ended by the mask time limits starts (`ink_sched::Config::mask_ms_hard` /
+/// `mask_ms_mean`). The front end answers such a request with HTTP 400: the fault is the request's schema, not the
+/// server.
+pub const SLOW_CONSTRAINT: &str = "constrained decoding: the schema is too slow to constrain on this server";
+
+/// The allow-mask of `c` along `drafts`: entry 0 is `c.allowed()`; entry `j >= 1` is `allowed()` of a `c.boxed_clone()`
+/// after `advance(drafts[0..j])` all succeeded. The vector stops (is shorter than `drafts.len() + 1`) at the first
+/// draft the copy refuses: later rows can never be accepted. `None` entries mean "no mask on this row". The original
+/// constraint is never advanced.
+///
+/// `budget` bounds the time of the whole call (zero: no bound): once it is spent no further mask is computed and the
+/// vector stops there too. The caller must then fail the request (the elapsed time is over the budget): the rows
+/// after the stop carry no mask.
+#[must_use]
+pub fn masks_along(c: &dyn TokenConstraint, drafts: &[u32], budget: Duration) -> Vec<Option<Arc<[u32]>>> {
+    let t0 = Instant::now();
+    let mut out = vec![c.allowed()];
+    let mut copy = c.boxed_clone();
+    for &d in drafts {
+        if !budget.is_zero() && t0.elapsed() > budget {
+            break;
+        }
+        if copy.advance(d).is_err() {
+            break;
+        }
+        out.push(copy.allowed());
+    }
+    out
+}
+
+impl Clone for Box<dyn TokenConstraint> {
+    fn clone(&self) -> Self {
+        self.boxed_clone()
+    }
+}
+
 /// One generation request, assigned an id by the front end.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct GenRequest {
     /// Unique per request.
     pub id: u64,
@@ -77,6 +134,8 @@ pub struct GenRequest {
     pub sampling: SamplingParams,
     /// Scheduling priority.
     pub priority: i32,
+    /// Restricts the output tokens (`response_format` JSON); `None`: unconstrained.
+    pub constraint: Option<Box<dyn TokenConstraint>>,
 }
 
 /// Logprobs of one generated position.
@@ -163,4 +222,139 @@ pub trait Backend: Send + Sync {
     fn metrics(&self) -> BackendMetrics;
     /// Whether the backend accepts requests.
     fn healthy(&self) -> bool;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Allows tokens strictly below `limit - fed`; refuses the `refuse_at`-th advance. A copy starts from the same
+    /// `limit` and an empty record, so masks along the drafts differ.
+    #[derive(Clone, Debug)]
+    struct Gate {
+        limit: u32,
+        refuse_at: usize,
+        fed: Arc<std::sync::Mutex<Vec<u32>>>,
+    }
+
+    impl Gate {
+        fn mask(&self) -> Option<Arc<[u32]>> {
+            if self.limit == u32::MAX {
+                return None;
+            }
+            let used = self.fed.lock().expect("lock").len() as u32;
+            let limit = self.limit.saturating_sub(used);
+            let mut words = vec![0u32; 1];
+            for id in 0..limit {
+                words[(id / 32) as usize] |= 1 << (id % 32);
+            }
+            Some(words.into())
+        }
+    }
+
+    impl TokenConstraint for Gate {
+        fn allowed(&self) -> Option<Arc<[u32]>> {
+            self.mask()
+        }
+        fn advance(&mut self, token: u32) -> Result<(), String> {
+            let mut fed = self.fed.lock().expect("lock");
+            if fed.len() + 1 == self.refuse_at {
+                return Err(format!("token {token} refused"));
+            }
+            fed.push(token);
+            Ok(())
+        }
+        fn boxed_clone(&self) -> Box<dyn TokenConstraint> {
+            Box::new(Gate {
+                limit: self.limit,
+                refuse_at: self.refuse_at,
+                fed: Arc::new(std::sync::Mutex::new(Vec::new())),
+            })
+        }
+    }
+
+    #[test]
+    fn masks_along_matches_a_manually_advanced_copy_and_stops_at_the_refusal() {
+        let fed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let c = Gate {
+            limit: 10,
+            refuse_at: 3,
+            fed: Arc::clone(&fed),
+        };
+        let drafts = vec![1, 2, 3, 4, 5];
+        let masks = masks_along(&c, &drafts, Duration::ZERO);
+        // entry 0 is the original's mask; entries 1..=2 are a copy's masks after each advance
+        let want: Vec<Option<Arc<[u32]>>> = {
+            let mut copy = c.boxed_clone();
+            let mut want = vec![c.allowed()];
+            for &d in &drafts {
+                if copy.advance(d).is_err() {
+                    break;
+                }
+                want.push(copy.allowed());
+            }
+            want
+        };
+        assert_eq!(masks.len(), want.len());
+        for (got, want) in masks.iter().zip(&want) {
+            assert_eq!(got, want);
+        }
+        assert_eq!(masks.len(), 3, "stopped at the refused draft");
+        // the original was never advanced
+        assert!(fed.lock().expect("lock").is_empty());
+        assert_eq!(c.allowed(), Some(c.mask().expect("mask")));
+    }
+
+    /// A constraint whose every mask takes 30 ms.
+    #[derive(Debug, Clone)]
+    struct Slow;
+
+    impl TokenConstraint for Slow {
+        fn allowed(&self) -> Option<Arc<[u32]>> {
+            std::thread::sleep(Duration::from_millis(30));
+            Some(Arc::from(vec![u32::MAX]))
+        }
+        fn advance(&mut self, _token: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn boxed_clone(&self) -> Box<dyn TokenConstraint> {
+            Box::new(self.clone())
+        }
+    }
+
+    #[test]
+    fn masks_along_stops_once_the_budget_is_spent() {
+        let drafts = [1u32; 15];
+        // 16 masks of 30 ms unbounded; with a 50 ms budget the call stops after the mask that crosses it
+        let t0 = Instant::now();
+        let masks = masks_along(&Slow, &drafts, Duration::from_millis(50));
+        let took = t0.elapsed();
+        assert_eq!(
+            masks.len(),
+            2,
+            "one mask within the budget, one crossing it, none after"
+        );
+        assert!(
+            took > Duration::from_millis(50),
+            "the caller sees the budget was spent: {took:?}"
+        );
+        assert!(took < Duration::from_millis(250), "{took:?}");
+        assert_eq!(
+            masks_along(&Slow, &drafts[..3], Duration::ZERO).len(),
+            4,
+            "zero: unbounded"
+        );
+    }
+
+    #[test]
+    fn masks_along_empty_drafts_is_the_original_mask_alone() {
+        let c = Gate {
+            limit: 10,
+            refuse_at: usize::MAX,
+            fed: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        let masks = masks_along(&c, &[], Duration::ZERO);
+        assert_eq!(masks.len(), 1);
+        assert_eq!(masks[0], c.allowed());
+    }
 }

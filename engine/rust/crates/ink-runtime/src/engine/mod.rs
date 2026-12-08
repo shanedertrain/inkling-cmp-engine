@@ -31,11 +31,12 @@ use std::time::Instant;
 use ink_cuda::{AlgoPins, Arena, Bf16, Capture, Context, DevBuf, Dtype, Event, GemmShape, LtGemm, PlanClass, Stream};
 use ink_kernels::{KernelId, Kernels, glue};
 use ink_model::dims::{
-    DREL, GATE_RANK, H, KD, NEXP, NH, NVISITS, QD, REL_EXT, VOCAB, VOCAB_PAD, Visit, is_full_layer, visit_plan,
+    DREL, GATE_RANK, H, KD, MAX_SESSION_TOKENS, NEXP, NH, NVISITS, QD, REL_EXT, VOCAB, VOCAB_PAD, Visit, is_full_layer,
+    visit_plan,
 };
 use ink_model::dump::{arena_map_text, weight_sums, weight_sums_text};
 use ink_model::plan::FUSED_COLS;
-use ink_model::{Activations, GateTailW, MemConfig, Weights};
+use ink_model::{Activations, DEFAULT_MAX_SESSION_TOKENS, GateTailW, MemConfig, Weights};
 use ink_record::Source;
 use ink_rt_api::{
     DeviceSampling, Dump, EngineConfig, Glue, Graphs, LOGIT_ROW, Runtime, RuntimeError, RuntimeStats, SamplerProbe,
@@ -224,6 +225,8 @@ pub struct Engine {
     /// Cached `(call_slot_order, page_gen)` for `pt_g` and `call_slot_order` for `pt_r`, to skip unchanged 32 KB H2D uploads.
     pt_g_sig: Option<(Vec<(usize, bool)>, u64)>,
     pt_r_sig: Option<Vec<(usize, bool)>>,
+    /// Host copy of a call's allow-masks for `mask_rows`.
+    mask_words: Vec<u32>,
     /// The served fail-fast test's device fault (`fault.rs`).
     #[cfg(feature = "fault-inject")]
     fault: fault::Fault,
@@ -348,6 +351,16 @@ impl Engine {
             pins.insert(s, algo).rt()?;
             mixed_fused_shapes.push(s);
         }
+        let max_session_tokens = if config.max_session_tokens == 0 {
+            DEFAULT_MAX_SESSION_TOKENS
+        } else {
+            config.max_session_tokens as usize
+        };
+        if max_session_tokens > MAX_SESSION_TOKENS {
+            return Err(RuntimeError::request(format!(
+                "max_session_tokens {max_session_tokens} exceeds the model ceiling {MAX_SESSION_TOKENS}"
+            )));
+        }
         let plan = visit_plan();
         let (mut nf, mut nr) = (0, 0);
         let mut full_index = Vec::new();
@@ -382,14 +395,15 @@ impl Engine {
             dev_info.mem_free_total.1 as f64 / 1_073_741_824.0
         );
         let st = Rc::new(ctx.new_stream().rt()?);
-        let mut arena = Arena::new(&ctx, &st, mem.arena_bytes()).rt()?;
+        let arena_bytes = mem.arena_bytes_capped(max_session_tokens);
+        let mut arena = Arena::new(&ctx, &st, arena_bytes).rt()?;
         eprintln!(
             "[engine] arena {:.2} GiB (global_kv={})",
-            mem.arena_bytes() as f64 / 1_073_741_824.0,
+            arena_bytes as f64 / 1_073_741_824.0,
             if mem.kv_fp8 { "e4m3" } else { "bf16" }
         );
         let w = Weights::load(&mut arena, &st, &config.model_dir, config.load_threads as usize).rt()?;
-        let a = Activations::alloc(&mut arena, &mem).rt()?;
+        let a = Activations::alloc_with_cap(&mut arena, &mem, max_session_tokens).rt()?;
         let looped: Vec<bool> = w.layers.iter().map(|l| l.controllers.is_some()).collect();
         let tc = GateTailW::alloc(&mut arena, &looped).rt()?;
         let mut rel_proj_t = Vec::with_capacity(w.layers.len());
@@ -524,6 +538,7 @@ impl Engine {
             graphs_on: config.graphs == Graphs::On,
             pt_g_sig: None,
             pt_r_sig: None,
+            mask_words: Vec::new(),
             #[cfg(feature = "fault-inject")]
             fault: fault::Fault::from_env(),
         })
@@ -548,7 +563,7 @@ impl Engine {
             logit_rows_max: m.logit_rows_max,
             ring: m.ring_pages(),
             swa_scratch_pages: m.swa_scratch_pages(),
-            pa_items_cap: m.pa_items_cap(),
+            pa_items_cap: self.a.pa_items_cap,
             pa_tiles_cap: m.pa_tiles_cap(),
             pa_partials_cap: self.a.pa_ws_floats / ink_model::plan::PA_WS_FLOATS_PER_PARTIAL,
         }
@@ -633,6 +648,11 @@ impl Engine {
 impl Runtime for Engine {
     fn identity(&self) -> Source {
         Source::this_build()
+    }
+
+    fn pa_partials_cap(&self) -> Option<usize> {
+        // the same number the prefill-attention workspace is sized with (`limits()`)
+        Some(self.a.pa_ws_floats / ink_model::plan::PA_WS_FLOATS_PER_PARTIAL)
     }
 
     fn reset_slot(&mut self, slot: usize) -> Res<()> {
@@ -958,6 +978,65 @@ impl Runtime for Engine {
                 .rt()?;
         }
         Ok(())
+    }
+
+    fn mask_allowed(&mut self, row: usize, allowed: &[u32]) -> Res<()> {
+        self.mask_rows(&[(row, 0)], &[allowed])
+    }
+
+    /// On the device, in stream order after the forward call: the distinct masks back to back (padded with zero
+    /// words to the vocabulary's word count) and the row list in two uploads, then one `mask_rows_kernel` launch for
+    /// every row. Words beyond the vocabulary are not uploaded.
+    fn mask_rows(&mut self, rows: &[(usize, usize)], masks: &[&[u32]]) -> Res<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let nlog = self.last_rows();
+        let words = ink_rt_api::VOCAB.div_ceil(32);
+        let n = rows.len();
+        if 2 * n > self.a.allow_rows.len() || masks.len() * words > self.a.allow.len() {
+            return Err(RuntimeError::request(format!(
+                "{n} masked rows with {} allow-masks requested, the runtime holds {}",
+                masks.len(),
+                self.a.allow_rows.len() / 2
+            )));
+        }
+        // the rows, then the mask index of each
+        let mut meta = vec![0i32; 2 * n];
+        for (k, &(row, m)) in rows.iter().enumerate() {
+            if row >= nlog || m >= masks.len() {
+                return Err(RuntimeError::request(format!(
+                    "allow-mask {m} of {} on logit row {row} requested, the last call returned {nlog}",
+                    masks.len()
+                )));
+            }
+            meta[k] = i32::try_from(row).map_err(|_| RuntimeError::request("logit row beyond i32"))?;
+            meta[n + k] = i32::try_from(m).map_err(|_| RuntimeError::request("mask index beyond i32"))?;
+        }
+        let host = &mut self.mask_words;
+        host.clear();
+        host.resize(masks.len() * words, 0);
+        for (m, mask) in masks.iter().enumerate() {
+            let n = mask.len().min(words);
+            host[m * words..m * words + n].copy_from_slice(&mask[..n]);
+        }
+        self.st.htod(&self.a.allow.slice(0..host.len()).rt()?, host).rt()?;
+        self.st.htod(&self.a.allow_rows.slice(0..2 * n).rt()?, &meta).rt()?;
+        Dev {
+            k: &self.k,
+            st: &self.st,
+            sm_count: self.sm_count,
+        }
+        .mask_rows(
+            &self.a.logits,
+            nlog,
+            &self.a.allow,
+            words,
+            masks.len(),
+            &self.a.allow_rows,
+            n,
+        )
+        .rt()
     }
 
     fn set_graphs(&mut self, graphs: Graphs) -> Res<()> {

@@ -288,3 +288,110 @@ fn engine_backend_needs_gemm_algos() {
         "{err}"
     );
 }
+
+/// `--max-model-len` is the one operator length flag; `--session-cap` stays a lower override. /v1/models
+/// reports the effective cap (after the KV pool narrowing, as the scheduler sees it).
+#[test]
+fn max_model_len_is_reported_and_default_is_unchanged() {
+    let Some(dir) = model_dir() else { return };
+    // default unchanged: still 262,144
+    let server = Server::start(&dir, &["--backend", "fake"]);
+    let (status, body) = server.get("/v1/models");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"max_model_len\":262144"), "{body}");
+    drop(server);
+    // the model maximum is accepted
+    let server = Server::start(&dir, &["--backend", "fake", "--max-model-len", "1048576"]);
+    let (status, body) = server.get("/v1/models");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"max_model_len\":1048576"), "{body}");
+    drop(server);
+    // a lower --session-cap override is reported
+    let server = Server::start(
+        &dir,
+        &[
+            "--backend",
+            "fake",
+            "--max-model-len",
+            "1048576",
+            "--session-cap",
+            "262144",
+        ],
+    );
+    let (status, body) = server.get("/v1/models");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"max_model_len\":262144"), "{body}");
+    drop(server);
+    // a pool smaller than the configured cap clamps the effective cap
+    let server = Server::start(
+        &dir,
+        &[
+            "--backend",
+            "fake",
+            "--max-model-len",
+            "1048576",
+            "--kv-pool-tokens",
+            "65536",
+        ],
+    );
+    let (status, body) = server.get("/v1/models");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"max_model_len\":65536"), "{body}");
+    drop(server);
+}
+
+/// `--max-model-len` above the model's maximum (and 0) is refused at start-up with a clear message.
+#[test]
+fn max_model_len_over_the_model_maximum_is_refused_at_startup() {
+    for flag in ["1048577", "0"] {
+        let out = Command::new(BIN)
+            .args(["--model-dir", "/nonexistent", "--max-model-len", flag])
+            .output()
+            .expect("runs");
+        assert!(!out.status.success(), "{flag}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("--max-model-len"), "{flag}: {err}");
+    }
+}
+
+/// `--session-cap` is an explicit lower override: a value above the configured maximum is refused at
+/// start-up with a clear message.
+#[test]
+fn session_cap_above_max_model_len_is_refused_at_startup() {
+    let out = Command::new(BIN)
+        .args([
+            "--model-dir",
+            "/nonexistent",
+            "--max-model-len",
+            "1048576",
+            "--session-cap",
+            "5242880",
+        ])
+        .output()
+        .expect("runs");
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--session-cap"), "{err}");
+    assert!(err.contains("lower override"), "{err}");
+}
+
+/// `--draft-ctx` above the drafter's own compiled limit is refused at start-up with a clear message, before the
+/// back end builds; a smaller value passes the check (and the engine then refuses for other reasons when no pin
+/// file or checkpoint exists).
+#[test]
+fn draft_ctx_over_the_compiled_limit_is_refused_at_startup() {
+    for args in [
+        ["--draft-dflash2", "/nonexistent-df2", "--draft-ctx", "262201"],
+        ["--draft-fold", "/nonexistent-fold.bin", "--draft-ctx", "270329"],
+    ] {
+        let out = Command::new(BIN)
+            .args(["--model-dir", "/nonexistent", "--backend", "engine"])
+            .args(args)
+            .output()
+            .expect("runs");
+        assert!(!out.status.success(), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("--draft-ctx"), "{args:?}: {err}");
+        assert!(err.contains("compiled limit"), "{args:?}: {err}");
+    }
+}

@@ -10,13 +10,15 @@
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ink_backend::{TokenConstraint, masks_along};
 use ink_rt_api::{
     AcceptBufs, CallRows, DRAFTS, DevBuf, DevSeg, DeviceSampling, DraftConfig, Drafter, FEAT_ROW_BYTES, MAX_DRAFTS,
     Runtime, RuntimeError, VerifyWidth,
 };
-use ink_sched::Stop;
+use ink_sched::{SegResult, Stop};
 
 use crate::lookup::{LookupPolicy, NgramIndex};
 
@@ -66,6 +68,10 @@ pub(crate) struct Verify<'a> {
     pub stop: &'a Stop,
     /// The request's device sampling controls (temperature 0: greedy).
     pub sampling: DeviceSampling,
+    /// Handle on the request's constraint, when the request is constrained: the verify rows' allow-masks are computed
+    /// along the slot's drafts (row 0 with `allowed()`, row `j` with the mask after feeding the drafts before it).
+    /// With the time one `masks_along` call may take (zero: unbounded).
+    pub constraint: Option<(Arc<dyn TokenConstraint>, Duration)>,
 }
 
 /// One segment of a non-speculative forward call, every row of which was committed.
@@ -286,6 +292,35 @@ impl Speculation {
         self.anchor.get(slot) == Some(&token) && usize::try_from(self.pos[slot]).ok() == Some(pos0)
     }
 
+    /// The exact-retry path: one token sampled from the checkpoint's saved row. The slot's anchor and position
+    /// follow the emitted token at the resumed length, and the target features of the saved-row's one-row call
+    /// (row 0, restored by `use_saved_row`) are staged into the slot's last-feature buffer: the same
+    /// features a prefill start provides through `after_plain`, so the slot can speculate from a saved row.
+    pub(crate) fn after_reuse(
+        &mut self,
+        rt: &mut dyn Runtime,
+        slot: usize,
+        token: i32,
+        len: usize,
+    ) -> Result<(), RuntimeError> {
+        self.pos[slot] = self.park(len);
+        self.anchor[slot] = token;
+        self.dirty = true;
+        let dst = self
+            .bufs
+            .lastfeat
+            .range(slot * FEAT_ROW_BYTES, FEAT_ROW_BYTES)
+            .ok_or_else(|| RuntimeError::request(format!("slot {slot} outside the drafter's sessions")))?;
+        let row = sub(self.ramp, 0, 1)?;
+        let sp = spec_of(rt)?;
+        #[allow(unsafe_code)] // the runtime's bounds contract
+        // SAFETY: ramp[0] = 0, a row of the one-row saved-row call; the features are the saved row's features
+        // (the runtime restored them into row 0 of the call's feats buffer).
+        let gathered = unsafe { sp.gather_feats(row, 1, dst) };
+        gathered?;
+        Ok(())
+    }
+
     /// The runtime emptied `slot`.
     pub(crate) fn reset(&mut self, slot: usize) {
         self.pos[slot] = 0;
@@ -305,14 +340,15 @@ impl Speculation {
         }
     }
 
-    /// One speculative round over `segs` (each slot once); per segment the emitted tokens (accepted drafts and the
-    /// target's token after them) and the rows its verify segment ran. Leaves the engine and the drafter committed.
+    /// One speculative round over `segs` (each slot once); per segment the rows its verify segment ran and its [`SegResult`]
+    /// (emitted tokens — accepted drafts and the target's token after them — and the time it spent computing the segment's
+    /// allow-masks, all zeros for an unconstrained segment). Leaves the engine and the drafter committed.
     pub(crate) fn round(
         &mut self,
         rt: &mut dyn Runtime,
         segs: &[Verify<'_>],
         t: &mut RoundTimes,
-    ) -> Result<Vec<(Vec<i32>, usize)>, RuntimeError> {
+    ) -> Result<Vec<(usize, SegResult)>, RuntimeError> {
         let t0 = Instant::now();
         if self.dirty {
             let sp = spec_of(rt)?;
@@ -345,6 +381,7 @@ impl Speculation {
         let mut any_lookup = false;
         let mut prop_overridden = false;
         self.lookup_start.fill(usize::MAX);
+        let mut filled = false;
         let round_drafts;
         let round_k;
         if self.lookup_len > 0 {
@@ -362,7 +399,6 @@ impl Speculation {
             let mut anchor_prop = [-1i32; MAX_DRAFTS];
             let mut prop = [-1i32; MAX_DRAFTS - DRAFTS];
             // Lazily touch all_drafts + H2D upload ONLY if at least one session triggers lookup (or trace is active).
-            let mut filled = false;
             let fill_all = |all_drafts: &mut [i32], drafts_host: &[i32], draft_k: usize| {
                 all_drafts.fill(-1);
                 for g2 in segs {
@@ -505,6 +541,31 @@ impl Speculation {
                 })
             })
             .collect::<Result<_, RuntimeError>>()?;
+        // the slots of the constrained segments and their drafts for this round, in the order the verify rows use
+        // them: with lookup drafts they are already on the host in `all_drafts` (when anything was uploaded);
+        // otherwise (or when nothing was uploaded) the slot's drafts come from the drafter's device buffer,
+        // downloaded once per round per slot. The download is before the verify forward on purpose: a copy to the
+        // host waits for everything queued on the stream, so after the forward it would wait for the forward, and
+        // the masks below would then be computed with the device idle. Here it waits for the drafter only (the
+        // forward needs that anyway), and the masks are computed while the forward runs.
+        let mut mask_drafts: Vec<(usize, Vec<i32>)> = Vec::new();
+        if segs.iter().any(|g| g.constraint.is_some()) {
+            for g in segs {
+                if g.constraint.is_none() || mask_drafts.iter().any(|(q, _)| *q == g.slot) {
+                    continue;
+                }
+                let q = g.slot;
+                let mut d = vec![0i32; round_k];
+                if filled {
+                    let at = q * self.draft_k;
+                    d[..self.draft_k].copy_from_slice(&self.all_drafts[at..at + self.draft_k]);
+                } else {
+                    let sub = sub(round_drafts, q * round_k, round_k)?;
+                    sp.download(sub, &mut d)?;
+                }
+                mask_drafts.push((q, d));
+            }
+        }
         let t1 = Instant::now();
         #[allow(unsafe_code)] // the runtime's bounds contract
         // SAFETY: the verify ids are each slot's anchor (as for set_state above: < VOCAB), its drafter drafts, and
@@ -514,15 +575,50 @@ impl Speculation {
         fwd?;
         // the min-tokens mask on the verify rows, as on the one-row decode rows (speculative == plain): each segment's
         // logit rows start at the rows of the segments before it in call order
+        let mut mask_stats = vec![SegResult::default().masks; segs.len()];
+        let mut pending = Vec::new();
         let mut row0 = 0;
         for (&i, &w) in ord.iter().zip(&rows) {
             let g = &segs[i];
+            if let Some((constraint, mask_budget)) = &g.constraint {
+                // the drafts the verify rows use, in order: negative ids (never accepted) end the list, and rows
+                // beyond the returned masks vector get none (they cannot be accepted).
+                let d = &mask_drafts
+                    .iter()
+                    .find(|(q, _)| *q == g.slot)
+                    .expect("downloaded above")
+                    .1;
+                let mut drafts: Vec<u32> = Vec::new();
+                for &x in d.iter() {
+                    if x < 0 {
+                        break;
+                    }
+                    // out of range or otherwise unusable: refused by the clone in `masks_along`, never a panic
+                    drafts.push(x as u32);
+                }
+                // row j needs the drafts before it only: no mask is computed for a row the call does not have
+                drafts.truncate(w.saturating_sub(1));
+                let t_mask = Instant::now();
+                let masks = masks_along(constraint.as_ref(), &drafts, *mask_budget);
+                let us = u64::try_from(t_mask.elapsed().as_micros()).unwrap_or(u64::MAX);
+                let st = &mut mask_stats[i];
+                st.count = masks.len() as u32;
+                st.micros = us;
+                st.max_micros = us;
+                for (j, m) in masks.into_iter().enumerate().take(w) {
+                    if let Some(m) = m {
+                        pending.push((row0 + j, m));
+                    }
+                }
+            }
             let masked = g.stop.masked_rows(w);
             if masked > 0 {
                 rt.mask_logits(row0, masked, &crate::adapter::masked_ids(g.stop))?;
             }
             row0 += w;
         }
+        // every constrained row of the round in one device call
+        crate::adapter::apply_masks(rt, &pending)?;
         let sp = spec_of(rt)?;
         let t2 = Instant::now();
         if segs.iter().all(|g| g.sampling.temperature == 0.0) {
@@ -548,7 +644,7 @@ impl Speculation {
         }
         self.rounds += 1;
         let rs = round_rs;
-        let mut out = vec![(Vec::new(), 0); segs.len()];
+        let mut out = vec![(0, SegResult::default()); segs.len()];
         let mut kept = Vec::with_capacity(segs.len());
         let mut old_anchors = Vec::with_capacity(if self.lookup_len > 0 { segs.len() } else { 0 });
         for (s, &i) in ord.iter().enumerate() {
@@ -579,7 +675,15 @@ impl Speculation {
                 self.dirty = true;
             }
             kept.push(u32::try_from(n).expect("at most 16 rows"));
-            out[i] = (emitted, dev[s].rows);
+            out[i] = (
+                dev[s].rows,
+                SegResult {
+                    seq: g.seq,
+                    tokens: emitted,
+                    logprobs: Vec::new(),
+                    masks: mask_stats[i],
+                },
+            );
         }
         let t4 = Instant::now();
         rt.commit(&kept)?;
@@ -595,7 +699,7 @@ impl Speculation {
         // Overlap CPU n-gram index updates behind GPU commit + drafter.commit_rows kernels.
         if self.lookup_len > 0 {
             for (slot, old_anchor, idx) in old_anchors {
-                let emitted = &out[idx].0;
+                let emitted = &out[idx].1.tokens;
                 self.lookup[slot].push(old_anchor);
                 self.lookup[slot].extend_from_slice(&emitted[..emitted.len() - 1]);
             }

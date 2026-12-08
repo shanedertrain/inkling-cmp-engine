@@ -43,6 +43,19 @@ __global__ void argmax_rows_kernel(const float* lg, int ld, int vocab, int* out)
     out[r] = bi == 0x7fffffff ? 0 : bi;
   }
 }
+// constrained decoding (a JSON schema on the content, a tool call's body): several logit rows masked in one launch.
+// Block (x, r) covers 256 logits of row rows[r]; logit v keeps its value where bit v % 32 of word v / 32 of mask
+// midx[r] is set (allow holds the masks back to back, nwords words each); every other v becomes -inf.
+// <<<(ceil(vocab / 256), nrows), 256>>>
+__global__ void mask_rows_kernel(float* lg, int ld, const unsigned int* allow, int nwords, int vocab, const int* rows,
+                                 const int* midx) {
+  const int v = blockIdx.x * blockDim.x + threadIdx.x;
+  if (v >= vocab) return;
+  const int r = blockIdx.y;
+  const unsigned int* a = allow + (size_t)midx[r] * nwords;
+  const int w = v >> 5;
+  if (w >= nwords || ((a[w] >> (v & 31)) & 1u) == 0u) lg[(size_t)rows[r] * ld + v] = -INFINITY;
+}
 // greedy accept (one thread per segment; thread 0 packs the commit rows afterwards)
 // segment s (rows row0[s] .. next row0 or T) verifies its first rows - 1 drafts (ragged widths)
 // K: drafts per slot in `drafts` ([slots][K]; 7 = the drafter's, 15 = the drafter's 7 + 8 lookup drafts); a draft < 0

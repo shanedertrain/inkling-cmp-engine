@@ -1,0 +1,175 @@
+Inkling-2-Mini abliterated - ingine
+Copyright 2026 satellitedown
+
+This repository contains ingine (a C++/CUDA inference engine for
+Inkling-2-Mini, in native/), the abliteration tools, the abliteration file
+ablation/inkling-2-mini-abliterated.safetensors, and an installer. All of it
+is licensed under the Apache License, Version 2.0 (see LICENSE), except the
+vendored dependencies listed below, which keep their own licenses.
+
+The model weights are not part of the GitHub repository; they are
+redistributed unchanged in the Hugging Face repository named below. This
+license does not replace the licenses of downloaded software or model
+artifacts.
+
+Installer recipe
+----------------
+Adapted from the Qwen3.8-Flash-Next heretic - fngine installer:
+https://github.com/satellitedown/flash-next-abliterated-fngine
+The recipe has been changed to build ingine's C++/CUDA server from this
+repository on the installing machine (CMake, Ninja and a private CUDA toolkit
+with cuBLAS from NVIDIA's pip packages), and to download the pinned
+satellitedown/Inkling-2-Mini-abliterated-ingine revision from Hugging Face.
+
+ingine's C++ engine
+-------------------
+Its device, memory, weight-loading, CUDA-graph and tracing infrastructure, the
+OpenAI-compatible HTTP server and the tokenizer and chat-template pipeline are
+adapted from fngine (Apache License 2.0):
+https://github.com/satellitedown/fngine
+fngine is derived in part from Cinference (commit 383e5db,
+https://github.com/satellitedown/cinference), which is derived from NInfer by
+Neroued and its contributors (https://github.com/Neroued/ninfer), all under
+the Apache License, Version 2.0. Adapted files carry a header of the form
+"Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for
+ingine.", and files fngine took from Cinference keep their "Modified for
+fngine from cinference:<path> @ 383e5db. See NOTICE." header. The model
+kernels, the prefill, the DSpark drafter and the speculative decoding loop are
+written for Inkling-2-Mini; the decode kernels are ports of ingine's earlier
+PyTorch extension kernels.
+
+Vendored dependencies in native/third_party retain their original copyright
+and license notices:
+- cpp-httplib: native/third_party/cpp-httplib/LICENSE
+  Copyright (c) 2017 yhirose; MIT License.
+- libwebp (decoder sources of v1.6.0): native/third_party/libwebp/COPYING
+  Copyright (c) 2010, Google Inc.; BSD 3-Clause License, with the additional
+  patent grant in native/third_party/libwebp/PATENTS.
+- llama-jinja (llama.cpp's common/jinja, via fngine):
+  native/third_party/llama-jinja/LICENSE
+  Copyright (c) 2023-2026 The ggml authors; MIT License. Unicode data under
+  native/third_party/llama-jinja/UNICODE-LICENSE.
+- nlohmann/json: native/third_party/nlohmann/LICENSE.MIT
+  Copyright (c) 2013-2025 Niels Lohmann; MIT License.
+- spdlog: native/third_party/spdlog/LICENSE
+  Copyright (c) 2016 - present, Gabi Melman and spdlog contributors; MIT
+  License. Its bundled fmt code also retains its own copyright and MIT license
+  notices.
+- stb_image: native/third_party/stb/LICENSE (MIT or public domain)
+- utf8proc: native/third_party/utf8proc/LICENSE.md
+  Includes the original Public Software Group and subsequent contributor
+  notices, along with the Unicode data notices reproduced in that file.
+
+Model
+-----
+Inkling-2-Mini: https://huggingface.co/thinkingmachines/Inkling-2-Mini
+Thinking Machines, Apache License 2.0, revision
+6e7c8248f75265bdd4fbab5273304243b5d8c2cb. Its files, including the DSpark
+drafter (mtp.safetensors), are redistributed without alteration together with
+the abliteration file in:
+https://huggingface.co/satellitedown/Inkling-2-Mini-abliterated-ingine
+The installer downloads that repository at the immutable revision and with
+the per-file sizes and SHA-256 recorded in runtime-manifest.json. The
+abliteration is applied by ingine at run time; no weights were retrained or
+modified.
+
+Method and references
+---------------------
+- Heretic (p-e-w): https://github.com/p-e-w/heretic. The search (Optuna TPE
+  over a per-layer weight kernel, refusals against KL divergence) and the
+  borderline-prompt and capability evaluations in tools/ follow Heretic's
+  approach and eval tools; no Heretic code is included.
+- Abliteration literature: refusal directions as a difference of means and
+  directional ablation (Arditi et al., "Refusal in Language Models Is
+  Mediated by a Single Direction", 2024), and projected abliteration
+  (directions made orthogonal to the harmless mean). Here the ablation acts
+  only on activations that a linear detector flags: the direction along
+  which harmful activations stand out most from harmless ones under the
+  harmless covariance (Fisher's linear discriminant).
+- Datasets used for directions and evaluation: mlabonne/harmful_behaviors,
+  mlabonne/harmless_alpaca, JailbreakBench (JBB-Behaviors), under their own
+  licenses; they are downloaded by the tools, not redistributed.
+- Hugging Face transformers (Apache-2.0), pull request
+  https://github.com/huggingface/transformers/pull/51050 (Inkling2Loop): the
+  reference model in tools/inkling_ref.py is built on it, and ingine's model
+  was checked against it.
+- PyTorch (BSD-3-Clause): the abliteration tools in tools/ run on PyTorch;
+  ingine does not use it.
+- vLLM (Apache-2.0): ingine's DSpark speculative decoding follows vLLM's
+  implementation of the drafter.
+- NVIDIA: CUDA components downloaded by the installer (compiler, runtime,
+  cuBLAS) retain NVIDIA's license terms.
+
+This is an unofficial community project, not an endorsement by or affiliation
+with Thinking Machines, the Heretic authors, Hugging Face, NVIDIA, or the vLLM
+project.
+
+Atlas3DSS fork modifications (Apache License 2.0)
+-------------------------------------------------
+Derived from satellitedown/inkling-2-mini-abliterated-ingine (commit 556acc7),
+which incorporates code from satellitedown/fngine, cinference, and NInfer
+(Apache License 2.0), and targets Thinking Machines' Inkling-2-Mini
+(Apache License 2.0).
+
+Modifications by Atlas3DSS:
+- Multi-architecture CUDA port for Ampere (sm_86) and Ada (sm_89) alongside
+  Blackwell (sm_120a), with CUDA 12.8 and CUDA 13.x compatibility and
+  bit-identical Blackwell fast paths (48/48 kernels_bitlock PASS).
+- Native sub-4-bit Elastic MoE weight formats (ATLAS2 2.50 b/w, ATLAS3 3.50 b/w)
+  in decode and prefill kernels plus tools/quantize_elastic_ingine.py.
+- 4-bit Q4_0 global KV cache (--kv-q4) for the 8 global full-attention visits
+  (keeping all 40 SWA layers in BF16; 9 KiB/tok = 2.25 GiB at 262K context).
+- Native EXL3 / Escha W2 MCG trellis + 128-point Hadamard MoE decode and prefill
+  kernels (2-bit and 3-bit mixed-precision Map M2) and Q4_0 token embeddings:
+  * EXL3 MCG trellis codebook (0xCBAC1FED, lop3 0x8fff8fff/0x3b603b60, hadd2),
+    16x16 tail-biting ring bitstream, and tile_perm fragment layout derived from
+    ExLlamaV3 (https://github.com/turboderp-org/exllamav3, MIT License,
+    Copyright (c) turboderp and ExLlamaV3 contributors).
+  * Escha W2 / Kintsugi-Inkling-2-Mini Map M2 expert quantization format and
+    128-pt Sylvester Hadamard rotation layout compatible with EschaLabs
+    escha-mlx and Kintsugi-Inkling-2-Mini (Apache License 2.0).
+- Native OpenAI response_format (text, json_object, json_schema) and automatic
+  tool-invocation token suppression when tools are omitted.
+- Volta (sm_70) and pre-Ampere FP16 single-stream decode kernels (NVFP4 INT8-act
+  dp4a MoE, branchless E2M1/E4M3 decoders, and zero-SMEM FP8 dense GEMV):
+  * Branchless __byte_perm E2M1 decode (e2m1_twice8 / e2m1_twice_i8x4), 3-op
+    E4M3->FP16x2 shift-decode, and per-group INT8-activation dp4a streaming GEMV
+    design adapted from ashalliants/ninfer-3090
+    (https://github.com/ashalliants/ninfer-3090, commit 8ea67ce, Apache License 2.0).
+- Native DFlash2 block-diffusion speculative drafter, Anthropic Messages API
+  (/v1/messages, /v1/messages/count_tokens), and DGX Spark GB10 (sm_121a) preset:
+  * DFlash2DraftModel architecture, dynamic grouped convolution, and conditional
+    candidate selector implement the published incoai/Inkling-2-Mini-DFlash2
+    checkpoint specification (https://huggingface.co/incoai/Inkling-2-Mini-DFlash2,
+    revision 4f9088ea, Apache License 2.0) and z-lab/dflash
+    (https://github.com/z-lab/dflash, Apache License 2.0).
+- Volta decode-width routed experts (src/kernels/prefill/moe_decode_v70.cu): the
+  mma.m8n8k4 expert layout (weights as A, a tile's pairs as B, a quad pair per
+  16-value sub-block, split-K warps, fused SwiGLU epilogue) follows the Volta
+  decode experts of Project Maya's ik2 engine (MIT License, Copyright (c) 2026
+  Peasant Smith and the Project Maya contributors).
+- Phase 3 target vendor backend slices (pure native C++20 AMD ROCm/HIP, Apple
+  MLX/Metal, Intel SYCL/oneAPI HAL/Ops/policy primitives):
+  * HIP device intrinsic compatibility mappings (v_perm_b32, sudot4/sdot4, SWAR
+    vsub4, wave64 logical-32 half-wavefront ballot/sync, gfx11/gfx12 RDNA WMMA
+    row mapping, EXL3 scalar prompt tile policy) and Metal parallel pread
+    chunking patterns studied from Strata / Project Maya
+    (https://github.com/Atlas3DSS/project-maya, MIT License).
+  * HIP/SYCL CMake discovery patterns (oneAPI SYCL/icpx, Level Zero direct
+    device allocation, oneMKL/oneDNN vendor guard) studied from ggml-hip and
+    ggml-sycl in llama.cpp / atlas-engine (MIT License, Copyright (c) The ggml authors).
+  * AMDGPU user-space HCQ packet builders (PM4 Type-3, SDMA6/4, 64-byte HSA AQL,
+    Strix Halo gfx1151 CWSR sizing, RDNA4/CDNA3/CDNA4 matrix-core operand layouts)
+    and Apple Metal queue/residency/ICB planner patterns studied from tinygrad
+    (https://github.com/tinygrad/tinygrad @ d374ba7, MIT License,
+    Copyright (c) 2024, the tiny corp).
+- Vulkan compute HAL/ops backend (`INGINE_BACKEND=VULKAN`), EXL3 2/3-bit MCG +
+  128-pt Sylvester Hadamard & FP8/Q4 dense compute shaders, on-disk EXL3
+  checkpoint inspection, portable Inkling-2-Mini engine, and AArch64 runtime
+  HWCAP + NEON/KleidiAI acceleration behind `core/hal.h` and `core/ops.h`:
+  * Arm KleidiAI v1.32.0 (https://github.com/ARM-software/kleidiai,
+    Apache License 2.0): BF16 NEON packing and MMLA/DOT GEMM microkernels
+    (`kai_matmul_pack_{lhs,rhs}_*`, `kai_matmul_clamp_f32_bf16p_*`).
+  * Khronos Vulkan Headers and Shader Compiler (`glslc` / shaderc,
+    Apache License 2.0): build-time SPIR-V shader compilation and Vulkan
+    dynamic loader definitions (`VK_NO_PROTOTYPES`).

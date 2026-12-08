@@ -92,6 +92,7 @@ impl Core {
                 PrefixReuse::ExactResume
             };
         }
+        cfg.exact_retry = c.exact_retry;
         if let Some(pages) = c.kv_pages {
             let configured = match cfg.pool_bytes {
                 0 => cfg.pool_tokens,
@@ -102,6 +103,7 @@ impl Core {
             cfg.session_cap_tokens = cfg.session_cap_tokens.min(cfg.pool_tokens);
         }
         cfg.max_running = cfg.max_running.min(cfg.slots);
+        cfg.pa_partials_cap = c.pa_partials_cap;
         let core = Self {
             sched: Scheduler::new(cfg.clone())?,
             rt: Box::new(rt),
@@ -341,6 +343,12 @@ impl EngineBackend {
     #[must_use]
     pub fn caps(&self) -> RuntimeCaps {
         self.caps
+    }
+
+    /// The scheduler's effective per-session cap (`--max-model-len`, narrowed by the KV pool), in tokens.
+    #[must_use]
+    pub fn session_cap(&self) -> u64 {
+        self.limits.session_cap()
     }
 
     /// Queues `cmd`. While `self` is alive the loop ends only by a device failure or a panic; then a submit is

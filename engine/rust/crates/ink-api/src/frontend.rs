@@ -12,10 +12,11 @@ use std::time::Instant;
 use ink_backend::{Backend, GenRequest};
 use ink_parse::{ParseRequest, ParserTables, ToolChoice, special_tokens_from_dir};
 use ink_text::pyfmt::{NonAscii, Separators, dumps};
-use ink_text::{ChatRenderer, MissingSpecialToken, Specials, Tokenizer};
+use ink_text::{ChatRenderer, MissingSpecialToken, SpecialIds, Specials, Tokenizer};
 use serde_json::{Value, json};
 
 use crate::config::{Hooks, RequestMeta, ServerConfig};
+use crate::constrain::{JsonVocab, ReplyJson, response_format, strict_tools};
 use crate::error::ApiError;
 use crate::gen_params::{GenParams, int, parse_gen, present, truthy_field};
 use crate::stats::FrontendStats;
@@ -128,6 +129,8 @@ pub enum Response {
 pub struct Frontend {
     pub(crate) tok: Arc<Tokenizer>,
     pub(crate) tables: Arc<ParserTables>,
+    /// Every token's bytes for `response_format` JSON, indexed once.
+    json: Arc<JsonVocab>,
     pub(crate) cfg: ServerConfig,
     pub(crate) backend: Arc<dyn Backend>,
     pub(crate) hooks: Hooks,
@@ -162,6 +165,8 @@ impl Frontend {
         hooks: Hooks,
     ) -> Result<Self, FrontendError> {
         ChatRenderer::new(&tok).map_err(FrontendError::Tokenizer)?;
+        let ids = SpecialIds::from_tokenizer(&tok).map_err(FrontendError::Tokenizer)?;
+        let json = Arc::new(JsonVocab::new(&tok, &ids));
         let specials = if cfg.model_dir.as_os_str().is_empty() {
             Vec::new()
         } else {
@@ -172,6 +177,7 @@ impl Frontend {
         Ok(Self {
             tok,
             tables,
+            json,
             cfg,
             backend,
             hooks,
@@ -263,12 +269,42 @@ impl Frontend {
         let renderer = ChatRenderer::new(&self.tok).map_err(|e| ApiError::internal(e.to_string()))?;
         let prompt = renderer.render(&params)?;
         let mut opts = parse_gen(&body, prompt.len(), &self.cfg, true)?;
+        let content = response_format(&body, text)?;
+        let tool = strict_tools(&body, text)?;
+        if content.is_some() {
+            // the reply's content starts with the model's own message: no assistant prefix to continue
+            if params.continue_final_message {
+                return Err(ApiError::bad_param(
+                    "response_format json_object / json_schema cannot continue a final assistant message",
+                    "response_format",
+                ));
+            }
+            // min_tokens masks EOS, the only token allowed once the JSON message is closed
+            if opts.stop.min_tokens > 0 {
+                return Err(ApiError::bad_param(
+                    "min_tokens is not supported with response_format json_object / json_schema",
+                    "min_tokens",
+                ));
+            }
+        }
+        if content.is_some() || tool.is_some() {
+            let stops = std::iter::once(self.cfg.eos_token_id)
+                .chain(opts.stop.stop_token_ids.iter().copied())
+                .collect();
+            opts.constraint = Some(Box::new(ReplyJson::new(
+                Arc::clone(&self.json),
+                content.map(Arc::new),
+                tool.map(Arc::new),
+                stops,
+            )));
+        }
         // after the context-length checks, as the engine's admission refusal (session cap, KV pool) is the later one
         self.backend.check_prompt(prompt.len()).map_err(ApiError::bad_request)?;
         // the header wins over `user`
         if !meta.session_header.is_empty() {
             opts.session.clone_from(&meta.session_header);
         }
+        opts.priority = meta.priority;
         let mut logprobs = None;
         if truthy_field(&body, "logprobs") {
             let k = present(&body, "top_logprobs").map_or(Ok(0), |v| int(v, "top_logprobs"))?;
@@ -378,6 +414,7 @@ impl Frontend {
         if opts.session.is_empty() {
             opts.session.clone_from(&meta.session_header);
         }
+        opts.priority = meta.priority;
         let mut logprobs = None;
         if let Some(v) = present(&body, "logprobs") {
             let k = int(v, "logprobs")?;
@@ -431,7 +468,8 @@ impl Frontend {
                 ids
             },
             sampling: opts.sampling.clone(),
-            priority: 0,
+            priority: opts.priority,
+            constraint: opts.constraint.clone(),
         }
     }
 

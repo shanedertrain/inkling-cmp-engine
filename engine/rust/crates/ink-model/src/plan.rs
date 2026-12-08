@@ -17,15 +17,20 @@ use bytemuck::Pod;
 use ink_cuda::{Arena, ArenaPlan, Bf16, CudaError, DevBuf};
 
 use crate::dims::{
-    DREL, GATE_RANK, H, HD, INTER, KD, KVH, LOOP_END, LOOP_START, NEXP, NH, NLAYERS, NVISITS, QD, REL_EXT, TOPK,
-    VOCAB_PAD,
+    DECODE_SHIFT12_CTX, DREL, GATE_RANK, H, HD, INTER, KD, KVH, LOOP_END, LOOP_START, MAX_DEC_ROWS, MAX_SESSION_TOKENS,
+    NEXP, NH, NLAYERS, NVISITS, QD, REL_EXT, TOPK, VOCAB, VOCAB_PAD,
 };
 use crate::weights::WEIGHTS_BYTES_ESTIMATE;
 
 /// Alignment of every arena region and overlay sub-buffer, in bytes.
 const ALIGN: usize = 256;
-/// Page-table row stride (262,144 + 2,048 tokens = 258 pages of 1,024).
-pub const KPT: usize = 264;
+/// Pages of slack the page-table stride carries over the ceiling: the same 8 pages the old 264 stride had over
+/// its 256 pages for the 262,144-token default.
+pub const KPT_SLACK_PAGES: usize = 8;
+/// The one page-table row stride: the ceiling's pages (1,048,576 tokens = 1,024 pages of 1,024) plus the same 8
+/// pages of slack the old 264 stride carried over its 256, i.e. 1,032. Every page-table user (the arena plan,
+/// Meta's page-table building, the forward engine and the kernel call sites) takes this one derived value.
+pub const KPT: usize = MAX_SESSION_TOKENS / 1024 + KPT_SLACK_PAGES;
 /// Conv-state row stride: k 1024 | v 1024 | attn 2304 | mlp 2304 (`glue::SLD`).
 pub const SLD: usize = 6656;
 /// Elements of one KV page: 8 heads x 1,024 tokens x 128.
@@ -54,8 +59,56 @@ pub const FUSED_COLS: usize = 2 * QD + NH * DREL + NH + 2 * (KD + 32);
 pub const MOE_BUILD_ROWS: usize = 128;
 /// `kLtWorkspace`: the cuBLASLt workspace of split-K GEMM plans (G1: the decode gate-down shape), 16 MB.
 pub const LT_WORKSPACE: usize = 16 << 20;
-/// Maximum global prefill-attention key splits per row tile up to `KPT * 1,024` = 270,336 tokens (8 + 4 + 5 = 17).
-pub const PA_MAX_SPLITS: usize = 17;
+/// Global prefill-attention key splits per row tile for a session of `max_session_tokens` tokens, mirroring the
+/// cut rule of `engine::meta::pa_items` (an 8,192-key step below 64K, 16,384 below 128K, 32,768 beyond): 16 pieces
+/// at 262,144 keys, 24 at 524,288, 40 at the 1,048,576 ceiling.
+pub fn pa_pieces_cap(max_session_tokens: usize) -> usize {
+    const SB: usize = 8192 / 64;
+    let step = |x: usize| {
+        if x < 8 * SB {
+            SB
+        } else if x < 16 * SB {
+            2 * SB
+        } else {
+            4 * SB
+        }
+    };
+    let b1 = (max_session_tokens.max(1) - 1) / 64 + 1;
+    let mut pushes = 0usize;
+    let mut x = 0usize;
+    while x < b1 {
+        if x > 0 {
+            pushes += 1;
+        }
+        x += step(x);
+    }
+    pushes + 1
+}
+/// Cap on global prefill-attention splits per row tile at a configured maximum session length (one extra split
+/// over the derived maximum, the 17 over 16 the current plan carries at 262,144).
+pub fn pa_max_splits_cap(max_session_tokens: usize) -> usize {
+    pa_pieces_cap(max_session_tokens) + 1
+}
+/// Cap on prefill-attention items per row tile at a configured maximum session length (the derived pieces plus
+/// 8, the 24 the current plan carries at 262,144).
+pub fn pa_items_per_tile_cap(max_session_tokens: usize) -> usize {
+    pa_pieces_cap(max_session_tokens) + 8
+}
+/// Key chunks of decode attention over every segment `chunk_shift_for` and `MAX_DEC_ROWS` allow at or below the
+/// configured maximum session length, including the segment's rows: the shift-10 range (segment first position
+/// below 98,304, ending at most at `98_303 + MAX_DEC_ROWS - 1`) and the shift-12 range (ending at the configured
+/// maximum). 100 is the pre-change size kept so the default arena does not shrink.
+pub fn decode_chunks_cap(max_session_tokens: usize) -> usize {
+    let shift10_end = (DECODE_SHIFT12_CTX - 1 + MAX_DEC_ROWS - 1).min(max_session_tokens.saturating_sub(1));
+    let shift10 = (shift10_end >> 10) + 1;
+    let shift12 = if max_session_tokens > DECODE_SHIFT12_CTX {
+        ((max_session_tokens - 1) >> 12) + 1
+    } else {
+        0
+    };
+    // 100 is the pre-change size kept so the default arena does not shrink.
+    shift10.max(shift12).max(100)
+}
 /// Prefill-attention split-partial floats of the engine's variant: `pfa::ws_floats_per_partial<4, 2>()` = 8 KV
 /// heads x 4 warps x 32 x (64 x 2 + 4 x 2).
 pub const PA_WS_FLOATS_PER_PARTIAL: usize = 8 * 4 * 32 * (64 * 2 + 4 * 2);
@@ -63,6 +116,9 @@ pub const PA_WS_FLOATS_PER_PARTIAL: usize = 8 * 4 * 32 * (64 * 2 + 4 * 2);
 pub const INT4_BYTES: usize = 16;
 /// Slack added to exact `ArenaPlan::used()` for weight alignment / rounding (actual alignment gaps < 256 KiB).
 pub const ARENA_SLACK_BYTES: usize = 16 << 20;
+
+/// The effective maximum session length when a start-up configures none: the production default.
+pub const DEFAULT_MAX_SESSION_TOKENS: usize = 262_144;
 
 /// Sizes that shape the plan (`EngineConfig`; defaults as in `ink_rt.h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,10 +165,16 @@ impl MemConfig {
     /// Exact arena bytes from a dry-run [`ArenaPlan`] over weights estimate, [`Activations`], [`GateTailW`],
     /// `rel_proj_t`, plus [`ARENA_SLACK_BYTES`].
     pub fn arena_bytes(&self) -> usize {
+        self.arena_bytes_capped(DEFAULT_MAX_SESSION_TOKENS)
+    }
+
+    /// As [`MemConfig::arena_bytes`], over `max_session_tokens`-sized page tables, decode-partials buffers and
+    /// prefill-attention workspace (the >16 MiB buffers must scale with the configured cap, not the model ceiling).
+    pub fn arena_bytes_capped(&self, max_session_tokens: usize) -> usize {
         let mut plan = ArenaPlan::new(usize::MAX);
         plan.take(WEIGHTS_BYTES_ESTIMATE, "weights")
             .expect("unbounded ArenaPlan cannot exhaust");
-        Activations::alloc(&mut plan, self).expect("unbounded ArenaPlan cannot exhaust");
+        Activations::alloc_with_cap(&mut plan, self, max_session_tokens).expect("unbounded ArenaPlan cannot exhaust");
         let looped: Vec<bool> = (0..NLAYERS).map(|l| (LOOP_START..LOOP_END).contains(&l)).collect();
         GateTailW::alloc(&mut plan, &looped).expect("unbounded ArenaPlan cannot exhaust");
         for _ in 0..NLAYERS {
@@ -140,9 +202,15 @@ impl MemConfig {
         self.max_slots * CONV_TAIL_ROWS_PER_SLOT
     }
 
-    /// Prefill-attention split workspace (`pa_ws_bytes_for(t_max)`).
+    /// Prefill-attention split workspace (`pa_ws_bytes_for(t_max)`), at the production default of 262,144 keys.
     pub fn pa_ws_bytes(&self) -> usize {
-        (3 * self.t_max / 128 + 2) * PA_MAX_SPLITS * PA_WS_FLOATS_PER_PARTIAL * 4
+        self.pa_ws_bytes_capped(DEFAULT_MAX_SESSION_TOKENS)
+    }
+
+    /// Prefill-attention split workspace for a configured maximum session length (tiles x the derived per-tile
+    /// split cap; the derived cap is one over the max pieces, the 17 over 16 at 262,144).
+    pub fn pa_ws_bytes_capped(&self, max_session_tokens: usize) -> usize {
+        (3 * self.t_max / 128 + 2) * pa_max_splits_cap(max_session_tokens) * PA_WS_FLOATS_PER_PARTIAL * 4
     }
 
     /// Prefill-attention tile bound (`pa_tiles_cap_`).
@@ -150,9 +218,14 @@ impl MemConfig {
         self.max_slots * (3 * self.t_max / 128 + 2)
     }
 
-    /// Prefill-attention item bound (`pa_items_cap_`).
+    /// Prefill-attention item bound (`pa_items_cap_`), at the production default of 262,144 keys.
     pub fn pa_items_cap(&self) -> usize {
-        self.pa_tiles_cap() * 24
+        self.pa_items_cap_capped(DEFAULT_MAX_SESSION_TOKENS)
+    }
+
+    /// Prefill-attention item bound for a configured maximum session length (tiles x the derived per-tile cap).
+    pub fn pa_items_cap_capped(&self, max_session_tokens: usize) -> usize {
+        self.pa_tiles_cap() * pa_items_per_tile_cap(max_session_tokens)
     }
 }
 
@@ -261,7 +334,7 @@ pub struct Activations<A: Alloc> {
     pub logit_rows: A::Buf<i32>,
     pub pt_g: A::Buf<i32>,
     pub pt_r: A::Buf<i32>,
-    /// Per-visit SWA page table for prefill-carrying calls (`[RING_VISITS][nseg][KPT]`).
+    /// Per-visit SWA page table for prefill-carrying calls (`[RING_VISITS][nseg][stride]`).
     pub pt_r_pf: A::Buf<i32>,
     pub hid: [A::Buf<Bf16>; 2],
     pub blk: [A::Buf<Bf16>; 4],
@@ -308,6 +381,11 @@ pub struct Activations<A: Alloc> {
     pub hrows: A::Buf<Bf16>,
     pub feats: A::Buf<Bf16>,
     pub amax: A::Buf<i32>,
+    /// The allow-masks of a call's constrained rows, back to back, `VOCAB.div_ceil(32)` words each: bit `v % 32` of
+    /// word `v / 32` (`mask_rows_kernel`); at most one mask per logit row.
+    pub allow: A::Buf<u32>,
+    /// `mask_rows_kernel`'s row list: `logit_rows_max` logit rows, then the mask index of each.
+    pub allow_rows: A::Buf<i32>,
     pub logits: A::Buf<f32>,
     /// Shared pool backing the lifetime-disjoint per-visit scratch overlays below.
     pub scratch_pool: A::Buf<u8>,
@@ -348,13 +426,26 @@ pub struct Activations<A: Alloc> {
 }
 
 impl<A: Alloc> Activations<A> {
-    /// Takes every buffer of `Engine::alloc` from `ar`.
+    /// Takes every buffer of `Engine::alloc` from `ar`, at the production default of 262,144 tokens per session.
     ///
     /// # Errors
     ///
     /// [`CudaError::ArenaExhausted`] naming the first buffer that does not fit.
     pub fn alloc(ar: &mut A, c: &MemConfig) -> Result<Self, CudaError> {
+        Self::alloc_with_cap(ar, c, DEFAULT_MAX_SESSION_TOKENS)
+    }
+
+    /// Takes every buffer of `Engine::alloc` from `ar`. Page tables follow the one derived stride (small, and
+    /// shared with Meta's page-table building); the buffers that grow by more than 16 MiB with the ceiling
+    /// (decode-attention partials, the prefill-attention workspace and items) are sized from the configured
+    /// maximum session length, not the compile-time ceiling.
+    ///
+    /// # Errors
+    ///
+    /// [`CudaError::ArenaExhausted`] naming the first buffer that does not fit.
+    pub fn alloc_with_cap(ar: &mut A, c: &MemConfig, max_session_tokens: usize) -> Result<Self, CudaError> {
         let (t, s) = (c.t_max, c.max_slots);
+        let da_chunks = decode_chunks_cap(max_session_tokens);
         let kv_bytes = FULL_VISITS * c.num_pages * PAGE_ELEMS * if c.kv_fp8 { 1 } else { 2 };
         let kpool = ar.take::<u8>(kv_bytes, "kpool")?;
         let vpool = ar.take::<u8>(kv_bytes, "vpool")?;
@@ -408,7 +499,7 @@ impl<A: Alloc> Activations<A> {
         let m_baseb = ar.take::<i32>(build_blocks * NEXP, "moe baseb")?;
         let m_items13 = ar.take::<u8>(m_items_cap * INT4_BYTES, "items13")?;
         let m_items2 = ar.take::<u8>(m_items_cap * INT4_BYTES, "items2")?;
-        let (pa_tiles_cap, pa_items_cap) = (c.pa_tiles_cap(), c.pa_items_cap());
+        let (pa_tiles_cap, pa_items_cap) = (c.pa_tiles_cap(), c.pa_items_cap_capped(max_session_tokens));
         let pa_cnt = ar.take::<i32>(2 * pa_tiles_cap * 8, "pa cnt")?;
         let pa_segs = ar.take::<u8>(s * INT4_BYTES, "pa segs")?;
         let pa_items = ar.take::<u8>(2 * pa_items_cap * INT4_BYTES, "pa items")?;
@@ -420,6 +511,8 @@ impl<A: Alloc> Activations<A> {
         let hrows = ar.take::<Bf16>(c.logit_rows_max * H, "hrows")?;
         let feats = ar.take::<Bf16>(t * 4 * H, "dspark feats")?;
         let amax = ar.take::<i32>(c.logit_rows_max, "argmax rows")?;
+        let allow = ar.take::<u32>(c.logit_rows_max * VOCAB.div_ceil(32), "allow masks")?;
+        let allow_rows = ar.take::<i32>(2 * c.logit_rows_max, "allow rows")?;
         let logits = ar.take::<f32>(c.logit_rows_max * VOCAB_PAD, "logits")?;
 
         // --- Shared lifetime-disjoint per-visit scratch overlays ---
@@ -450,13 +543,14 @@ impl<A: Alloc> Activations<A> {
         let off_kx_work = ov_b1.alloc::<Bf16>(t * KD);
         let off_vx_work = ov_b1.alloc::<Bf16>(t * KD);
 
-        let da_opart_floats = s * 8 * 100 * 48 * 128;
+        let da_opart_floats = s * 8 * da_chunks * 48 * 128;
+        let da_ml_pairs = s * 8 * da_chunks * 48;
         let mut ov_b2 = ov_b;
         let off_da_opart = ov_b2.alloc::<f32>(da_opart_floats);
-        let off_da_ml = ov_b2.alloc::<[f32; 2]>(s * 8 * 100 * 48);
+        let off_da_ml = ov_b2.alloc::<[f32; 2]>(da_ml_pairs);
 
         // Overlay C: prefill_attn
-        let pa_ws_floats = c.pa_ws_bytes() / 4;
+        let pa_ws_floats = c.pa_ws_bytes_capped(max_session_tokens) / 4;
         let mut ov_c = Overlay::new();
         let off_pa_ws = ov_c.alloc::<f32>(pa_ws_floats);
 
@@ -500,7 +594,7 @@ impl<A: Alloc> Activations<A> {
         let kx_work = ar.sub::<Bf16>(&scratch_pool, off_kx_work, t * KD)?;
         let vx_work = ar.sub::<Bf16>(&scratch_pool, off_vx_work, t * KD)?;
         let da_opart = ar.sub::<f32>(&scratch_pool, off_da_opart, da_opart_floats)?;
-        let da_ml = ar.sub::<[f32; 2]>(&scratch_pool, off_da_ml, s * 8 * 100 * 48)?;
+        let da_ml = ar.sub::<[f32; 2]>(&scratch_pool, off_da_ml, da_ml_pairs)?;
 
         let pa_ws = ar.sub::<f32>(&scratch_pool, off_pa_ws, pa_ws_floats)?;
 
@@ -568,6 +662,8 @@ impl<A: Alloc> Activations<A> {
             hrows,
             feats,
             amax,
+            allow,
+            allow_rows,
             logits,
             scratch_pool,
             ar_out,
@@ -642,6 +738,56 @@ mod tests {
     use super::*;
 
     const GIB: usize = 1 << 30;
+
+    #[test]
+    fn arena_capped_by_the_configured_maximum() {
+        // The >16 MiB buffers (decode-attention partials, prefill-attention workspace and items) are sized from the
+        // configured maximum session length, never from the ceiling; the page tables stay one derived constant.
+        let c = MemConfig::default(); // 8 slots, t_max 2112 (production default 2048 + 64)
+        let capped = |cap: usize| {
+            let mut p = ArenaPlan::new(usize::MAX);
+            Activations::alloc_with_cap(&mut p, &c, cap).expect("unbounded")
+        };
+        // page tables: every page-table user takes the one derived stride (1,032 = ceiling pages + 8 slack)
+        let default = capped(262_144);
+        assert_eq!(default.da_opart_floats, 8 * 8 * 100 * 48 * 128);
+        assert_eq!(default.pa_items_cap, 408 * 24);
+        assert_eq!(default.pa_ws_floats, 51 * 17 * PA_WS_FLOATS_PER_PARTIAL);
+        let ceiling = capped(1_048_576);
+        assert_eq!(ceiling.da_opart_floats, 8 * 8 * 256 * 48 * 128);
+        assert_eq!(ceiling.pa_items_cap, 408 * 48);
+        assert_eq!(ceiling.pa_ws_floats, 51 * 41 * PA_WS_FLOATS_PER_PARTIAL);
+        assert!(c.arena_bytes_capped(1_048_576) > c.arena_bytes());
+        assert_eq!(c.arena_bytes_capped(262_144), c.arena_bytes());
+    }
+
+    #[test]
+    fn one_derived_stride_and_its_caps() {
+        // the one derived constant: the ceiling's pages plus the same 8 pages of slack the old 264 carried over 256
+        assert_eq!(MAX_SESSION_TOKENS, 1_048_576);
+        assert_eq!(KPT_SLACK_PAGES, 8);
+        assert_eq!(KPT, 1_048_576 / 1024 + KPT_SLACK_PAGES);
+        assert_eq!(KPT, 1_032);
+        // the prefill-attention split rule: pieces for the ceiling, one extra split in the workspace cap
+        assert_eq!(pa_pieces_cap(262_144), 16);
+        assert_eq!(pa_pieces_cap(524_288), 24);
+        assert_eq!(pa_pieces_cap(1_048_576), 40);
+        assert_eq!(pa_max_splits_cap(262_144), 17);
+        assert_eq!(pa_max_splits_cap(524_288), 25);
+        assert_eq!(pa_max_splits_cap(1_048_576), 41);
+        assert_eq!(pa_items_per_tile_cap(262_144), 24);
+        assert_eq!(pa_items_per_tile_cap(1_048_576), 48);
+        // decode key chunks: the derived maximum over every segment chunk_shift_for and MAX_DEC_ROWS allow at or
+        // below the configured cap (97 at the production default, 128 at 524,288, 256 at the ceiling), floored at
+        // 100 (the pre-change size) so the default arena does not shrink
+        assert_eq!(decode_chunks_cap(262_144), 100);
+        assert_eq!(decode_chunks_cap(524_288), 128);
+        assert_eq!(decode_chunks_cap(1_048_576), 256);
+        // the production default stays exactly the pre-change values
+        let c = MemConfig::default();
+        assert_eq!((c.pa_tiles_cap(), c.pa_items_cap()), (408, 9792));
+        assert_eq!(c.pa_ws_bytes(), 482_967_552);
+    }
 
     #[test]
     fn arena_bytes_matches_exact_plan_plus_slack() {

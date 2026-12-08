@@ -16,9 +16,10 @@ use ink_model::plan::{FUSED_ROWS, PAGE_ELEMS, RING_VISITS};
 use ink_model::{Activations, ExpertFmt, GateTailW, LayerW, MemConfig, Weights};
 use ink_rt_api::{RuntimeError, TapFn, TapType};
 
-use super::meta::{CallMeta, KPT, MAX_DEC_ROWS, RowGroup, WINDOW, pick_workers, pick_workers_warp_n};
+use super::meta::{CallMeta, MAX_DEC_ROWS, RowGroup, WINDOW, pick_workers, pick_workers_warp_n};
 use super::ops::{ConvRows, Dev, GateInputs, MgDownGate, MgTcGate, MoeBuild, ProjOut, QkvPost, SLD, res_src, rows};
 use super::{Res, Rt};
+use ink_model::plan::KPT;
 
 /// Everything one forward call reads; built per call by the engine.
 pub(super) struct Fwd<'e> {

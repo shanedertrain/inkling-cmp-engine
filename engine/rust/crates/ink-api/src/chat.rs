@@ -365,13 +365,17 @@ impl Frontend {
             Err(RunError(message)) => {
                 inflight.complete();
                 stats.requests_failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let body = ApiError::internal(message).body();
+                let error = ApiError::from_run(message);
+                let body = error.body();
                 if p.opts.stream {
                     write(&format!("data: {body}\n\n"));
                     write(DONE_FRAME);
                     Response::Streamed
                 } else {
-                    Response::Json { status: 500, body }
+                    Response::Json {
+                        status: error.status(),
+                        body,
+                    }
                 }
             }
             Ok(Flow::Next | Flow::Done) => {

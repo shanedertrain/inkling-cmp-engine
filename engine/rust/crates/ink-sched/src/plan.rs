@@ -1,7 +1,10 @@
 // Ported from engine/server/src/sched/scheduler.h @ 4171493 (plan and event types).
 //! Step plans, runtime results and the events the scheduler reports to the front end.
 
-use ink_backend::{SamplingParams, TokenLogprobs};
+use std::sync::Arc;
+use std::time::Duration;
+
+use ink_backend::{SamplingParams, TokenConstraint, TokenLogprobs};
 
 /// What a step segment does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10,6 +13,11 @@ pub enum SegKind {
     Prefill,
     /// One sampled token, plus verify rows when speculating.
     Decode,
+    /// An exact retry of the parked sequence's prompt (in [`crate::PrefixReuse::SlotRollback`] mode, a prompt equal
+    /// to the parked sequence's tokens up to its checkpoint): the prompt is fully cached, the slot was rolled back
+    /// to the checkpoint and its first token is sampled from the saved row of the checkpoint's last prompt token,
+    /// without any forward call. Width 0, one emitted token.
+    Reuse,
 }
 
 /// One sequence's share of a step.
@@ -37,7 +45,25 @@ pub struct Segment {
     pub sampling: SamplingParams,
     /// Where the segment's emitted tokens end.
     pub stop: Stop,
+    /// A segment that samples, of a constrained request: a handle to a boxed clone of the request's constraint in its
+    /// current state, which the runtime turns into the sampling row's allow-mask. Such a segment has one row when it
+    /// decodes. `None`: nothing is masked.
+    pub allowed: Option<RowMasks>,
 }
+
+/// Handle on a constrained request's sampling row: a boxed clone of its [`TokenConstraint`] in the state the plan was
+/// made from, and the time one `masks_along` call on it may take (zero: unbounded; `Config::mask_ms_hard`). Equality
+/// is pointer equality (one handle per segment).
+#[derive(Clone, Debug)]
+pub struct RowMasks(pub Arc<dyn TokenConstraint>, pub Duration);
+
+impl PartialEq for RowMasks {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for RowMasks {}
 
 /// Where the tokens a segment emits end, checked token by token (vLLM's `check_stop`): after the first stop token
 /// once at least `min_tokens` are out, or at `max_tokens`. A runtime commits the rows of the kept tokens only.
@@ -125,8 +151,19 @@ impl StepPlan {
     }
 }
 
+/// Host time spent computing a segment's allow-masks (the `masks_along` calls), in one call per sampling segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MaskStats {
+    /// Number of masks returned across the segment's `masks_along` calls.
+    pub count: u32,
+    /// Total microseconds spent in the `masks_along` calls.
+    pub micros: u64,
+    /// The slowest single `masks_along` call, in microseconds.
+    pub max_micros: u64,
+}
+
 /// What the runtime returns for one sampling segment.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct SegResult {
     /// Sequence id.
     pub seq: u64,
@@ -134,6 +171,8 @@ pub struct SegResult {
     pub tokens: Vec<i32>,
     /// One entry per token when logprobs were requested.
     pub logprobs: Vec<TokenLogprobs>,
+    /// Host time spent computing this segment's allow-masks (all zeros for an unconstrained segment).
+    pub masks: MaskStats,
 }
 
 /// Why a sequence ended.

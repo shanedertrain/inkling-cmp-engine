@@ -23,6 +23,10 @@ mod scheduler;
 pub use config::{Config, PrefillOrder, PrefixReuse, WidthHook};
 pub use engine_backend::{EngineBackend, SpawnError};
 pub use fake::{FakeCost, FakeRuntime};
-pub use plan::{Finish, SegKind, SegResult, Segment, SeqEvent, StepPlan, Stop};
+pub use plan::{Finish, MaskStats, SegKind, SegResult, Segment, SeqEvent, StepPlan, Stop};
 pub use runtime::{Drafting, ModelRuntime, RuntimeCaps, StepError};
-pub use scheduler::{AddError, ConfigError, Counters, InvariantError, PromptLimits, Scheduler};
+pub use scheduler::MAX_SESSION_CAP;
+pub use scheduler::{
+    AddError, ConfigError, Counters, InvariantError, PromptLimits, Scheduler, pa_max_splits_cap,
+    pa_partials_cap_fallback,
+};

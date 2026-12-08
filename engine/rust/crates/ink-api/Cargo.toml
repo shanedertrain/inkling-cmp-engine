@@ -12,15 +12,19 @@ workspace = true
 axum.workspace = true
 futures-core.workspace = true
 ink-backend.workspace = true
+ink-jsonfsm.workspace = true
 ink-parse.workspace = true
 ink-text.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+ink-record.workspace = true
+ink-rt-api.workspace = true
+ink-runtime.workspace = true
 ink-sched.workspace = true

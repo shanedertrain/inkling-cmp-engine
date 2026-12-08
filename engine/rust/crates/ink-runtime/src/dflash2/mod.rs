@@ -12,7 +12,7 @@
 //!
 //! Field order is drop order: graphs, cuBLASLt handle, buffers, kernels, arena, stream, context.
 
-mod ops;
+pub(crate) mod ops;
 
 use std::cell::{Cell, RefCell};
 use std::fs;

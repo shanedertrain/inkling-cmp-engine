@@ -18,9 +18,10 @@ use std::time::Instant;
 use ink_cuda::{Arena, DevBuf, Stream};
 use ink_kernels::ink::SampleParam;
 use ink_model::dims::{VOCAB, VOCAB_PAD};
+use ink_model::photon::PhotonConfig;
 use ink_rt_api::{
-    AcceptBufs, DRAFTS, DevBuf as ApiBuf, DevSeg, DeviceSampling, DraftConfig, Drafter, FEAT_ROW_BYTES, MAX_DRAFTS,
-    ProposalBufs, Runtime, RuntimeError, SampleTestOut, SampleTestRows, SamplerProbe, SegIn, SpecRuntime,
+    AcceptBufs, DRAFTS, DevBuf as ApiBuf, DevSeg, DeviceSampling, DraftConfig, Drafter, DrafterArch, FEAT_ROW_BYTES,
+    MAX_DRAFTS, ProposalBufs, Runtime, RuntimeError, SampleTestOut, SampleTestRows, SamplerProbe, SegIn, SpecRuntime,
 };
 
 use super::meta::CallMeta;
@@ -29,6 +30,7 @@ use super::{Engine, Res, Rt};
 use crate::devbufs::DevBufs;
 use crate::dflash2::{RustDFlash2, SharedTargetBufs};
 use crate::draft::RustDrafter;
+use crate::photon::RustPhoton;
 
 /// Reusable device scratch of [`SamplerProbe::sample_test_rows`] (outside the planned engine arena).
 #[derive(Debug)]
@@ -475,19 +477,39 @@ impl SpecRuntime for Engine {
             slots: self.slots.clone(),
             num_pages: self.mem.num_pages,
         });
-        let d: Box<dyn Drafter> = if config.dflash2_dir.is_some() {
-            Box::new(RustDFlash2::on(
-                self.ctx.clone(),
-                self.st.clone(),
-                self.spec.bufs.clone(),
-                self.spec.draft_graph.clone(),
-                config,
-                Some(SharedTargetBufs {
-                    embed: self.w.embed.clone(),
-                    unembed: self.w.unembed.clone(),
-                }),
-                shared_pages,
-            )?)
+        let d: Box<dyn Drafter> = if let Some(dflash_dir) = config.dflash2_dir.as_deref() {
+            let photon_cfg = PhotonConfig::try_load(dflash_dir).rt()?;
+            let shared_target = Some(SharedTargetBufs {
+                embed: self.w.embed.clone(),
+                unembed: self.w.unembed.clone(),
+            });
+            match (config.drafter_arch, photon_cfg) {
+                (DrafterArch::DFlash2, _) | (DrafterArch::Auto, None) => Box::new(RustDFlash2::on(
+                    self.ctx.clone(),
+                    self.st.clone(),
+                    self.spec.bufs.clone(),
+                    self.spec.draft_graph.clone(),
+                    config,
+                    shared_target,
+                    shared_pages,
+                )?),
+                (DrafterArch::Auto | DrafterArch::Photon, Some(cfg)) => Box::new(RustPhoton::on(
+                    self.ctx.clone(),
+                    self.st.clone(),
+                    self.spec.bufs.clone(),
+                    self.spec.draft_graph.clone(),
+                    config,
+                    cfg,
+                    shared_target,
+                    shared_pages,
+                )?),
+                (DrafterArch::Photon, None) => {
+                    return Err(RuntimeError::request(format!(
+                        "drafter_arch Photon requested, but {} config.json is not a PHOTON checkpoint",
+                        dflash_dir.display()
+                    )));
+                }
+            }
         } else {
             Box::new(RustDrafter::on(
                 self.ctx.clone(),

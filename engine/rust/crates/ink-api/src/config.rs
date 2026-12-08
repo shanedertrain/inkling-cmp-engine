@@ -52,6 +52,8 @@ impl Default for ServerConfig {
 pub struct RequestMeta {
     /// The `x-session-id` header; empty when absent.
     pub session_header: String,
+    /// Scheduling priority from the trusted internal `x-ink-priority` header; `0` when absent.
+    pub priority: i32,
 }
 
 /// Sources of randomness and time, replaceable so that tests and the replay get reproducible output.

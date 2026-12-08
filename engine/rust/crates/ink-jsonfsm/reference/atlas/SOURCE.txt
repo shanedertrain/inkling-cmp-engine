@@ -1,0 +1,1 @@
+Atlas3DSS/atlas-ingine @ eecd2d7d4cfd349d4327e0cfe4573f2f8fc4978f (Apache-2.0). Reading copies only: never built, never run. native/src/text/json_fsm.{cpp,h}, native/tests/text/test_json_fsm.cpp, native/include/ingine/token_masker.h

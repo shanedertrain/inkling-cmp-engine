@@ -44,6 +44,7 @@ tracing-subscriber = { version = "0.3", features = ["json"] }
 ink-api = { path = "crates/ink-api" }
 ink-backend = { path = "crates/ink-backend" }
 ink-cuda = { path = "crates/ink-cuda" }
+ink-jsonfsm = { path = "crates/ink-jsonfsm" }
 ink-kernels = { path = "crates/ink-kernels" }
 ink-model = { path = "crates/ink-model" }
 ink-parse = { path = "crates/ink-parse" }
