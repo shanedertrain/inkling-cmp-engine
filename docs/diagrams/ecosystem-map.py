@@ -1,15 +1,15 @@
 """open-diagram script: Inkling-2-Mini CMP 170HX open-source ecosystem map."""
-from open_diagram import Diagram, Note, Panel, Tile, Tiles
+from open_diagram import Diagram, Note, Panel, Tiles
 from od_themes import dark
 
 
 def build():
     d = Diagram(
         "Inkling-2-Mini CMP 170HX Serving & Distillation Ecosystem",
-        subtitle="Two lossless production stacks plus the reusable photon-forge training and distillation toolkit",
+        subtitle="Native NVFP4 Rust engine, FITQ v1.0.3 TensorFold stack, and the photon-forge toolkit",
         note=Note(
             "When to Use Which",
-            "Use inkling-cmp-engine for stock NVFP4 weights (no re-quant) or Target-PHOTON 12x256K. Use FITQ v1.0.3 + TensorFold for 15.9 GB weights, 16x128K, or 1M context.",
+            "Use inkling-cmp-engine for max speed (2,470-2,624 tok/s c=16), native NVFP4/Derisked weights, 1M BF16/FP8 ctx, PHOTON C=8, and built-in DUNNO thinking controls. Use FITQ v1.0.3 + TensorFold for 15.9 GB checkpoints or 24-48 GB cards.",
         ),
         theme=dark(),
     )
@@ -18,13 +18,14 @@ def build():
         [
             [
                 Panel(
-                    "Stock Checkpoint",
+                    "Target Checkpoints",
                     Tiles([
-                        "Inkling-2-Mini 26.4B",
-                        "NVFP4 + MXFP8 (20.2G)",
+                        "Inkling-2-Mini (TML)",
+                        "Derisked (Blackfrost-AI)",
+                        "NVFP4 + MXFP8 (19.0G)",
                         "4-tap [5,23,41,48]",
                     ], cols=1),
-                    sub="Thinking Machines Lab",
+                    sub="Drop-in Apache-2.0 weights",
                     tone="neutral",
                 ),
             ],
@@ -33,9 +34,10 @@ def build():
                     "inkling-cmp-engine",
                     Tiles([
                         "Pure-Rust + sm_80 CUDA",
-                        "Stock NVFP4 (0 re-quant)",
-                        "PHOTON C=8 drafter",
-                        "1,751 tok/s | 12x256K",
+                        "SLOTS=16 + DFlash2 B=16",
+                        "1M BF16 / 2x1M FP8 ctx",
+                        "DUNNO auto-think + loop",
+                        "2,470-2,624 tok/s @180W",
                     ], cols=1),
                     sub="shanedertrain/inkling-cmp-engine",
                     tone="accent",
@@ -66,15 +68,15 @@ def build():
                 ),
             ],
         ],
-        gap=90,
+        gap=140,
         row_gap=44,
         valign="top",
     )
 
     d.group("Lossless Production Serving (180 W)", [native, fitq], sub="Easy-54 54/54 | 64-80 GiB CMP 170HX")
 
-    d.link(base, native, label="direct load")
+    d.link(base, native, label="direct NVFP4")
     d.link(base, fitq, label="fitq v1.0.3")
-    d.link(forge, native, start="left", end="right", label="PHOTON C=8")
+    d.link(forge, native, start="left", end="right", label="WiSE70 / PHOTON")
     d.link(forge, fitq, start="left", end="right", label="WiSE70 B=16")
     return d

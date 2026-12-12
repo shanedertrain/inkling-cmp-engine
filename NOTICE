@@ -59,12 +59,28 @@ Hugging Face tokenizers (Apache License, Version 2.0)
 Used as a Rust crate dependency (`tokenizers`) and referenced in
 engine/rust/crates/ink-text/src/detok.rs.
 
-Benchmark protocol & model checkpoints (not bundled)
-----------------------------------------------------
+Benchmark protocol, clean-room inspirations & model checkpoints (not bundled)
+-----------------------------------------------------------------------------
 - Thinking Machines Lab — Inkling-2-Mini (Apache-2.0)
+- Blackfrost-AI — Inkling-2-Mini-Derisked (Apache-2.0,
+  https://huggingface.co/Blackfrost-AI/Inkling-2-Mini-Derisked), drop-in
+  NVFP4/MXFP8 alternative weights verified at 0/8,000 lossless spec parity
 - Inco AI — Inkling-2-Mini-DFlash2
+- lotar — dunno-engine (https://github.com/lotar/dunno-engine, patches
+  0055/0070/0078/0079/0081 and loopCut), whose two-stage thinking soft landing,
+  KV-invariant reasoning_effort="auto", clean pre-turn KV preservation, and
+  thinking loop-guard designs inspired our clean-room Rust implementation in
+  ink-backend/ink-sched/ink-api; and inkling-2-mini-rtx (Easy-54 & CORE6
+  coding-agent evaluation suites)
+- Fujitsu Research — PHOTON (arXiv:2512.20687), which inspired our clean-room
+  Target-Anchored PHOTON C=8/16 drafter kernels and runtime
+- Wortsman et al. — WiSE-FT (arXiv:2109.01903), used in photon-forge to build
+  Inkling-2-Mini-DFlash2-v103-5L-B16-WiSE70-BF16
+- Morrowmake — fitq (v1.0.3) and Inkling-2-Mini-CMP-170HX-TensorFold
+- Ash Hart (ashhart) & TensorFold contributors — TensorFold
 - Mia's AI Lab (@MiaAI_lab) — MiaAI-Lab decode/prefill benchmark protocol,
   prompts, and recipe presentation
+- 0xSero / Sybil Solutions — inference-optimisation-skill methodology
 - snailbrainx — inkling-2-mini-sm80 (Apache-2.0,
   https://github.com/snailbrainx/inkling-2-mini-sm80), sm_80 vLLM port,
   CONV_TAIL / BATCH=12288 insights, and 180 W H2H reference
