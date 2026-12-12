@@ -8,7 +8,7 @@ use ink_cuda::{Bf16, DevPtr, KernelArgs, LaunchCfg, Result, Stream};
 use crate::{CubinInfo, F16, KernelInfo, Kernels, Ptr, push_ptr};
 
 /// Id of the kernel pack this file was generated from (`manifest.json` `kpack_id`).
-pub const KPACK_ID: &str = "b691e9a68f15745ae3f56e498941744ee6c1c844788dbadc9e4571dcc79ced43";
+pub const KPACK_ID: &str = "87bf84b78a04c597d6165560264220498d3d7d904bc60207d488bd50284e93ae";
 
 /// FNV-1a 64 of the generator's sources (`xtask/src/kernels/`), checked by `check_fresh.py`: a gen.rs written
 /// by another generator version is stale even when the pack is not.
@@ -19,9 +19,9 @@ pub const CUBINS: [CubinInfo; 2] = [
     CubinInfo {
         tu: "engine",
         file: "pack_engine.cubin",
-        bytes: 26650016,
-        sha256: "83a03812bf6191a2e0e61f8a423c910616ccbbacc8aba3cd7936f04bcd277856",
-        fnv1a64: 0xc23b84744c1a871d,
+        bytes: 30998816,
+        sha256: "5577a336a00caaf995411cb66702cf6d7671e1938026933e8b2b5eac13ebe1ca",
+        fnv1a64: 0x534dfc75ed1e3cf3,
     },
     CubinInfo {
         tu: "drafter",
@@ -415,6 +415,46 @@ pub enum KernelId {
     PmoeMoeGemmDec3254,
     /// `pmoe::moe_swiglu(__nv_bfloat16 const*, float const*, __nv_bfloat16*, int)`
     PmoeMoeSwiglu,
+    /// `void tph::pool_chunks_kernel<0>(unsigned char const*, unsigned char const*, int const*, int, unsigned char*, unsigned char*, int const*, int, int const*, int const*, unsigned int const*, unsigned char const*, int, int, int, int)`
+    TphPoolChunksKernel0,
+    /// `void tph::pool_chunks_kernel<1>(unsigned char const*, unsigned char const*, int const*, int, unsigned char*, unsigned char*, int const*, int, int const*, int const*, unsigned int const*, unsigned char const*, int, int, int, int)`
+    TphPoolChunksKernel1,
+    /// `tph::ring_copy_fp8_kernel(unsigned char const*, unsigned char const*, unsigned char*, unsigned char*, int, int)`
+    TphRingCopyFp8Kernel,
+    /// `void tph::decode_coarse_kernel<0, false>(tph::DecodeParams)`
+    TphDecodeCoarseKernel0False,
+    /// `void tph::decode_coarse_kernel<0, true>(tph::DecodeParams)`
+    TphDecodeCoarseKernel0True,
+    /// `void tph::decode_coarse_kernel<1, false>(tph::DecodeParams)`
+    TphDecodeCoarseKernel1False,
+    /// `void tph::decode_coarse_kernel<1, true>(tph::DecodeParams)`
+    TphDecodeCoarseKernel1True,
+    /// `void tph::decode_coarse_kernel16<0>(tph::DecodeParams)`
+    TphDecodeCoarseKernel160,
+    /// `void tph::decode_coarse_kernel16<1>(tph::DecodeParams)`
+    TphDecodeCoarseKernel161,
+    /// `void tph::decode_local_kernel<0, false>(tph::DecodeParams)`
+    TphDecodeLocalKernel0False,
+    /// `void tph::decode_local_kernel<0, true>(tph::DecodeParams)`
+    TphDecodeLocalKernel0True,
+    /// `void tph::decode_local_kernel<1, false>(tph::DecodeParams)`
+    TphDecodeLocalKernel1False,
+    /// `void tph::decode_local_kernel<1, true>(tph::DecodeParams)`
+    TphDecodeLocalKernel1True,
+    /// `void tph::decode_local_kernel16<0>(tph::DecodeParams)`
+    TphDecodeLocalKernel160,
+    /// `void tph::decode_local_kernel16<1>(tph::DecodeParams)`
+    TphDecodeLocalKernel161,
+    /// `tph::combine_kernel(tph::DecodeParams)`
+    TphCombineKernel,
+    /// `void tph::prefill_coarse_kernel<0>(tph::PrefillParams)`
+    TphPrefillCoarseKernel0,
+    /// `void tph::prefill_coarse_kernel<1>(tph::PrefillParams)`
+    TphPrefillCoarseKernel1,
+    /// `void tph::prefill_local_kernel<0>(tph::PrefillParams)`
+    TphPrefillLocalKernel0,
+    /// `void tph::prefill_local_kernel<1>(tph::PrefillParams)`
+    TphPrefillLocalKernel1,
     /// `k_bump(int*)`
     KBump,
     /// `k_copy_cols(__nv_bfloat16 const*, int, int, int, __nv_bfloat16*, int)`
@@ -868,7 +908,7 @@ pub enum KernelId {
 }
 
 /// Kernel table, in [`KernelId`] order.
-pub static KERNELS: [KernelInfo; 415] = [
+pub static KERNELS: [KernelInfo; 435] = [
     KernelInfo {
         key: "da_combine_kernel",
         tu: 0,
@@ -2963,6 +3003,207 @@ pub static KERNELS: [KernelInfo; 415] = [
         symbol: "_ZN4pmoe10moe_swigluEPK13__nv_bfloat16PKfPS0_i",
         params: &["__nv_bfloat16 const*", "float const*", "__nv_bfloat16*", "int"],
         param_bytes: 28,
+        coop: false,
+    },
+    KernelInfo {
+        key: "tph_pool_chunks_kernel_0",
+        tu: 0,
+        symbol: "_ZN3tph18pool_chunks_kernelILi0EEEvPKhS2_PKiiPhS5_S4_iS4_S4_PKjS2_iiii",
+        params: &[
+            "unsigned char const*",
+            "unsigned char const*",
+            "int const*",
+            "int",
+            "unsigned char*",
+            "unsigned char*",
+            "int const*",
+            "int",
+            "int const*",
+            "int const*",
+            "unsigned int const*",
+            "unsigned char const*",
+            "int",
+            "int",
+            "int",
+            "int",
+        ],
+        param_bytes: 112,
+        coop: false,
+    },
+    KernelInfo {
+        key: "tph_pool_chunks_kernel_1",
+        tu: 0,
+        symbol: "_ZN3tph18pool_chunks_kernelILi1EEEvPKhS2_PKiiPhS5_S4_iS4_S4_PKjS2_iiii",
+        params: &[
+            "unsigned char const*",
+            "unsigned char const*",
+            "int const*",
+            "int",
+            "unsigned char*",
+            "unsigned char*",
+            "int const*",
+            "int",
+            "int const*",
+            "int const*",
+            "unsigned int const*",
+            "unsigned char const*",
+            "int",
+            "int",
+            "int",
+            "int",
+        ],
+        param_bytes: 112,
+        coop: false,
+    },
+    KernelInfo {
+        key: "tph_ring_copy_fp8_kernel",
+        tu: 0,
+        symbol: "_ZN3tph20ring_copy_fp8_kernelEPKhS1_PhS2_ii",
+        params: &[
+            "unsigned char const*",
+            "unsigned char const*",
+            "unsigned char*",
+            "unsigned char*",
+            "int",
+            "int",
+        ],
+        param_bytes: 40,
+        coop: false,
+    },
+    KernelInfo {
+        key: "tph_decode_coarse_kernel_0_false",
+        tu: 0,
+        symbol: "_ZN3tph20decode_coarse_kernelILi0ELb0EEEvNS_12DecodeParamsE",
+        params: &["tph::DecodeParams"],
+        param_bytes: 200,
+        coop: false,
+    },
+    KernelInfo {
+        key: "tph_decode_coarse_kernel_0_true",
+        tu: 0,
+        symbol: "_ZN3tph20decode_coarse_kernelILi0ELb1EEEvNS_12DecodeParamsE",
+        params: &["tph::DecodeParams"],
+        param_bytes: 200,
+        coop: false,
+    },
+    KernelInfo {
+        key: "tph_decode_coarse_kernel_1_false",
+        tu: 0,
+        symbol: "_ZN3tph20decode_coarse_kernelILi1ELb0EEEvNS_12DecodeParamsE",
+        params: &["tph::DecodeParams"],
+        param_bytes: 200,
+        coop: false,
+    },
+    KernelInfo {
+        key: "tph_decode_coarse_kernel_1_true",
+        tu: 0,
+        symbol: "_ZN3tph20decode_coarse_kernelILi1ELb1EEEvNS_12DecodeParamsE",
+        params: &["tph::DecodeParams"],
+        param_bytes: 200,
+        coop: false,
+    },
+    KernelInfo {
+        key: "tph_decode_coarse_kernel16_0",
+        tu: 0,
+        symbol: "_ZN3tph22decode_coarse_kernel16ILi0EEEvNS_12DecodeParamsE",
+        params: &["tph::DecodeParams"],
+        param_bytes: 200,
+        coop: false,
+    },
+    KernelInfo {
+        key: "tph_decode_coarse_kernel16_1",
+        tu: 0,
+        symbol: "_ZN3tph22decode_coarse_kernel16ILi1EEEvNS_12DecodeParamsE",
+        params: &["tph::DecodeParams"],
+        param_bytes: 200,
+        coop: false,
+    },
+    KernelInfo {
+        key: "tph_decode_local_kernel_0_false",
+        tu: 0,
+        symbol: "_ZN3tph19decode_local_kernelILi0ELb0EEEvNS_12DecodeParamsE",
+        params: &["tph::DecodeParams"],
+        param_bytes: 200,
+        coop: false,
+    },
+    KernelInfo {
+        key: "tph_decode_local_kernel_0_true",
+        tu: 0,
+        symbol: "_ZN3tph19decode_local_kernelILi0ELb1EEEvNS_12DecodeParamsE",
+        params: &["tph::DecodeParams"],
+        param_bytes: 200,
+        coop: false,
+    },
+    KernelInfo {
+        key: "tph_decode_local_kernel_1_false",
+        tu: 0,
+        symbol: "_ZN3tph19decode_local_kernelILi1ELb0EEEvNS_12DecodeParamsE",
+        params: &["tph::DecodeParams"],
+        param_bytes: 200,
+        coop: false,
+    },
+    KernelInfo {
+        key: "tph_decode_local_kernel_1_true",
+        tu: 0,
+        symbol: "_ZN3tph19decode_local_kernelILi1ELb1EEEvNS_12DecodeParamsE",
+        params: &["tph::DecodeParams"],
+        param_bytes: 200,
+        coop: false,
+    },
+    KernelInfo {
+        key: "tph_decode_local_kernel16_0",
+        tu: 0,
+        symbol: "_ZN3tph21decode_local_kernel16ILi0EEEvNS_12DecodeParamsE",
+        params: &["tph::DecodeParams"],
+        param_bytes: 200,
+        coop: false,
+    },
+    KernelInfo {
+        key: "tph_decode_local_kernel16_1",
+        tu: 0,
+        symbol: "_ZN3tph21decode_local_kernel16ILi1EEEvNS_12DecodeParamsE",
+        params: &["tph::DecodeParams"],
+        param_bytes: 200,
+        coop: false,
+    },
+    KernelInfo {
+        key: "tph_combine_kernel",
+        tu: 0,
+        symbol: "_ZN3tph14combine_kernelENS_12DecodeParamsE",
+        params: &["tph::DecodeParams"],
+        param_bytes: 200,
+        coop: false,
+    },
+    KernelInfo {
+        key: "tph_prefill_coarse_kernel_0",
+        tu: 0,
+        symbol: "_ZN3tph21prefill_coarse_kernelILi0EEEvNS_13PrefillParamsE",
+        params: &["tph::PrefillParams"],
+        param_bytes: 184,
+        coop: false,
+    },
+    KernelInfo {
+        key: "tph_prefill_coarse_kernel_1",
+        tu: 0,
+        symbol: "_ZN3tph21prefill_coarse_kernelILi1EEEvNS_13PrefillParamsE",
+        params: &["tph::PrefillParams"],
+        param_bytes: 184,
+        coop: false,
+    },
+    KernelInfo {
+        key: "tph_prefill_local_kernel_0",
+        tu: 0,
+        symbol: "_ZN3tph20prefill_local_kernelILi0EEEvNS_13PrefillParamsE",
+        params: &["tph::PrefillParams"],
+        param_bytes: 184,
+        coop: false,
+    },
+    KernelInfo {
+        key: "tph_prefill_local_kernel_1",
+        tu: 0,
+        symbol: "_ZN3tph20prefill_local_kernelILi1EEEvNS_13PrefillParamsE",
+        params: &["tph::PrefillParams"],
+        param_bytes: 184,
         coop: false,
     },
     KernelInfo {
@@ -6052,6 +6293,51 @@ pub mod s2f {
     unsafe impl bytemuck::Pod for LevBuf {}
 }
 
+/// Mirrors of the launch-argument structs of C++ namespace `tph`.
+pub mod tph {
+    use super::*;
+    /// `tph::DecodeParams`: 200 bytes, align 8 (C++ definition: engine/kernels/pack/structs.def).
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct DecodeParams {
+        /// `da::Params`, offset 0.
+        pub da: da::Params,
+        /// `int`, offset 184.
+        pub chunk_size: i32,
+        /// `int`, offset 188.
+        pub w_loc: i32,
+        /// `int`, offset 192.
+        pub sink_tokens: i32,
+        /// `float`, offset 196.
+        pub log2_c: f32,
+    }
+    // SAFETY: repr(C) with explicit padding fields, so no padding bytes (checked by the layout assertions:
+    // fields tile the size); every field is Zeroable (integers, floats, DevPtr, arrays, other mirrors).
+    unsafe impl bytemuck::Zeroable for DecodeParams {}
+    // SAFETY: as above; every field is Pod, so every bit pattern is valid; Copy and 'static.
+    unsafe impl bytemuck::Pod for DecodeParams {}
+    /// `tph::PrefillParams`: 184 bytes, align 8 (C++ definition: engine/kernels/pack/structs.def).
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct PrefillParams {
+        /// `pfa::Params`, offset 0.
+        pub pfa: pfa::Params,
+        /// `int`, offset 168.
+        pub chunk_size: i32,
+        /// `int`, offset 172.
+        pub w_loc: i32,
+        /// `int`, offset 176.
+        pub sink_tokens: i32,
+        /// `float`, offset 180.
+        pub log2_c: f32,
+    }
+    // SAFETY: repr(C) with explicit padding fields, so no padding bytes (checked by the layout assertions:
+    // fields tile the size); every field is Zeroable (integers, floats, DevPtr, arrays, other mirrors).
+    unsafe impl bytemuck::Zeroable for PrefillParams {}
+    // SAFETY: as above; every field is Pod, so every bit pattern is valid; Copy and 'static.
+    unsafe impl bytemuck::Pod for PrefillParams {}
+}
+
 // Layout assertions: size, alignment and every field offset equal the C++ compiler's (layout.json).
 const _: () = {
     assert!(std::mem::size_of::<da::Params>() == 184);
@@ -6112,6 +6398,20 @@ const _: () = {
     assert!(std::mem::offset_of!(pfa::Params, cnt) == 152);
     assert!(std::mem::offset_of!(pfa::Params, window) == 160);
     assert!(std::mem::offset_of!(pfa::Params, qk_scale) == 164);
+    assert!(std::mem::size_of::<tph::DecodeParams>() == 200);
+    assert!(std::mem::align_of::<tph::DecodeParams>() == 8);
+    assert!(std::mem::offset_of!(tph::DecodeParams, da) == 0);
+    assert!(std::mem::offset_of!(tph::DecodeParams, chunk_size) == 184);
+    assert!(std::mem::offset_of!(tph::DecodeParams, w_loc) == 188);
+    assert!(std::mem::offset_of!(tph::DecodeParams, sink_tokens) == 192);
+    assert!(std::mem::offset_of!(tph::DecodeParams, log2_c) == 196);
+    assert!(std::mem::size_of::<tph::PrefillParams>() == 184);
+    assert!(std::mem::align_of::<tph::PrefillParams>() == 8);
+    assert!(std::mem::offset_of!(tph::PrefillParams, pfa) == 0);
+    assert!(std::mem::offset_of!(tph::PrefillParams, chunk_size) == 168);
+    assert!(std::mem::offset_of!(tph::PrefillParams, w_loc) == 172);
+    assert!(std::mem::offset_of!(tph::PrefillParams, sink_tokens) == 176);
+    assert!(std::mem::offset_of!(tph::PrefillParams, log2_c) == 180);
     assert!(std::mem::size_of::<pmoe::Item>() == 16);
     assert!(std::mem::align_of::<pmoe::Item>() == 4);
     assert!(std::mem::offset_of!(pmoe::Item, e) == 0);
@@ -6639,6 +6939,70 @@ pub(crate) const RUST_LAYOUTS: &[crate::RustLayout] = &[
             (
                 "qk_scale",
                 std::mem::offset_of!(pfa::Params, qk_scale),
+                std::mem::size_of::<f32>(),
+            ),
+        ],
+    },
+    crate::RustLayout {
+        name: "tph::DecodeParams",
+        size: std::mem::size_of::<tph::DecodeParams>(),
+        align: std::mem::align_of::<tph::DecodeParams>(),
+        fields: &[
+            (
+                "da",
+                std::mem::offset_of!(tph::DecodeParams, da),
+                std::mem::size_of::<da::Params>(),
+            ),
+            (
+                "chunk_size",
+                std::mem::offset_of!(tph::DecodeParams, chunk_size),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "w_loc",
+                std::mem::offset_of!(tph::DecodeParams, w_loc),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "sink_tokens",
+                std::mem::offset_of!(tph::DecodeParams, sink_tokens),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "log2_c",
+                std::mem::offset_of!(tph::DecodeParams, log2_c),
+                std::mem::size_of::<f32>(),
+            ),
+        ],
+    },
+    crate::RustLayout {
+        name: "tph::PrefillParams",
+        size: std::mem::size_of::<tph::PrefillParams>(),
+        align: std::mem::align_of::<tph::PrefillParams>(),
+        fields: &[
+            (
+                "pfa",
+                std::mem::offset_of!(tph::PrefillParams, pfa),
+                std::mem::size_of::<pfa::Params>(),
+            ),
+            (
+                "chunk_size",
+                std::mem::offset_of!(tph::PrefillParams, chunk_size),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "w_loc",
+                std::mem::offset_of!(tph::PrefillParams, w_loc),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "sink_tokens",
+                std::mem::offset_of!(tph::PrefillParams, sink_tokens),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "log2_c",
+                std::mem::offset_of!(tph::PrefillParams, log2_c),
                 std::mem::size_of::<f32>(),
             ),
         ],
@@ -9854,6 +10218,94 @@ pub struct PmoeMoeSwigluArgs<'a> {
     pub h: Ptr<'a, Bf16>,
     /// `int`
     pub rows: i32,
+}
+
+/// Arguments of [`Kernels::tph_pool_chunks_kernel_0`] by C++ parameter name (`void tph::pool_chunks_kernel<0>(unsigned char const*, unsigned char const*, int const*, int, unsigned char*, unsigned char*, int const*, int, int const*, int const*, unsigned int const*, unsigned char const*, int, int, int, int)`).
+pub struct TphPoolChunksKernel0Args<'a> {
+    /// `unsigned char const*`
+    pub loc_k: Ptr<'a, u8>,
+    /// `unsigned char const*`
+    pub loc_v: Ptr<'a, u8>,
+    /// `int const*`
+    pub pt_loc: Ptr<'a, i32>,
+    /// `int`
+    pub pt_loc_stride: i32,
+    /// `unsigned char*`
+    pub crs_k: Ptr<'a, u8>,
+    /// `unsigned char*`
+    pub crs_v: Ptr<'a, u8>,
+    /// `int const*`
+    pub pt_crs: Ptr<'a, i32>,
+    /// `int`
+    pub pt_crs_stride: i32,
+    /// `int const*`
+    pub seg_slot: Ptr<'a, i32>,
+    /// `int const*`
+    pub seg_pos: Ptr<'a, i32>,
+    /// `unsigned int const*`
+    pub done_g: Ptr<'a, u32>,
+    /// `unsigned char const*`
+    pub weights: Ptr<'a, u8>,
+    /// `int`
+    pub g_idx: i32,
+    /// `int`
+    pub chunk_size: i32,
+    /// `int`
+    pub w_loc: i32,
+    /// `int`
+    pub sink_tokens: i32,
+}
+
+/// Arguments of [`Kernels::tph_pool_chunks_kernel_1`] by C++ parameter name (`void tph::pool_chunks_kernel<1>(unsigned char const*, unsigned char const*, int const*, int, unsigned char*, unsigned char*, int const*, int, int const*, int const*, unsigned int const*, unsigned char const*, int, int, int, int)`).
+pub struct TphPoolChunksKernel1Args<'a> {
+    /// `unsigned char const*`
+    pub loc_k: Ptr<'a, u8>,
+    /// `unsigned char const*`
+    pub loc_v: Ptr<'a, u8>,
+    /// `int const*`
+    pub pt_loc: Ptr<'a, i32>,
+    /// `int`
+    pub pt_loc_stride: i32,
+    /// `unsigned char*`
+    pub crs_k: Ptr<'a, u8>,
+    /// `unsigned char*`
+    pub crs_v: Ptr<'a, u8>,
+    /// `int const*`
+    pub pt_crs: Ptr<'a, i32>,
+    /// `int`
+    pub pt_crs_stride: i32,
+    /// `int const*`
+    pub seg_slot: Ptr<'a, i32>,
+    /// `int const*`
+    pub seg_pos: Ptr<'a, i32>,
+    /// `unsigned int const*`
+    pub done_g: Ptr<'a, u32>,
+    /// `unsigned char const*`
+    pub weights: Ptr<'a, u8>,
+    /// `int`
+    pub g_idx: i32,
+    /// `int`
+    pub chunk_size: i32,
+    /// `int`
+    pub w_loc: i32,
+    /// `int`
+    pub sink_tokens: i32,
+}
+
+/// Arguments of [`Kernels::tph_ring_copy_fp8_kernel`] by C++ parameter name (`tph::ring_copy_fp8_kernel(unsigned char const*, unsigned char const*, unsigned char*, unsigned char*, int, int)`).
+pub struct TphRingCopyFp8KernelArgs<'a> {
+    /// `unsigned char const*`
+    pub k_src_page: Ptr<'a, u8>,
+    /// `unsigned char const*`
+    pub v_src_page: Ptr<'a, u8>,
+    /// `unsigned char*`
+    pub k_dst_page: Ptr<'a, u8>,
+    /// `unsigned char*`
+    pub v_dst_page: Ptr<'a, u8>,
+    /// `int`
+    pub tok_lo: i32,
+    /// `int`
+    pub ntok: i32,
 }
 
 /// Arguments of [`Kernels::k_copy_cols`] by C++ parameter name (`k_copy_cols(__nv_bfloat16 const*, int, int, int, __nv_bfloat16*, int)`).
@@ -16207,6 +16659,496 @@ impl Kernels {
         // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
         // the kernel's memory contract is the caller's (# Safety).
         unsafe { stream.launch(self.function(KernelId::PmoeMoeSwiglu), cfg, &mut args) }
+    }
+
+    /// `void tph::pool_chunks_kernel<0>(unsigned char const*, unsigned char const*, int const*, int, unsigned char*, unsigned char*, int const*, int, int const*, int const*, unsigned int const*, unsigned char const*, int, int, int, int)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn tph_pool_chunks_kernel_0(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: TphPoolChunksKernel0Args<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.loc_k);
+        push_ptr(&mut args, a.loc_v);
+        push_ptr(&mut args, a.pt_loc);
+        args.value(&a.pt_loc_stride);
+        push_ptr(&mut args, a.crs_k);
+        push_ptr(&mut args, a.crs_v);
+        push_ptr(&mut args, a.pt_crs);
+        args.value(&a.pt_crs_stride);
+        push_ptr(&mut args, a.seg_slot);
+        push_ptr(&mut args, a.seg_pos);
+        push_ptr(&mut args, a.done_g);
+        push_ptr(&mut args, a.weights);
+        args.value(&a.g_idx);
+        args.value(&a.chunk_size);
+        args.value(&a.w_loc);
+        args.value(&a.sink_tokens);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::TphPoolChunksKernel0), cfg, &mut args) }
+    }
+
+    /// `void tph::pool_chunks_kernel<1>(unsigned char const*, unsigned char const*, int const*, int, unsigned char*, unsigned char*, int const*, int, int const*, int const*, unsigned int const*, unsigned char const*, int, int, int, int)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn tph_pool_chunks_kernel_1(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: TphPoolChunksKernel1Args<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.loc_k);
+        push_ptr(&mut args, a.loc_v);
+        push_ptr(&mut args, a.pt_loc);
+        args.value(&a.pt_loc_stride);
+        push_ptr(&mut args, a.crs_k);
+        push_ptr(&mut args, a.crs_v);
+        push_ptr(&mut args, a.pt_crs);
+        args.value(&a.pt_crs_stride);
+        push_ptr(&mut args, a.seg_slot);
+        push_ptr(&mut args, a.seg_pos);
+        push_ptr(&mut args, a.done_g);
+        push_ptr(&mut args, a.weights);
+        args.value(&a.g_idx);
+        args.value(&a.chunk_size);
+        args.value(&a.w_loc);
+        args.value(&a.sink_tokens);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::TphPoolChunksKernel1), cfg, &mut args) }
+    }
+
+    /// `tph::ring_copy_fp8_kernel(unsigned char const*, unsigned char const*, unsigned char*, unsigned char*, int, int)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn tph_ring_copy_fp8_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: TphRingCopyFp8KernelArgs<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.k_src_page);
+        push_ptr(&mut args, a.v_src_page);
+        push_ptr(&mut args, a.k_dst_page);
+        push_ptr(&mut args, a.v_dst_page);
+        args.value(&a.tok_lo);
+        args.value(&a.ntok);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::TphRingCopyFp8Kernel), cfg, &mut args) }
+    }
+
+    /// `void tph::decode_coarse_kernel<0, false>(tph::DecodeParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn tph_decode_coarse_kernel_0_false(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        tp: &tph::DecodeParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(tp);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::TphDecodeCoarseKernel0False), cfg, &mut args) }
+    }
+
+    /// `void tph::decode_coarse_kernel<0, true>(tph::DecodeParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn tph_decode_coarse_kernel_0_true(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        tp: &tph::DecodeParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(tp);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::TphDecodeCoarseKernel0True), cfg, &mut args) }
+    }
+
+    /// `void tph::decode_coarse_kernel<1, false>(tph::DecodeParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn tph_decode_coarse_kernel_1_false(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        tp: &tph::DecodeParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(tp);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::TphDecodeCoarseKernel1False), cfg, &mut args) }
+    }
+
+    /// `void tph::decode_coarse_kernel<1, true>(tph::DecodeParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn tph_decode_coarse_kernel_1_true(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        tp: &tph::DecodeParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(tp);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::TphDecodeCoarseKernel1True), cfg, &mut args) }
+    }
+
+    /// `void tph::decode_coarse_kernel16<0>(tph::DecodeParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn tph_decode_coarse_kernel16_0(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        tp: &tph::DecodeParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(tp);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::TphDecodeCoarseKernel160), cfg, &mut args) }
+    }
+
+    /// `void tph::decode_coarse_kernel16<1>(tph::DecodeParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn tph_decode_coarse_kernel16_1(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        tp: &tph::DecodeParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(tp);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::TphDecodeCoarseKernel161), cfg, &mut args) }
+    }
+
+    /// `void tph::decode_local_kernel<0, false>(tph::DecodeParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn tph_decode_local_kernel_0_false(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        tp: &tph::DecodeParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(tp);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::TphDecodeLocalKernel0False), cfg, &mut args) }
+    }
+
+    /// `void tph::decode_local_kernel<0, true>(tph::DecodeParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn tph_decode_local_kernel_0_true(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        tp: &tph::DecodeParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(tp);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::TphDecodeLocalKernel0True), cfg, &mut args) }
+    }
+
+    /// `void tph::decode_local_kernel<1, false>(tph::DecodeParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn tph_decode_local_kernel_1_false(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        tp: &tph::DecodeParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(tp);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::TphDecodeLocalKernel1False), cfg, &mut args) }
+    }
+
+    /// `void tph::decode_local_kernel<1, true>(tph::DecodeParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn tph_decode_local_kernel_1_true(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        tp: &tph::DecodeParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(tp);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::TphDecodeLocalKernel1True), cfg, &mut args) }
+    }
+
+    /// `void tph::decode_local_kernel16<0>(tph::DecodeParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn tph_decode_local_kernel16_0(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        tp: &tph::DecodeParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(tp);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::TphDecodeLocalKernel160), cfg, &mut args) }
+    }
+
+    /// `void tph::decode_local_kernel16<1>(tph::DecodeParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn tph_decode_local_kernel16_1(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        tp: &tph::DecodeParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(tp);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::TphDecodeLocalKernel161), cfg, &mut args) }
+    }
+
+    /// `tph::combine_kernel(tph::DecodeParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn tph_combine_kernel(&self, stream: &Stream, cfg: LaunchCfg, tp: &tph::DecodeParams) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(tp);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::TphCombineKernel), cfg, &mut args) }
+    }
+
+    /// `void tph::prefill_coarse_kernel<0>(tph::PrefillParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn tph_prefill_coarse_kernel_0(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        tp: &tph::PrefillParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(tp);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::TphPrefillCoarseKernel0), cfg, &mut args) }
+    }
+
+    /// `void tph::prefill_coarse_kernel<1>(tph::PrefillParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn tph_prefill_coarse_kernel_1(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        tp: &tph::PrefillParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(tp);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::TphPrefillCoarseKernel1), cfg, &mut args) }
+    }
+
+    /// `void tph::prefill_local_kernel<0>(tph::PrefillParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn tph_prefill_local_kernel_0(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        tp: &tph::PrefillParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(tp);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::TphPrefillLocalKernel0), cfg, &mut args) }
+    }
+
+    /// `void tph::prefill_local_kernel<1>(tph::PrefillParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn tph_prefill_local_kernel_1(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        tp: &tph::PrefillParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(tp);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::TphPrefillLocalKernel1), cfg, &mut args) }
     }
 
     /// `k_bump(int*)` in `pack_drafter.cubin`.

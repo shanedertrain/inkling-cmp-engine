@@ -44,6 +44,8 @@ enum Window {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Ckpt {
     pos: usize,
+    /// Earliest live local-ring position for Target-PHOTON compressed visits (`None` when disabled).
+    tph_lo: Option<usize>,
     window: Window,
     /// Whether the slot's saved token row (the logits row of the last prompt token) is a live copy of the last
     /// call's logits. Cleared by a new checkpoint and by a reset (both drop the checkpoint), kept by a rollback.
@@ -132,7 +134,25 @@ pub(super) fn reuse_call_meta(slot: usize, pos: usize) -> CallMeta {
         pa_items: [Vec::new(), Vec::new()],
         pa_items2: [Vec::new(), Vec::new()],
         pa_g_far: 0,
+        pt_crs: Vec::new(),
+        pt_tph_pf: Vec::new(),
+        tph_copies: Vec::new(),
+        tph_seg_pos0: Vec::new(),
+        tph_seg_end: Vec::new(),
+        da_slot: vec![slot as i32],
+        pa_tph_items: Vec::new(),
+        pa_tph_items2: Vec::new(),
+        pa_tph_coarse: 0,
     }
+}
+
+/// Optional Target-PHOTON local-ring save buffers inside [`Checkpoints`].
+struct TphSave {
+    kwin: DevBuf<u8>,
+    vwin: DevBuf<u8>,
+    n_comp: usize,
+    ring_pages: usize,
+    elem_bytes: usize,
 }
 
 /// The per-slot checkpoints and their save areas.
@@ -144,6 +164,7 @@ pub(super) struct Checkpoints {
     rows: DevBuf<f32>,
     /// One `4 x H` bf16 feature row per slot: the target features of the same last prompt token.
     feats: DevBuf<Bf16>,
+    tph: Option<TphSave>,
     at: Vec<Option<Ckpt>>,
     /// Owns the buffers above; drops after them.
     _arena: Arena,
@@ -167,8 +188,26 @@ impl Checkpoints {
             + 4 * 256
     }
 
-    pub(super) fn new(ctx: &ink_cuda::Context, st: &Stream, slots: usize) -> Res<Self> {
-        let mut arena = Arena::new(ctx, st, Self::bytes(slots)).rt()?;
+    /// Bytes of the save areas including optional Target-PHOTON compressed-visit local-ring snapshots.
+    pub(super) fn bytes_with_tph(slots: usize, n_comp: usize, ring_pages: usize, kv_fp8: bool) -> usize {
+        let base = Self::bytes(slots);
+        if n_comp == 0 {
+            base
+        } else {
+            let elem = if kv_fp8 { 1 } else { 2 };
+            base + slots * 2 * n_comp * ring_pages * PAGE_ELEMS * elem + 2 * 256
+        }
+    }
+
+    pub(super) fn new(
+        ctx: &ink_cuda::Context,
+        st: &Stream,
+        slots: usize,
+        n_comp: usize,
+        ring_pages: usize,
+        kv_fp8: bool,
+    ) -> Res<Self> {
+        let mut arena = Arena::new(ctx, st, Self::bytes_with_tph(slots, n_comp, ring_pages, kv_fp8)).rt()?;
         let conv = arena.take::<Bf16>(slots * CONV_ELEMS, "ckpt conv").rt()?;
         let kwin = arena
             .take::<Bf16>(slots * RING_VISITS * PAGE_ELEMS, "ckpt k window")
@@ -178,12 +217,28 @@ impl Checkpoints {
             .rt()?;
         let rows = arena.take::<f32>(slots * LOGIT_ROW, "ckpt saved rows").rt()?;
         let feats = arena.take::<Bf16>(slots * SAVED_FEAT_ELEMS, "ckpt saved feats").rt()?;
+        let tph = if n_comp > 0 {
+            let elem_bytes = if kv_fp8 { 1 } else { 2 };
+            let nbytes = slots * n_comp * ring_pages * PAGE_ELEMS * elem_bytes;
+            let tk = arena.take::<u8>(nbytes, "ckpt tph k window").rt()?;
+            let tv = arena.take::<u8>(nbytes, "ckpt tph v window").rt()?;
+            Some(TphSave {
+                kwin: tk,
+                vwin: tv,
+                n_comp,
+                ring_pages,
+                elem_bytes,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             conv,
             kwin,
             vwin,
             rows,
             feats,
+            tph,
             at: vec![None; slots],
             _arena: arena,
         })
@@ -226,6 +281,25 @@ impl Engine {
                 }
             }
         }
+        if let (Some(tph_bufs), Some(tph_save)) = (&a.tph, &ck.tph) {
+            let slot_bytes = tph_save.ring_pages * PAGE_ELEMS * tph_save.elem_bytes;
+            let visit_bytes = self.mem.max_slots * slot_bytes;
+            for (ringbuf, save) in [
+                (&tph_bufs.loc_kring, &tph_save.kwin),
+                (&tph_bufs.loc_vring, &tph_save.vwin),
+            ] {
+                for ci in 0..tph_save.n_comp {
+                    let src0 = ci * visit_bytes + slot * slot_bytes;
+                    let dst0 = (slot * tph_save.n_comp + ci) * slot_bytes;
+                    let r = ringbuf.slice(src0..src0 + slot_bytes).rt()?;
+                    let s = save.slice(dst0..dst0 + slot_bytes).rt()?;
+                    match dir {
+                        Dir::Save => self.st.dtod(&s, &r).rt()?,
+                        Dir::Restore => self.st.dtod(&r, &s).rt()?,
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -234,7 +308,10 @@ impl Engine {
         let ring = self.mem.ring_pages();
         for c in call {
             let Some(ck) = self.ckpt.at[c.slot] else { continue };
-            if ck.window == Window::InRing && overwrites_window(ck.pos, ring, c.pos0 + c.m) {
+            let end = c.pos0 + c.m;
+            let hits_swa = overwrites_window(ck.pos, ring, end);
+            let hits_tph = ck.pos > 0 && ck.tph_lo.is_some_and(|lo| end > lo + ring * PAGE);
+            if ck.window == Window::InRing && (hits_swa || hits_tph) {
                 self.copy_window(c.slot, ck.pos, Dir::Save)?;
                 self.ckpt.at[c.slot] = Some(Ckpt {
                     window: Window::Saved,
@@ -265,7 +342,15 @@ impl SlotCheckpoints for Engine {
     fn checkpoint(&mut self, slot: usize) -> Res<()> {
         self.check_slot(slot)?;
         self.between_calls("checkpoint")?;
-        let pos = self.slots.borrow().length(slot);
+        let (pos, tph_lo) = {
+            let slots = self.slots.borrow();
+            let pos = slots.length(slot);
+            let tph_lo = slots.tph().map(|spec| {
+                let done_tok = (slots.tph_done_g()[slot] as usize) * spec.chunk_size;
+                done_tok.min(spec.loc_lo(pos))
+            });
+            (pos, tph_lo)
+        };
         if pos == 0 {
             return Err(RuntimeError::request(format!("checkpoint of empty slot {slot}")));
         }
@@ -274,6 +359,7 @@ impl SlotCheckpoints for Engine {
         // a new checkpoint replaces the slot's saved row (it is invalidated with the checkpoint)
         self.ckpt.at[slot] = Some(Ckpt {
             pos,
+            tph_lo,
             window: Window::InRing,
             saved_row: false,
         });

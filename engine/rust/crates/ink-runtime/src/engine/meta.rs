@@ -10,6 +10,7 @@ use std::fmt;
 pub use ink_model::dims::MAX_DEC_ROWS;
 use ink_model::dims::{DECODE_SHIFT12_CTX, MAX_SESSION_TOKENS};
 use ink_model::plan::{KPT, RING_VISITS};
+use ink_model::target_photon::TargetPhotonSpec;
 /// Tokens per KV page.
 pub const PAGE: usize = 1024;
 /// Sliding window (keys visible to a query: distance < WINDOW).
@@ -46,6 +47,12 @@ pub struct Slots {
     free: Vec<i32>,
     /// Monotonic generation incremented whenever any slot's global page list changes (`reserve`, `reset`, `truncate`).
     page_gen: u64,
+    /// Optional Target-PHOTON KV compression state (empty when disabled).
+    tph: Option<TargetPhotonSpec>,
+    crs_pages: Vec<Vec<i32>>,
+    crs_free: Vec<i32>,
+    crs_page_gen: u64,
+    tph_done_g: Vec<u32>,
 }
 
 impl Slots {
@@ -56,12 +63,59 @@ impl Slots {
             pages: vec![Vec::new(); max_slots],
             free: (0..num_pages as i32).rev().collect(),
             page_gen: 0,
+            tph: None,
+            crs_pages: Vec::new(),
+            crs_free: Vec::new(),
+            crs_page_gen: 0,
+            tph_done_g: Vec::new(),
         }
+    }
+
+    /// `max_slots` empty slots over `num_pages` global pages plus `num_crs_pages` Target-PHOTON coarse KV pages.
+    pub fn new_with_tph(max_slots: usize, num_pages: usize, spec: TargetPhotonSpec, num_crs_pages: usize) -> Slots {
+        Slots {
+            length: vec![0; max_slots],
+            pages: vec![Vec::new(); max_slots],
+            free: (0..num_pages as i32).rev().collect(),
+            page_gen: 0,
+            tph: Some(spec),
+            crs_pages: vec![Vec::new(); max_slots],
+            crs_free: (0..num_crs_pages as i32).rev().collect(),
+            crs_page_gen: 0,
+            tph_done_g: vec![0; max_slots],
+        }
+    }
+
+    /// Target-PHOTON spec if active.
+    pub fn tph(&self) -> Option<TargetPhotonSpec> {
+        self.tph
     }
 
     /// Monotonic generation of the global page lists (unchanged while no page is added or removed).
     pub fn page_gen(&self) -> u64 {
         self.page_gen
+    }
+
+    /// Monotonic generation of the Target-PHOTON coarse page lists.
+    pub fn crs_page_gen(&self) -> u64 {
+        self.crs_page_gen
+    }
+
+    /// Coarse KV pages of `slot`, in logical order (empty when Target-PHOTON is disabled).
+    pub fn crs_pages(&self, slot: usize) -> &[i32] {
+        self.crs_pages.get(slot).map_or(&[], Vec::as_slice)
+    }
+
+    /// Per-slot pooled chunk watermarks (empty when Target-PHOTON is disabled).
+    pub fn tph_done_g(&self) -> &[u32] {
+        &self.tph_done_g
+    }
+
+    /// Updates `slot`'s pooled chunk watermark after a committed call.
+    pub fn set_tph_done_g(&mut self, slot: usize, done_g: u32) {
+        if let Some(d) = self.tph_done_g.get_mut(slot) {
+            *d = done_g;
+        }
     }
 
     /// Number of slots.
@@ -84,6 +138,11 @@ impl Slots {
         self.free.len()
     }
 
+    /// Free coarse pages (0 when Target-PHOTON is disabled).
+    pub fn free_crs_pages(&self) -> usize {
+        self.crs_free.len()
+    }
+
     /// Empties `slot`: its pages go back to the free list in their order, length 0.
     pub fn reset(&mut self, slot: usize) {
         let pages = std::mem::take(&mut self.pages[slot]);
@@ -91,6 +150,14 @@ impl Slots {
             self.page_gen += 1;
         }
         self.free.extend(pages);
+        if self.tph.is_some() {
+            let cp = std::mem::take(&mut self.crs_pages[slot]);
+            if !cp.is_empty() {
+                self.crs_page_gen += 1;
+            }
+            self.crs_free.extend(cp);
+            self.tph_done_g[slot] = 0;
+        }
         self.length[slot] = 0;
     }
 
@@ -104,6 +171,16 @@ impl Slots {
             self.page_gen += 1;
         }
         self.free.extend(extra);
+        if let Some(spec) = self.tph {
+            let keep_crs = spec.coarse_count(len).div_ceil(PAGE).min(self.crs_pages[slot].len());
+            let extra_crs = self.crs_pages[slot].split_off(keep_crs);
+            if !extra_crs.is_empty() {
+                self.crs_page_gen += 1;
+            }
+            self.crs_free.extend(extra_crs);
+            let max_done = spec.end_g(len) as u32;
+            self.tph_done_g[slot] = self.tph_done_g[slot].min(max_done);
+        }
         self.length[slot] = len;
         Ok(())
     }
@@ -122,6 +199,19 @@ impl Slots {
                 .ok_or_else(|| MetaError("KV page pool exhausted".into()))?;
             self.pages[slot].push(p);
             self.page_gen += 1;
+        }
+        Ok(())
+    }
+
+    /// Takes coarse pages until `slot` holds `need`.
+    fn reserve_crs(&mut self, slot: usize, need: usize) -> Result<(), MetaError> {
+        while self.crs_pages[slot].len() < need {
+            let p = self
+                .crs_free
+                .pop()
+                .ok_or_else(|| MetaError("Target-PHOTON coarse KV page pool exhausted".into()))?;
+            self.crs_pages[slot].push(p);
+            self.crs_page_gen += 1;
         }
         Ok(())
     }
@@ -259,6 +349,38 @@ pub struct CallMeta {
     pub pa_items2: [Vec<[i32; 4]>; 2],
     /// Count of pure-FAR global items (`qmin >= b_end * 64 + WINDOW - 1`) at the front of `pa_items[0]`.
     pub pa_g_far: usize,
+    /// Target-PHOTON coarse page table (`[2 max_slots][KPT]`), empty when disabled.
+    pub pt_crs: Vec<i32>,
+    /// Per-compressed-visit local page table for prefill-carrying calls (`[n_comp][nseg][KPT]`), empty on decode-only or disabled.
+    pub pt_tph_pf: Vec<i32>,
+    /// Trailing local-window copies (`[loc_lo(end) .. end)`) from shared scratch into compressed-visit persistent rings.
+    pub tph_copies: Vec<SwaCopyPiece>,
+    /// Call-order segment start (`pos0`) and end (`pos0 + m`) positions (Target-PHOTON pooling).
+    pub tph_seg_pos0: Vec<i32>,
+    pub tph_seg_end: Vec<i32>,
+    /// Decode-order slot indices (aligned with `dctx`).
+    pub da_slot: Vec<i32>,
+    /// Target-PHOTON prefill-attention items (coarse `[0..pa_tph_coarse)` + local `[pa_tph_coarse..)`).
+    pub pa_tph_items: Vec<[i32; 4]>,
+    pub pa_tph_items2: Vec<[i32; 4]>,
+    pub pa_tph_coarse: usize,
+}
+
+/// Target-PHOTON decode chunks `(max_coarse_chunks, max_total_chunks)` over the call's decode segments.
+pub fn decode_tph_chunks(call: &[CallSeg], spec: TargetPhotonSpec) -> (usize, usize) {
+    let (mut max_c, mut max_tot) = (0usize, 0usize);
+    for c in call.iter().filter(|c| c.dec()) {
+        let n_coarse = spec.coarse_count(c.pos0);
+        let cs_c = if n_coarse < 65_536 { 10 } else { 12 };
+        let nch_c = if n_coarse > 0 { ((n_coarse - 1) >> cs_c) + 1 } else { 0 };
+        let loc_lo = spec.loc_lo(c.pos0);
+        let qlast = c.pos0 + c.m - 1;
+        let cs_l = if c.pos0 < spec.w_loc { 10 } else { 7 };
+        let nch_l = (qlast >> cs_l) - (loc_lo >> cs_l) + 1;
+        max_c = max_c.max(nch_c);
+        max_tot = max_tot.max(nch_c + nch_l);
+    }
+    (max_c, max_tot)
 }
 
 /// Key chunk shift of decode attention: own context only (batch-invariant); sliding window 128 keys.
@@ -374,8 +496,10 @@ pub fn check_ids(ids: &[i32], vocab: usize) -> Result<(), MetaError> {
 /// host array of `Engine::forward`. On error nothing is taken.
 pub fn build_call(slots: &mut Slots, segs: &[SegReq], lim: &Limits) -> Result<CallMeta, MetaError> {
     let max_slots = slots.count();
+    let tph = slots.tph();
     require(!segs.is_empty() && segs.len() <= max_slots, "segments")?;
     let mut need_pages = 0usize;
+    let mut need_crs_pages = 0usize;
     let mut t = 0usize;
     let mut nlog = 0usize;
     for (i, s) in segs.iter().enumerate() {
@@ -386,10 +510,20 @@ pub fn build_call(slots: &mut Slots, segs: &[SegReq], lim: &Limits) -> Result<Ca
         require(end <= MAX_SESSION_TOKENS, "context too long")?;
         let need = end.div_ceil(PAGE);
         need_pages += need.saturating_sub(slots.pages(s.slot).len());
+        if let Some(spec) = tph {
+            let need_crs = spec.coarse_count(end).div_ceil(PAGE);
+            need_crs_pages += need_crs.saturating_sub(slots.crs_pages(s.slot).len());
+        }
         t += s.m;
         nlog += s.logits.min(s.m);
     }
     require(need_pages <= slots.free_pages(), "KV page pool exhausted")?;
+    if tph.is_some() {
+        require(
+            need_crs_pages <= slots.free_crs_pages(),
+            "Target-PHOTON coarse KV page pool exhausted",
+        )?;
+    }
     require(t <= lim.t_max, "rows per call")?;
     require(nlog <= lim.logit_rows_max, "logit rows")?;
     // the segments as the call will hold them: the prefill-attention work items depend on rows and positions only,
@@ -408,10 +542,15 @@ pub fn build_call(slots: &mut Slots, segs: &[SegReq], lim: &Limits) -> Result<Ca
     }
     let (pa_g, pa_g2, pa_g_far) = pa_items(&call, false, lim)?;
     let (pa_s, pa_s2, _) = pa_items(&call, true, lim)?;
+    let (pa_tph_items, pa_tph_items2, pa_tph_coarse) = match tph {
+        Some(spec) => pa_tph_items(&call, spec, lim)?,
+        None => (Vec::new(), Vec::new(), 0),
+    };
     // Plan shared SWA scratch pages for any prefill segments before taking global KV pages.
     let any_pre = call.iter().any(|c| !c.dec());
     let mut seg_scr: Vec<Option<(usize, usize, usize)>> = Vec::with_capacity(call.len());
     let mut swa_copies: Vec<SwaCopyPiece> = Vec::new();
+    let mut tph_copies: Vec<SwaCopyPiece> = Vec::new();
     if any_pre {
         let mut next_scratch = 0usize;
         for c in &call {
@@ -450,6 +589,21 @@ pub fn build_call(slots: &mut Slots, segs: &[SegReq], lim: &Limits) -> Result<Ca
                 });
                 q = q_end;
             }
+            if let Some(spec) = tph {
+                let tph_copy_lo = (p_scr_lo * PAGE).max(spec.loc_lo(end));
+                let mut q = tph_copy_lo;
+                while q < end {
+                    let j = q / PAGE;
+                    let q_end = end.min((j + 1) * PAGE);
+                    tph_copies.push(SwaCopyPiece {
+                        src_scratch: base + (j - p_scr_lo),
+                        dst_ring_page: c.slot * lim.ring + (j % lim.ring),
+                        tok_lo: q % PAGE,
+                        tok_hi: q_end - j * PAGE,
+                    });
+                    q = q_end;
+                }
+            }
         }
     }
 
@@ -479,6 +633,19 @@ pub fn build_call(slots: &mut Slots, segs: &[SegReq], lim: &Limits) -> Result<Ca
         pa_items: [Vec::new(), Vec::new()],
         pa_items2: [Vec::new(), Vec::new()],
         pa_g_far,
+        pt_crs: if tph.is_some() {
+            vec![0; 2 * max_slots * KPT]
+        } else {
+            Vec::new()
+        },
+        pt_tph_pf: Vec::new(),
+        tph_copies,
+        tph_seg_pos0: Vec::new(),
+        tph_seg_end: Vec::new(),
+        da_slot: Vec::new(),
+        pa_tph_items,
+        pa_tph_items2,
+        pa_tph_coarse,
     };
     for (i, (s, &c)) in segs.iter().zip(&call).enumerate() {
         let (len0, row) = (c.pos0, c.row0);
@@ -494,7 +661,12 @@ pub fn build_call(slots: &mut Slots, segs: &[SegReq], lim: &Limits) -> Result<Ca
         m.row0.push(row as i32);
         m.slot.push(s.slot as i32);
         m.len.push(s.m as i32);
+        m.tph_seg_pos0.push(len0 as i32);
+        m.tph_seg_end.push((if c.dec() { len0 } else { len0 + s.m }) as i32);
         slots.reserve(s.slot, (len0 + s.m).div_ceil(PAGE))?;
+        if let Some(spec) = tph {
+            slots.reserve_crs(s.slot, spec.coarse_count(len0 + s.m).div_ceil(PAGE))?;
+        }
     }
     // row groups by segment kind (consecutive segments of one kind merged): call rows and logit rows
     let mut l = 0;
@@ -523,12 +695,18 @@ pub fn build_call(slots: &mut Slots, segs: &[SegReq], lim: &Limits) -> Result<Ca
     let mut nd = 0;
     for (s, c) in m.call.iter().enumerate() {
         let pages = slots.pages(c.slot);
+        let crs_pages = slots.crs_pages(c.slot);
         let mut fill = |r: usize| {
             for (j, &p) in pages.iter().enumerate() {
                 m.pt_g[r * KPT + j] = p;
             }
             for j in 0..KPT {
                 m.pt_r[r * KPT + j] = (c.slot * lim.ring + j % lim.ring) as i32;
+            }
+            if !m.pt_crs.is_empty() {
+                for (j, &p) in crs_pages.iter().enumerate() {
+                    m.pt_crs[r * KPT + j] = p;
+                }
             }
         };
         fill(s);
@@ -540,6 +718,7 @@ pub fn build_call(slots: &mut Slots, segs: &[SegReq], lim: &Limits) -> Result<Ca
             m.dcs_g.push(chunk_shift_for(true, c.pos0) as i32);
             m.dcs_r.push(chunk_shift_for(false, c.pos0) as i32);
             m.dnr.push(c.m as i32);
+            m.da_slot.push(c.slot as i32);
         }
     }
     // prefill attention: one Seg per segment; work items per kind
@@ -557,6 +736,24 @@ pub fn build_call(slots: &mut Slots, segs: &[SegReq], lim: &Limits) -> Result<Ca
                 if let Some((p_scr_lo, p_wr_hi, base)) = seg_scr[s] {
                     for (off, entry) in dst[p_scr_lo..=p_wr_hi].iter_mut().enumerate() {
                         *entry = (scratch_base + base + off) as i32;
+                    }
+                }
+            }
+        }
+        if let Some(spec) = tph {
+            let n_comp = spec.n_compressed();
+            m.pt_tph_pf = vec![0; n_comp * nseg * KPT];
+            for ci in 0..n_comp {
+                let scratch_base = (n_comp - ci) * visit_pages;
+                for (s, c) in m.call.iter().enumerate() {
+                    let dst = &mut m.pt_tph_pf[(ci * nseg + s) * KPT..(ci * nseg + s + 1) * KPT];
+                    for (j, entry) in dst.iter_mut().enumerate() {
+                        *entry = (c.slot * lim.ring + j % lim.ring) as i32;
+                    }
+                    if let Some((p_scr_lo, p_wr_hi, base)) = seg_scr[s] {
+                        for (off, entry) in dst[p_scr_lo..=p_wr_hi].iter_mut().enumerate() {
+                            *entry = (scratch_base + base + off) as i32;
+                        }
                     }
                 }
             }
@@ -653,6 +850,94 @@ fn pa_items(call: &[CallSeg], swa: bool, lim: &Limits) -> Result<Items, MetaErro
         it.iter().map(|x| x.a).collect(),
         it.iter().map(|x| x.b).collect(),
         n_far,
+    ))
+}
+
+/// Target-PHOTON prefill-attention work items: coarse splits (`[0..n_coarse_items)`) + local splits (`[n_coarse_items..)`)
+/// sharing the same tile IDs, split counts, and workspace partials so both merge seamlessly in `p.ws` / `p.cnt`.
+fn pa_tph_items(call: &[CallSeg], spec: TargetPhotonSpec, lim: &Limits) -> Result<Items, MetaError> {
+    struct It {
+        a: [i32; 4],
+        b: [i32; 4],
+        w: i64,
+        coarse: bool,
+    }
+    let split_range = |b0: usize, b1: usize| -> Vec<usize> {
+        let sb = 8192 / 64;
+        let step = |x: usize| {
+            if x < 8 * sb {
+                sb
+            } else if x < 16 * sb {
+                2 * sb
+            } else {
+                4 * sb
+            }
+        };
+        let mut cuts = vec![b0];
+        let mut x = 0;
+        while x < b1 {
+            if x > b0 {
+                cuts.push(x);
+            }
+            x += step(x);
+        }
+        cuts.push(b1);
+        cuts
+    };
+
+    let mut it: Vec<It> = Vec::new();
+    let (mut tile, mut parts) = (0usize, 0usize);
+    for (s, c) in call.iter().enumerate() {
+        if c.dec() {
+            continue;
+        }
+        let n_coarse = spec.coarse_count(c.pos0);
+        let loc_lo = spec.loc_lo(c.pos0);
+        let cb1 = n_coarse.div_ceil(64);
+        let coarse_cuts = if cb1 > 0 { split_range(0, cb1) } else { Vec::new() };
+        let n_crs = coarse_cuts.len().saturating_sub(1);
+        let mut r0 = 0;
+        while r0 < 3 * c.m {
+            let qmax = c.pos0 + (r0 + 127).min(3 * c.m - 1) / 3;
+            let lb0 = loc_lo / 64;
+            let lb1 = qmax / 64 + 1;
+            let loc_cuts = split_range(lb0, lb1);
+            let n_loc = loc_cuts.len() - 1;
+            let n_tot = n_crs + n_loc;
+            for k in 0..n_crs {
+                it.push(It {
+                    a: [s as i32, r0 as i32, coarse_cuts[k] as i32, coarse_cuts[k + 1] as i32],
+                    b: [k as i32, n_tot as i32, parts as i32, tile as i32],
+                    w: (coarse_cuts[k + 1] - coarse_cuts[k]) as i64,
+                    coarse: true,
+                });
+            }
+            for k in 0..n_loc {
+                it.push(It {
+                    a: [s as i32, r0 as i32, loc_cuts[k] as i32, loc_cuts[k + 1] as i32],
+                    b: [(n_crs + k) as i32, n_tot as i32, parts as i32, tile as i32],
+                    w: (loc_cuts[k + 1] - loc_cuts[k]) as i64,
+                    coarse: false,
+                });
+            }
+            if n_tot > 1 {
+                parts += n_tot;
+            }
+            r0 += 128;
+            tile += 1;
+        }
+    }
+    it.sort_by(|x, y| y.coarse.cmp(&x.coarse).then(y.a[2].cmp(&x.a[2])).then(y.w.cmp(&x.w)));
+    let n_coarse_items = it.iter().take_while(|x| x.coarse).count();
+    require(
+        it.len() <= lim.pa_items_cap && tile <= lim.pa_tiles_cap,
+        "target-photon prefill attention items",
+    )?;
+    require(parts.max(1) <= lim.pa_partials_cap, "target-photon prefill ws")?;
+    Ok((
+        it.iter().map(|x| x.a).collect(),
+        it.iter().map(|x| x.b).collect(),
+        n_coarse_items,
     ))
 }
 
@@ -1145,5 +1430,107 @@ mod tests {
         .unwrap();
         assert!(m4.pt_r_pf.is_empty());
         assert!(m4.swa_copies.is_empty());
+    }
+
+    #[test]
+    fn target_photon_coarse_pages_copies_and_truncation() {
+        use ink_model::target_photon::{LOSSLESS_VISIT_MASK, Profile, TargetPhotonSpec};
+        let spec = TargetPhotonSpec {
+            profile: Profile::Lossless,
+            visit_mask: LOSSLESS_VISIT_MASK,
+            chunk_size: 8,
+            w_loc: 1024,
+            sink_tokens: 64,
+        };
+        let mut s = Slots::new_with_tph(4, 32, spec, spec.coarse_pages_cap(32, 4));
+        let lim4 = Limits {
+            max_chunk: 4096,
+            t_max: 4224,
+            swa_scratch_pages: 8,
+            ..lim()
+        };
+        // Short prefill (< 1024): 0 coarse pages needed, 0 coarse prefill items
+        let m0 = build_call(
+            &mut s,
+            &[SegReq {
+                slot: 0,
+                m: 500,
+                logits: 1,
+            }],
+            &lim4,
+        )
+        .unwrap();
+        assert_eq!(s.crs_pages(0).len(), 0);
+        assert_eq!(m0.pa_tph_coarse, 0);
+        assert!(!m0.pa_tph_items.is_empty());
+        s.advance(0, 500);
+
+        // Prefill crossing to 4596: end_g(4596) = 446, loc_lo = 3568, coarse_count = 64 + 438 = 502 -> 1 coarse page
+        let m1 = build_call(
+            &mut s,
+            &[SegReq {
+                slot: 0,
+                m: 4096,
+                logits: 1,
+            }],
+            &lim4,
+        )
+        .unwrap();
+        assert_eq!(s.crs_pages(0), [0]);
+        assert_eq!(m1.pa_tph_coarse, 0); // pos0 = 500 < 1024 -> 0 coarse items during this chunk's attention
+        assert_eq!(m1.pt_tph_pf.len(), 3 * KPT);
+        // tph_copies preserves [3568, 4596): page 3 [496..1024) + page 4 [0..500)
+        assert_eq!(
+            m1.tph_copies,
+            [
+                SwaCopyPiece {
+                    src_scratch: 2,
+                    dst_ring_page: 1,
+                    tok_lo: 496,
+                    tok_hi: 1024,
+                },
+                SwaCopyPiece {
+                    src_scratch: 3,
+                    dst_ring_page: 0,
+                    tok_lo: 0,
+                    tok_hi: 500,
+                },
+            ]
+        );
+        s.advance(0, 4096);
+        s.set_tph_done_g(0, spec.end_g(4596) as u32);
+
+        // Next prefill at pos0 = 4596 sees coarse items + local items sharing the same tile IDs
+        let m2 = build_call(
+            &mut s,
+            &[SegReq {
+                slot: 0,
+                m: 2048,
+                logits: 1,
+            }],
+            &lim4,
+        )
+        .unwrap();
+        assert!(m2.pa_tph_coarse > 0);
+        assert!(m2.pa_tph_items.len() > m2.pa_tph_coarse);
+
+        // Decode chunks calculation
+        let (mc, mt) = decode_tph_chunks(
+            &[CallSeg {
+                slot: 0,
+                row0: 0,
+                m: 16,
+                pos0: 1_048_500,
+                nlog: 16,
+            }],
+            spec,
+        );
+        assert_eq!(mc, 32); // 130,998 coarse slots -> shift 12 -> 32 chunks
+        assert!((40..=42).contains(&mt));
+
+        // Truncate back to 500 releases coarse page and clamps done_g to 0
+        s.truncate(0, 500).unwrap();
+        assert_eq!(s.crs_pages(0).len(), 0);
+        assert_eq!(s.tph_done_g()[0], 0);
     }
 }

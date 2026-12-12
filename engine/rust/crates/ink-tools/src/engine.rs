@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use clap::Args;
 use ink_record::{Component, ComponentName, Context, DirtyPolicy, Engine, Gpu, Identity, RecordWriter, Source};
-use ink_rt_api::{EngineConfig, Glue, Graphs, Runtime};
+use ink_rt_api::{EngineConfig, Glue, Graphs, Runtime, TargetPhotonConfig, TargetPhotonProfile};
 use serde_json::Value;
 
 /// Rows per prefill segment (`EngineConfig::max_chunk`).
@@ -42,6 +42,12 @@ pub struct EngineArgs {
     /// Store global-layer K/V cache in FP8 E4M3 (lossy; halves global KV VRAM and bandwidth; SWA rings stay bf16).
     #[arg(long)]
     pub kv_fp8: bool,
+    /// Opt-in Frozen-Backbone Target-PHOTON KV sidecar (`.tpkv`).
+    #[arg(long)]
+    pub target_photon: Option<PathBuf>,
+    /// Target-PHOTON visit profile (`lossless`, `balanced`, `all8`, `file`).
+    #[arg(long, default_value = "lossless")]
+    pub target_photon_profile: String,
 }
 
 impl EngineArgs {
@@ -94,6 +100,27 @@ impl EngineArgs {
         } else {
             max_chunk + 64
         };
+        let target_photon = match &self.target_photon {
+            Some(path) => {
+                let s = self.target_photon_profile.trim();
+                let profile = if s.eq_ignore_ascii_case("lossless") {
+                    TargetPhotonProfile::Lossless
+                } else if s.eq_ignore_ascii_case("balanced") {
+                    TargetPhotonProfile::Balanced
+                } else if s.eq_ignore_ascii_case("all8") {
+                    TargetPhotonProfile::All8
+                } else if s.eq_ignore_ascii_case("file") {
+                    TargetPhotonProfile::File
+                } else {
+                    bail!("--target-photon-profile must be lossless, balanced, all8, or file, got {s:?}");
+                };
+                Some(TargetPhotonConfig {
+                    path: path.clone(),
+                    profile,
+                })
+            }
+            None => None,
+        };
         let config = EngineConfig {
             model_dir: self.model.clone(),
             gemm_algos: self.gemm_algos.clone(),
@@ -107,6 +134,7 @@ impl EngineArgs {
             graph_mem: self.graph_mem_mib << 20,
             kv_fp8: self.kv_fp8,
             max_session_tokens,
+            target_photon,
             ..EngineConfig::default()
         };
         let mut rt = open_runtime(config)?;

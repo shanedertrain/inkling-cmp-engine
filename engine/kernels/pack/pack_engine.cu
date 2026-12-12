@@ -7,6 +7,7 @@
 #include "../glue/glue.cuh"
 #include "../glue/moe_dev.cuh"
 #include "../glue/prefill_glue.cuh"
+#include "../glue/target_photon_kernels.cuh"
 #include "../sample/sample_kernels.cuh"
 #include "../decode_attn/decode_attn.cuh"
 #include "../prefill_attn/prefill_attn.cuh"

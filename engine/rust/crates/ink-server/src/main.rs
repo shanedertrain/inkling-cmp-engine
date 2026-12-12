@@ -40,7 +40,7 @@ use ink_backend::{Backend, MockBackend, Script};
 use ink_record::{Component, ComponentName, Identity, Source};
 use ink_rt_api::{
     CallRows, DraftConfig, DrafterArch, EngineConfig, Graphs, HeadPrecision, KvPrecision, Runtime, RuntimeError,
-    VerifyWidth,
+    TargetPhotonConfig, TargetPhotonProfile, VerifyWidth,
 };
 use ink_runtime::RuntimeAdapter;
 use ink_sched::{Config, EngineBackend, FakeRuntime};
@@ -66,6 +66,30 @@ enum VerifyArg {
     Gated,
     /// Always 8 rows.
     Full,
+}
+
+/// `--target-photon-profile`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum TargetPhotonProfileArg {
+    /// Tier 1 lossless (`0x2a`: Layer 11 visits `g1, g3, g5` = 3/8 global visits compressed).
+    Lossless,
+    /// Tier 2 balanced (`0x6c`: inner global visits `g2, g3, g5, g6` = 4/8 compressed).
+    Balanced,
+    /// Experimental all-8 (`0xff`: all 8 global visits compressed).
+    All8,
+    /// Use the visit mask stored in the `.tpkv` header verbatim.
+    File,
+}
+
+impl From<TargetPhotonProfileArg> for TargetPhotonProfile {
+    fn from(arg: TargetPhotonProfileArg) -> Self {
+        match arg {
+            TargetPhotonProfileArg::Lossless => Self::Lossless,
+            TargetPhotonProfileArg::Balanced => Self::Balanced,
+            TargetPhotonProfileArg::All8 => Self::All8,
+            TargetPhotonProfileArg::File => Self::File,
+        }
+    }
 }
 
 /// `--drafter-arch`.
@@ -180,6 +204,13 @@ struct Cli {
     /// Engine back end: store global-layer K/V cache in FP8 E4M3 (lossy; halves global KV VRAM and bandwidth; SWA rings stay bf16).
     #[arg(long)]
     kv_fp8: bool,
+    /// Engine back end: Frozen-Backbone Target-PHOTON KV sidecar (`.tpkv`, `6.13 MiB`; also via `INK_TARGET_PHOTON`).
+    #[arg(long)]
+    target_photon: Option<PathBuf>,
+    /// Engine back end: Target-PHOTON visit profile (`lossless`, `balanced`, `all8`, `file`; also via
+    /// `INK_TARGET_PHOTON_PROFILE`).
+    #[arg(long, value_enum)]
+    target_photon_profile: Option<TargetPhotonProfileArg>,
     /// Engine back end: device memory the captured CUDA graphs may hold, MiB; the engine refuses to
     /// start when the KV pages and the drafter leave less than this (plus a fixed headroom) free.
     #[arg(long, default_value_t = ink_rt_api::DEFAULT_GRAPH_MEM >> 20)]
@@ -527,6 +558,7 @@ fn engine_backend(cli: &Cli) -> Result<(EngineBackend, Source)> {
     let max_session_tokens = engine_max_session_tokens(cli, &sched_cfg);
     let max_chunk = cli.prefill_chunk.unwrap_or(DEFAULT_ENGINE_PREFILL_CHUNK);
     let verify_cap = (cli.slots * 16).max(128);
+    let target_photon = resolve_target_photon(cli)?;
     let config = EngineConfig {
         model_dir: cli.model_dir.clone(),
         gemm_algos,
@@ -539,6 +571,7 @@ fn engine_backend(cli: &Cli) -> Result<(EngineBackend, Source)> {
         graph_mem: cli.graph_mem_mib << 20,
         kv_fp8: cli.kv_fp8,
         max_session_tokens,
+        target_photon,
         ..default_cfg
     };
     let call_rows = CallRows::parse(&cli.verify_call_rows).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -638,6 +671,38 @@ fn env_bool(key: &str) -> Option<bool> {
         "0" | "false" | "FALSE" | "no" | "off" => Some(false),
         _ => None,
     }
+}
+
+fn resolve_target_photon(cli: &Cli) -> Result<Option<TargetPhotonConfig>> {
+    let path = cli.target_photon.clone().or_else(|| {
+        std::env::var("INK_TARGET_PHOTON")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    });
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let profile = if let Some(p) = cli.target_photon_profile {
+        p.into()
+    } else if let Ok(raw) = std::env::var("INK_TARGET_PHOTON_PROFILE") {
+        let s = raw.trim();
+        if s.is_empty() || s.eq_ignore_ascii_case("lossless") {
+            TargetPhotonProfile::Lossless
+        } else if s.eq_ignore_ascii_case("balanced") {
+            TargetPhotonProfile::Balanced
+        } else if s.eq_ignore_ascii_case("all8") {
+            TargetPhotonProfile::All8
+        } else if s.eq_ignore_ascii_case("file") {
+            TargetPhotonProfile::File
+        } else {
+            anyhow::bail!("invalid INK_TARGET_PHOTON_PROFILE={s:?} (expected lossless, balanced, all8, or file)");
+        }
+    } else {
+        TargetPhotonProfile::Lossless
+    };
+    Ok(Some(TargetPhotonConfig { path, profile }))
 }
 
 fn parse_tiers(spec: &str) -> Vec<u32> {

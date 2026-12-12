@@ -7,12 +7,13 @@
 
 use bytemuck::{Pod, Zeroable};
 use ink_cuda::{Bf16, Capture, Context, DevBuf, Event, GemmElem, GemmShape, LtGemm, PlanClass, Stream};
-use ink_kernels::{da, pfa, pmoe};
+use ink_kernels::{da, pfa, pmoe, tph};
 use ink_model::dims::{
     BLOCK, DREL, GATE_RANK, H, HD, INTER, KD, KVH, LOOP_END, LOOP_START, NH, NLAYERS, NVISITS, PASSES, QD, REL_EXT,
     TOPK, VOCAB_PAD, Visit,
 };
 use ink_model::plan::{FUSED_ROWS, PAGE_ELEMS, RING_VISITS};
+use ink_model::target_photon::TargetPhotonSpec;
 use ink_model::{Activations, ExpertFmt, GateTailW, LayerW, MemConfig, Weights};
 use ink_rt_api::{RuntimeError, TapFn, TapType};
 
@@ -37,6 +38,9 @@ pub(super) struct Fwd<'e> {
     pub mem: &'e MemConfig,
     pub plan: &'e [Visit],
     pub full_index: &'e [Option<usize>],
+    pub full_slot_index: &'e [Option<usize>],
+    pub tph_comp_index: &'e [Option<usize>],
+    pub tph: Option<TargetPhotonSpec>,
     pub ring_index: &'e [Option<usize>],
     pub sm_count: usize,
     pub da_ring_slots: &'e [usize; 17],
@@ -484,12 +488,24 @@ impl Fwd<'_> {
             .rt()
     }
 
-    /// The pool (global layers) or ring+scratch (sliding layers) of visit `v`: K, V (raw bytes: 1 B/elem for global E4M3, 2 B/elem for bf16).
+    /// The pool (uncompressed global), local ring+scratch (Target-PHOTON compressed global), or ring+scratch (sliding
+    /// layers) of visit `v`: K, V (raw bytes: 1 B/elem for global E4M3, 2 B/elem for bf16).
     fn kv(&self, v: usize, full: bool) -> Res<(DevBuf<u8>, DevBuf<u8>)> {
         let a = self.a;
         if full {
-            let fi = self.full_index[v].ok_or_else(|| RuntimeError::request("full index"))?;
             let elem = if self.mem.kv_fp8 { 1 } else { 2 };
+            if let Some(ci) = self.tph_comp_index[v] {
+                let tb = a
+                    .tph
+                    .as_ref()
+                    .ok_or_else(|| RuntimeError::request("target-photon buffers missing"))?;
+                let visit_bytes = self.mem.max_slots * self.mem.ring_pages() * PAGE_ELEMS * elem;
+                return Ok((
+                    at(&tb.loc_kring, ci * visit_bytes)?,
+                    at(&tb.loc_vring, ci * visit_bytes)?,
+                ));
+            }
+            let fi = self.full_slot_index[v].ok_or_else(|| RuntimeError::request("full slot index"))?;
             let n = self.mem.num_pages * PAGE_ELEMS * elem;
             Ok((span(&a.kpool, fi * n, n)?, span(&a.vpool, fi * n, n)?))
         } else {
@@ -500,6 +516,300 @@ impl Fwd<'_> {
                 at(&a.vring, ri * visit_elems)?.cast::<u8>().rt()?,
             ))
         }
+    }
+
+    /// Coarse KV pool slice for compressed global visit `ci`: K, V (raw bytes).
+    fn tph_crs_kv(&self, ci: usize) -> Res<(DevBuf<u8>, DevBuf<u8>)> {
+        let tb = self
+            .a
+            .tph
+            .as_ref()
+            .ok_or_else(|| RuntimeError::request("target-photon buffers missing"))?;
+        let tp = self
+            .mem
+            .tph
+            .ok_or_else(|| RuntimeError::request("target-photon plan missing"))?;
+        let elem = if self.mem.kv_fp8 { 1 } else { 2 };
+        let n = tp.num_crs_pages * PAGE_ELEMS * elem;
+        Ok((span(&tb.crs_kpool, ci * n, n)?, span(&tb.crs_vpool, ci * n, n)?))
+    }
+
+    /// Call-order local page table for compressed global visit `ci`: persistent `pt_r` on decode-only calls,
+    /// per-visit `pt_loc_pf` on prefill-carrying calls (mapping prefill pages to shared local scratch).
+    fn tph_pt_call(&self, ci: usize) -> Res<DevBuf<i32>> {
+        if self.decode_only() {
+            Ok(self.a.pt_r.clone())
+        } else {
+            let tb = self
+                .a
+                .tph
+                .as_ref()
+                .ok_or_else(|| RuntimeError::request("target-photon buffers missing"))?;
+            let nseg = self.m.call.len();
+            span(&tb.pt_loc_pf, ci * nseg * KPT, nseg * KPT)
+        }
+    }
+
+    /// Drain any unpooled chunks `[done_g[slot] .. end_g(pos0))` from the untouched persistent 2-page ring into the
+    /// coarse pool BEFORE `qkv_post` writes new tokens into the ring. Always launched during CUDA graph capture so
+    /// replayed graphs pool newly eligible chunks dynamically via `tb.done_g` / `tb.seg_pos0`.
+    fn tph_pre_pool(&self, v: usize, ci: usize) -> Res<()> {
+        let spec = self
+            .tph
+            .ok_or_else(|| RuntimeError::request("target-photon spec missing"))?;
+        let tb = self
+            .a
+            .tph
+            .as_ref()
+            .ok_or_else(|| RuntimeError::request("target-photon buffers missing"))?;
+        let g_idx = self.full_index[v].ok_or_else(|| RuntimeError::request("full index"))?;
+        let any_eligible = self.capture.is_some() || self.m.call.iter().any(|c| spec.end_g(c.pos0) > 0);
+        if !any_eligible {
+            return Ok(());
+        }
+        let (loc_k, loc_v) = self.kv(v, true)?;
+        let (crs_k, crs_v) = self.tph_crs_kv(ci)?;
+        let chunk_ctas = MAX_DEC_ROWS.div_ceil(spec.chunk_size).max(1);
+        self.dev
+            .tph_pool_chunks(
+                self.mem.kv_fp8,
+                &loc_k,
+                &loc_v,
+                &self.a.pt_r,
+                KPT,
+                &crs_k,
+                &crs_v,
+                &tb.pt_crs,
+                KPT,
+                &self.a.slot,
+                &tb.seg_pos0,
+                &tb.done_g,
+                &tb.weights,
+                g_idx,
+                spec.chunk_size,
+                spec.w_loc,
+                spec.sink_tokens,
+                self.m.call.len(),
+                chunk_ctas,
+            )
+            .rt()
+    }
+
+    /// Target-PHOTON attention for a compressed global visit `v` (compressed index `ci`).
+    fn attention_tph(&self, v: usize, l: &LayerW, ci: usize) -> Res<()> {
+        let spec = self
+            .tph
+            .ok_or_else(|| RuntimeError::request("target-photon spec missing"))?;
+        let tb = self
+            .a
+            .tph
+            .as_ref()
+            .ok_or_else(|| RuntimeError::request("target-photon buffers missing"))?;
+        let g_idx = self.full_index[v].ok_or_else(|| RuntimeError::request("full index"))?;
+        let fp8 = self.mem.kv_fp8;
+        let elem = if fp8 { 1usize } else { 2usize };
+        let a = self.a;
+        let ms = self.mem.max_slots;
+        let (loc_k, loc_v) = self.kv(v, true)?;
+        let (crs_k, crs_v) = self.tph_crs_kv(ci)?;
+        let log2_c = (spec.chunk_size as f32).log2();
+
+        let dec: Vec<_> = self.m.call.iter().filter(|c| c.dec()).collect();
+        if !dec.is_empty() {
+            let n = dec.len();
+            let r = super::meta::decode_r(&self.m.call);
+            let (gx_c, gx_tot) = super::meta::decode_tph_chunks(&self.m.call, spec);
+            if n * 8 * gx_tot * 3 * r * 128 > a.da_opart_floats {
+                return Err(RuntimeError::request("target-photon decode partials"));
+            }
+            let mut base = da::Params::zeroed();
+            base.pt_stride = KPT as i32;
+            base.page_shift = 10;
+            base.page_stride = (PAGE_ELEMS * elem) as i64;
+            base.head_stride = (1024 * HD * elem) as i64;
+            base.row_stride = (HD * elem) as i32;
+            base.window = 1 << 30;
+            base.ctx = a.da_ctx.ptr();
+            base.row0 = a.da_row0.ptr();
+            base.chunk_shift = a.da_cs.ptr();
+            base.R = r as i32;
+            base.nrows = a.da_nrows.ptr();
+            base.q = a.q.cast::<u16>().rt()?.ptr();
+            base.rel = a.rel_logits.cast::<u16>().rt()?.ptr();
+            base.extent = REL_EXT as i32;
+            base.gate = a.gate.cast::<u16>().rt()?.ptr();
+            base.sink = a.sink.cast::<u16>().rt()?.ptr();
+            base.o_part = a.da_opart.ptr();
+            base.ml_part = a.da_ml.ptr();
+            base.max_chunks = gx_tot as i32;
+            base.out = a.attn.cast::<u16>().rt()?.ptr();
+            let l2s = std::f32::consts::LOG2_E / (128.0f32).sqrt();
+            base.sc = if fp8 { l2s * 256.0 } else { l2s };
+            base.vscale = if fp8 { 256.0 } else { 1.0 };
+
+            let mut p_crs = tph::DecodeParams::zeroed();
+            p_crs.da = base;
+            p_crs.da.k = crs_k.ptr();
+            p_crs.da.v = crs_v.ptr();
+            p_crs.da.page_table = at(&tb.pt_crs, ms * KPT)?.ptr();
+            p_crs.chunk_size = spec.chunk_size as i32;
+            p_crs.w_loc = spec.w_loc as i32;
+            p_crs.sink_tokens = spec.sink_tokens as i32;
+            p_crs.log2_c = log2_c;
+
+            let mut p_loc = p_crs;
+            p_loc.da.k = loc_k.ptr();
+            p_loc.da.v = loc_v.ptr();
+            p_loc.da.page_table = at(&a.pt_r, ms * KPT)?.ptr();
+
+            let da_nw = if r > 8 { 2.0 } else { 4.0 };
+            let w_c = pick_workers_warp_n(n, gx_c.max(1), self.sm_count * 2, da_nw);
+            let w_l = pick_workers_warp_n(n, 10, self.sm_count * 2, da_nw);
+            self.dev.tph_decode_attn(&p_crs, &p_loc, fp8, n, w_c, w_l).rt()?;
+        }
+
+        if self.m.call.iter().any(|c| !c.dec()) {
+            let pt_pf = self.tph_pt_call(ci)?;
+            let mut base = pfa::Params::zeroed();
+            base.q = a.q.ptr();
+            base.s_page = PAGE_ELEMS as i64;
+            base.s_slot = HD as i64;
+            base.s_head = (1024 * HD) as i64;
+            base.page_shift = 10;
+            base.rel = a.rel.ptr();
+            base.rel_proj_t = self.rel_proj_t[l.idx].ptr();
+            base.gate = a.gate.ptr();
+            base.sink = a.sink.ptr();
+            base.out = a.attn.ptr();
+            base.segs = a.pa_segs.cast::<pfa::Seg>().rt()?.ptr();
+            base.ws = a.pa_ws.ptr();
+            base.cnt = tb.pa_cnt.ptr();
+            base.window = 0;
+            let qk_base = f32::from_bits(0x3db5_04f3) * std::f32::consts::LOG2_E;
+            base.qk_scale = if fp8 { qk_base * 256.0 } else { qk_base };
+
+            let items1 = tb.pa_items.cast::<[i32; 4]>().rt()?;
+            let items2 = tb.pa_items2.cast::<[i32; 4]>().rt()?;
+            let total = self.m.pa_tph_items.len();
+            let n_crs = self.m.pa_tph_coarse;
+
+            if n_crs > 0 {
+                let mut p_crs = tph::PrefillParams::zeroed();
+                p_crs.pfa = base;
+                p_crs.pfa.k = crs_k.cast::<Bf16>().rt()?.ptr();
+                p_crs.pfa.v = crs_v.cast::<Bf16>().rt()?.ptr();
+                p_crs.pfa.page_table = tb.pt_crs.ptr();
+                p_crs.pfa.items = items1.ptr();
+                p_crs.pfa.items2 = items2.ptr();
+                p_crs.chunk_size = spec.chunk_size as i32;
+                p_crs.w_loc = spec.w_loc as i32;
+                p_crs.sink_tokens = spec.sink_tokens as i32;
+                p_crs.log2_c = log2_c;
+                self.dev.tph_prefill_coarse(&p_crs, fp8, n_crs).rt()?;
+            }
+            if total > n_crs {
+                let mut p_loc = tph::PrefillParams::zeroed();
+                p_loc.pfa = base;
+                p_loc.pfa.k = loc_k.cast::<Bf16>().rt()?.ptr();
+                p_loc.pfa.v = loc_v.cast::<Bf16>().rt()?.ptr();
+                p_loc.pfa.page_table = pt_pf.ptr();
+                p_loc.pfa.items = at(&items1, n_crs)?.ptr();
+                p_loc.pfa.items2 = at(&items2, n_crs)?.ptr();
+                p_loc.chunk_size = spec.chunk_size as i32;
+                p_loc.w_loc = spec.w_loc as i32;
+                p_loc.sink_tokens = spec.sink_tokens as i32;
+                p_loc.log2_c = log2_c;
+                self.dev.tph_prefill_local(&p_loc, fp8, total - n_crs).rt()?;
+            }
+
+            // Pool newly written prefill chunks `[end_g(pos0) .. end_g(pos0 + m))` while shared scratch is still live.
+            let max_post_delta = self
+                .m
+                .call
+                .iter()
+                .filter(|c| !c.dec())
+                .map(|c| spec.end_g(c.pos0 + c.m).saturating_sub(spec.end_g(c.pos0)))
+                .max()
+                .unwrap_or(0);
+            if max_post_delta > 0 {
+                self.dev
+                    .tph_pool_chunks(
+                        fp8,
+                        &loc_k,
+                        &loc_v,
+                        &pt_pf,
+                        KPT,
+                        &crs_k,
+                        &crs_v,
+                        &tb.pt_crs,
+                        KPT,
+                        &a.slot,
+                        &tb.seg_end,
+                        &at(&tb.done_g, ms)?,
+                        &tb.weights,
+                        g_idx,
+                        spec.chunk_size,
+                        spec.w_loc,
+                        spec.sink_tokens,
+                        self.m.call.len(),
+                        max_post_delta.clamp(1, 64),
+                    )
+                    .rt()?;
+            }
+
+            // Persist trailing local-window tokens `[loc_lo(end) .. end)` from shared scratch to this visit's 2-page ring.
+            if !self.m.tph_copies.is_empty() {
+                let visit_pages = self.mem.max_slots * self.mem.ring_pages();
+                let scratch_base = spec.n_compressed() * visit_pages;
+                let page_bytes = PAGE_ELEMS * elem;
+                for piece in &self.m.tph_copies {
+                    let k_src = span(
+                        &tb.loc_kring,
+                        (scratch_base + piece.src_scratch) * page_bytes,
+                        page_bytes,
+                    )?;
+                    let v_src = span(
+                        &tb.loc_vring,
+                        (scratch_base + piece.src_scratch) * page_bytes,
+                        page_bytes,
+                    )?;
+                    let k_dst = span(
+                        &tb.loc_kring,
+                        (ci * visit_pages + piece.dst_ring_page) * page_bytes,
+                        page_bytes,
+                    )?;
+                    let v_dst = span(
+                        &tb.loc_vring,
+                        (ci * visit_pages + piece.dst_ring_page) * page_bytes,
+                        page_bytes,
+                    )?;
+                    if fp8 {
+                        self.dev
+                            .tph_ring_copy_fp8(
+                                &k_src,
+                                &v_src,
+                                &k_dst,
+                                &v_dst,
+                                piece.tok_lo,
+                                piece.tok_hi - piece.tok_lo,
+                            )
+                            .rt()?;
+                    } else {
+                        self.dev
+                            .swa_ring_copy(
+                                &k_src.cast::<Bf16>().rt()?,
+                                &v_src.cast::<Bf16>().rt()?,
+                                &k_dst.cast::<Bf16>().rt()?,
+                                &v_dst.cast::<Bf16>().rt()?,
+                                piece.tok_lo,
+                                piece.tok_hi - piece.tok_lo,
+                            )
+                            .rt()?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Call-order SWA page table for visit `v`: persistent `pt_r` on decode-only calls, per-visit `pt_r_pf` on
@@ -532,6 +842,9 @@ impl Fwd<'_> {
     /// `Engine::attention`: decode segments on decode_attn, prefill segments on prefill_attn.
     fn attention(&self, v: usize, l: &LayerW) -> Res<()> {
         let full = l.full;
+        if full && let Some(ci) = self.tph_comp_index[v] {
+            return self.attention_tph(v, l, ci);
+        }
         let fp8 = full && self.mem.kv_fp8;
         let elem = if fp8 { 1usize } else { 2usize };
         let a = self.a;
@@ -812,7 +1125,15 @@ impl Fwd<'_> {
         let rws = rows(&a.pos, &a.seg, &a.row0, &a.slot);
         let cst = at(&a.conv, v * 3 * SLD)?;
         let (kb, vb) = self.kv(v, l.full)?;
-        let pt_buf = if l.full { a.pt_g.clone() } else { self.swa_pt_call(v)? };
+        let pt_buf = if l.full {
+            if let Some(ci) = self.tph_comp_index[v] {
+                self.tph_pt_call(ci)?
+            } else {
+                a.pt_g.clone()
+            }
+        } else {
+            self.swa_pt_call(v)?
+        };
         let pt = &pt_buf;
         let reference = self.reference;
         let hin_b = self.hin_buf(hin).clone();
@@ -1106,6 +1427,11 @@ impl Fwd<'_> {
             }
         }
         // ---- q / rel post, relative logits, key / value conv, KV write
+        if l.full
+            && let Some(ci) = self.tph_comp_index[v]
+        {
+            self.tph_pre_pool(v, ci)?;
+        }
         self.mark("qkv_post")?;
         let (kw, vw) = if l.full {
             (need_some(&l.k_static, "k_static")?, need_some(&l.v_static, "v_static")?)

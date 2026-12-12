@@ -15,13 +15,14 @@ mod error;
 pub mod photon;
 pub mod plan;
 pub mod repack;
+pub mod target_photon;
 mod weights;
 
 pub use checkpoint::{CHECKPOINT_FILE, Checkpoint, Tensor};
 pub use error::{ModelError, Result};
 pub use plan::{
-    Activations, Alloc, DEFAULT_MAX_SESSION_TOKENS, GateTailW, KPT, KPT_SLACK_PAGES, MemConfig, decode_chunks_cap,
-    pa_items_per_tile_cap, pa_max_splits_cap, pa_pieces_cap,
+    Activations, Alloc, DEFAULT_MAX_SESSION_TOKENS, GateTailW, KPT, KPT_SLACK_PAGES, MemConfig, TargetPhotonBuffers,
+    TargetPhotonPlan, decode_chunks_cap, pa_items_per_tile_cap, pa_max_splits_cap, pa_pieces_cap,
 };
 pub use weights::{
     Controller, ExpertFmt, ExpertW, LayerW, WEIGHTS_BYTES_ESTIMATE, WeightRegion, Weights, interleave_msg_queries,

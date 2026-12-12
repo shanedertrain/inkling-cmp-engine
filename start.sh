@@ -80,7 +80,7 @@ PY
 
 auto_pages() {
   local vram_mib="$1" ecc_on="$2"
-  python3 - "$vram_mib" "$ecc_on" "$KV_FP8" "$SLOTS" "$CHUNK" "$DFLASH2_DIR" "$MAX_CTX" <<'PY'
+  python3 - "$vram_mib" "$ecc_on" "$KV_FP8" "$SLOTS" "$CHUNK" "$DFLASH2_DIR" "$MAX_CTX" "$TARGET_PHOTON" "$TARGET_PHOTON_PROFILE" <<'PY'
 import json, os, sys
 
 vram_mib = int(sys.argv[1])
@@ -90,12 +90,14 @@ slots = int(sys.argv[4])
 chunk = int(sys.argv[5])
 df2_dir = sys.argv[6]
 max_ctx = int(sys.argv[7])
+tph_path = sys.argv[8]
+tph_prof = (sys.argv[9] or "lossless").strip().lower()
 
 # Usable VRAM after ECC (~0.89% overhead measured on 64G/80G GA100 HBM2e).
 usable_mib = vram_mib * 0.9911 if ecc_on else float(vram_mib)
 
-# Keep ~2,200 MiB free headroom (CUDA graph cache + engine HEADROOM + safety margin).
-reserve_mib = 2200.0
+# Keep ~3,200 MiB free headroom (CUDA graph cache + engine HEADROOM + safety margin).
+reserve_mib = 3200.0
 chunk_extra_mib = max(0, chunk - 8192) * 0.25
 
 df2_global_layers = 2
@@ -121,11 +123,25 @@ if max_ctx > 262144:
     ctx_extra_mib = 256.0 + max(0, slots - 8) * 32.0
 b16_extra_mib = max(0, slots) * 16.0 if df2_block_size == 16 else 0.0
 
-# Empirically measured fixed base at SLOTS=8, CHUNK=8192: 27,939 MiB (64G & 80G, BF16 & FP8).
-# Both DFlash2-Global (s3_l13) and pooled E4M3 DSpark 262K fit cleanly inside this conservative envelope
-# (yielding 40G->288, 48G->512, 64G->960, 80G->1408, 96G->1856 BF16; 512..3328 FP8).
-base_mib = 27940.0 + (slots - 8) * 760.0 + chunk_extra_mib + ctx_extra_mib + b16_extra_mib
-per_page_mib = (16.0 if kv_fp8 else 32.0) + df2_global_layers * 2.0625
+tph_extra_mib = 0.0
+per_visit_mib = 2.0 if kv_fp8 else 4.0
+if tph_path:
+    n_comp = {"lossless": 3, "balanced": 4, "all8": 8}.get(tph_prof, 3)
+    n_full = 8 - n_comp
+    # Per-page amortized cost: n_full full visits + n_comp * (1/8) coarse visits.
+    target_per_page_mib = (n_full + n_comp / 8.0) * per_visit_mib
+    # Fixed Target-PHOTON overhead: 6.2 MiB weights + local rings + ckpt local rings + coarse slack + shared scratch.
+    tph_local_pages = n_comp * slots * 2 + (chunk // 1024 + slots + 2)
+    tph_ckpt_pages = n_comp * slots * 2
+    tph_crs_slack = n_comp * slots * 2
+    tph_extra_mib = 16.0 + (tph_local_pages + tph_ckpt_pages + tph_crs_slack) * per_visit_mib
+else:
+    target_per_page_mib = 8.0 * per_visit_mib
+
+# Empirically calibrated fixed base (weights + CUDA/cuBLASLt/drafter/activations + per-slot rings/ckpts):
+# verified on 64G & 80G CMP 170HX across slots=2..16, BF16 & FP8, baseline & Target-PHOTON.
+base_mib = 25200.0 + slots * 500.0 + chunk_extra_mib + ctx_extra_mib + b16_extra_mib + tph_extra_mib
+per_page_mib = target_per_page_mib + df2_global_layers * 2.0625
 
 avail_mib = usable_mib - base_mib - reserve_mib
 if avail_mib < per_page_mib * 64:
@@ -267,6 +283,11 @@ for G in $GPUS; do
 
   if [ "$KV_FP8" = "1" ]; then
     ARGS+=(--kv-fp8)
+  fi
+  if [ -n "$TARGET_PHOTON" ]; then
+    TPH_ABS="$(readlink -f "$TARGET_PHOTON")"
+    ARGS+=(--target-photon /tph/sidecar.tpkv --target-photon-profile "$TARGET_PHOTON_PROFILE")
+    MOUNTS+=(-v "$TPH_ABS:/tph/sidecar.tpkv:ro")
   fi
   if [ "$AUTO_THINK_LANDING" = "1" ]; then
     ARGS+=(--auto-think-landing --auto-answer-reserve "$AUTO_ANSWER_RESERVE")

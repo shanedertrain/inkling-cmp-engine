@@ -38,6 +38,23 @@ pub(super) struct DaNode {
     pub is_combine: bool,
 }
 
+/// Role of a cached Target-PHOTON decode-attention graph node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TphNodeKind {
+    Coarse,
+    Local,
+    Combine,
+}
+
+/// Cached Target-PHOTON decode-attention or combine node for fast in-place `CUgraphExec` retargeting.
+#[derive(Debug)]
+pub(super) struct TphDaNode {
+    pub cached: CachedKernelNode,
+    pub params: ink_kernels::tph::DecodeParams,
+    pub grid: [u32; 3],
+    pub kind: TphNodeKind,
+}
+
 /// One held graph and the key chunks its decode-attention nodes are set to.
 #[derive(Debug)]
 pub(super) struct Entry {
@@ -45,12 +62,16 @@ pub(super) struct Entry {
     pub graph: Graph,
     /// Key chunks (global, sliding window) of the decode-attention nodes now.
     pub chunks: (usize, usize),
+    /// Target-PHOTON decode chunks `(max_coarse_chunks, max_total_chunks)` now.
+    pub tph_chunks: (usize, usize),
     /// Row bound `R` of the decode-attention nodes now.
     pub r: usize,
-    /// Cached global (full-attention) decode-attention and combine kernel nodes (16 nodes).
+    /// Cached global (full-attention) decode-attention and combine kernel nodes.
     pub da_global: Vec<DaNode>,
     /// Cached sliding-window decode-attention and combine kernel nodes (80 nodes).
     pub da_swa: Vec<DaNode>,
+    /// Cached Target-PHOTON decode-attention and combine kernel nodes (`3 * n_comp` nodes).
+    pub da_tph: Vec<TphDaNode>,
 }
 
 /// Captured decode graphs by key within a fixed byte reserve, and the regions disabled in all of them.
@@ -135,36 +156,72 @@ impl GraphCache {
     }
 
     /// Adds a newly captured graph (ablation applied, replayed once) charged `bytes`, captured at key chunks
-    /// `chunks`; its decode-attention nodes are cached and split into global vs SWA for fast retargeting.
-    pub fn insert(&mut self, key: String, graph: Graph, bytes: usize, chunks: (usize, usize), r: usize) -> Res<()> {
+    /// `chunks`; its decode-attention nodes are cached and split into global, SWA, and Target-PHOTON for fast retargeting.
+    pub fn insert(
+        &mut self,
+        key: String,
+        graph: Graph,
+        bytes: usize,
+        chunks: (usize, usize),
+        tph_chunks: (usize, usize),
+        r: usize,
+    ) -> Res<()> {
         let mut da_global = Vec::new();
         let mut da_swa = Vec::new();
+        let mut da_tph = Vec::new();
         for i in 0..graph.nodes().len() {
             let node = &graph.nodes()[i];
             let Some(k) = node.kernel.as_deref() else {
                 continue;
             };
-            if !k.starts_with("_ZN2da") {
-                continue;
-            }
-            let Some((grid, _, _)) = node.dims else {
-                return Err(RuntimeError::request(format!(
-                    "graph node {i} has no launch dimensions"
-                )));
-            };
-            let (cached, params) = graph.cache_kernel_node::<ink_kernels::da::Params>(i).rt()?;
-            let full = params.window >= 1 << 30;
-            let is_combine = k.starts_with("_ZN2da14combine_kernel");
-            let dn = DaNode {
-                cached,
-                params,
-                grid,
-                is_combine,
-            };
-            if full {
-                da_global.push(dn);
+            if k.starts_with("_ZN2da") {
+                let Some((grid, _, _)) = node.dims else {
+                    return Err(RuntimeError::request(format!(
+                        "graph node {i} has no launch dimensions"
+                    )));
+                };
+                let (cached, params) = graph.cache_kernel_node::<ink_kernels::da::Params>(i).rt()?;
+                let full = params.window >= 1 << 30;
+                let is_combine = k.starts_with("_ZN2da14combine_kernel");
+                let dn = DaNode {
+                    cached,
+                    params,
+                    grid,
+                    is_combine,
+                };
+                if full {
+                    da_global.push(dn);
+                } else {
+                    da_swa.push(dn);
+                }
             } else {
-                da_swa.push(dn);
+                let kind = if k.starts_with("_ZN3tph20decode_coarse_kernel")
+                    || k.starts_with("_ZN3tph22decode_coarse_kernel16")
+                {
+                    Some(TphNodeKind::Coarse)
+                } else if k.starts_with("_ZN3tph19decode_local_kernel")
+                    || k.starts_with("_ZN3tph21decode_local_kernel16")
+                {
+                    Some(TphNodeKind::Local)
+                } else if k.starts_with("_ZN3tph14combine_kernel") {
+                    Some(TphNodeKind::Combine)
+                } else {
+                    None
+                };
+                if let Some(kind) = kind {
+                    let Some((grid, _, _)) = node.dims else {
+                        return Err(RuntimeError::request(format!(
+                            "graph node {i} has no launch dimensions"
+                        )));
+                    };
+                    let (cached, params) = graph.cache_kernel_node::<ink_kernels::tph::DecodeParams>(i).rt()?;
+                    da_tph.push(TphDaNode {
+                        cached,
+                        params,
+                        grid,
+                        kind,
+                    });
+                }
             }
         }
         self.captures += 1;
@@ -175,9 +232,11 @@ impl GraphCache {
             Entry {
                 graph,
                 chunks,
+                tph_chunks,
                 r,
                 da_global,
                 da_swa,
+                da_tph,
             },
         );
         Ok(())

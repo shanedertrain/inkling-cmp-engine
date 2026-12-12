@@ -70,6 +70,44 @@ pub struct EngineConfig {
     /// and every page-table, decode-partials and prefill-attention cap of the built plan grow with it, never with
     /// the compile-time ceiling. 0 takes the default (262,144).
     pub max_session_tokens: u32,
+    /// Optional Frozen-Backbone Target-PHOTON KV compression sidecar (`.tpkv`) and visit profile.
+    pub target_photon: Option<TargetPhotonConfig>,
+}
+
+/// Target-PHOTON global-visit compression profile for frozen Inkling-2-Mini.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TargetPhotonProfile {
+    /// Tier 1 lossless (`0x2a`: Layer 11 visits `g1, g3, g5` = 3/8 global visits compressed; ~1.46x KV capacity).
+    #[default]
+    Lossless,
+    /// Tier 2 balanced (`0x6c`: inner global visits `g2, g3, g5, g6` = 4/8 compressed; ~1.73x KV capacity).
+    Balanced,
+    /// Experimental all-8 (`0xff`: all 8 global visits compressed; maximum density upper bound).
+    All8,
+    /// Use the visit mask stored inside the `.tpkv` sidecar header verbatim.
+    File,
+}
+
+impl TargetPhotonProfile {
+    /// Canonical lowercase profile name.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Lossless => "lossless",
+            Self::Balanced => "balanced",
+            Self::All8 => "all8",
+            Self::File => "file",
+        }
+    }
+}
+
+/// Configuration for opt-in Frozen-Backbone Target-PHOTON KV compression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetPhotonConfig {
+    /// Path to the `TFINKPH1` `.tpkv` MlpPooler sidecar (`6.13 MiB`).
+    pub path: PathBuf,
+    /// Which global visits to compress.
+    pub profile: TargetPhotonProfile,
 }
 
 /// Whether decode-only calls run as captured CUDA graphs.
@@ -97,6 +135,7 @@ impl Default for EngineConfig {
             graph_mem: DEFAULT_GRAPH_MEM,
             kv_fp8: false,
             max_session_tokens: 262_144,
+            target_photon: None,
         }
     }
 }

@@ -2475,6 +2475,227 @@ impl Dev<'_> {
         }
     }
 
+    // ------------------------------------------------------------------------------------------------ target-photon KV
+
+    /// `tph::pool_chunks_kernel<KV>`: pools newly eligible chunks `[done_g[slot] .. end_g(seg_pos[s]))` from paged
+    /// local KV (`loc_k/loc_v`, `pt_loc`) into paged coarse KV (`crs_k/crs_v`, `pt_crs`).
+    #[expect(clippy::too_many_arguments, reason = "mirrors tph::pool_chunks_kernel parameters")]
+    pub fn tph_pool_chunks(
+        &self,
+        fp8: bool,
+        loc_k: &DevBuf<u8>,
+        loc_v: &DevBuf<u8>,
+        pt_loc: &DevBuf<i32>,
+        pt_loc_stride: usize,
+        crs_k: &DevBuf<u8>,
+        crs_v: &DevBuf<u8>,
+        pt_crs: &DevBuf<i32>,
+        pt_crs_stride: usize,
+        seg_slot: &DevBuf<i32>,
+        seg_pos: &DevBuf<i32>,
+        done_g: &DevBuf<u32>,
+        weights: &DevBuf<u8>,
+        g_idx: usize,
+        chunk_size: usize,
+        w_loc: usize,
+        sink_tokens: usize,
+        nseg: usize,
+        chunk_ctas: usize,
+    ) -> Result<()> {
+        if nseg == 0 || chunk_ctas == 0 {
+            return Ok(());
+        }
+        // SAFETY: `pt_loc` and `pt_crs` map all pages in `[done_g[slot] * C .. seg_pos[s] - w_loc)` inside `loc_k/v`
+        // and `crs_k/v`; `weights` holds the validated 64-head `TFINKPH1` payload (`6.13 MiB`); `done_g` is read-only
+        // across all CTAs so concurrent heads and chunk CTAs have no data races.
+        unsafe {
+            let c = cfg([chunk_ctas, KVH, nseg], 128, 0);
+            if fp8 {
+                self.k.tph_pool_chunks_kernel_1(
+                    self.st,
+                    c,
+                    TphPoolChunksKernel1Args {
+                        loc_k: b(loc_k),
+                        loc_v: b(loc_v),
+                        pt_loc: b(pt_loc),
+                        pt_loc_stride: i(pt_loc_stride),
+                        crs_k: b(crs_k),
+                        crs_v: b(crs_v),
+                        pt_crs: b(pt_crs),
+                        pt_crs_stride: i(pt_crs_stride),
+                        seg_slot: b(seg_slot),
+                        seg_pos: b(seg_pos),
+                        done_g: b(done_g),
+                        weights: b(weights),
+                        g_idx: i(g_idx),
+                        chunk_size: i(chunk_size),
+                        w_loc: i(w_loc),
+                        sink_tokens: i(sink_tokens),
+                    },
+                )
+            } else {
+                self.k.tph_pool_chunks_kernel_0(
+                    self.st,
+                    c,
+                    TphPoolChunksKernel0Args {
+                        loc_k: b(loc_k),
+                        loc_v: b(loc_v),
+                        pt_loc: b(pt_loc),
+                        pt_loc_stride: i(pt_loc_stride),
+                        crs_k: b(crs_k),
+                        crs_v: b(crs_v),
+                        pt_crs: b(pt_crs),
+                        pt_crs_stride: i(pt_crs_stride),
+                        seg_slot: b(seg_slot),
+                        seg_pos: b(seg_pos),
+                        done_g: b(done_g),
+                        weights: b(weights),
+                        g_idx: i(g_idx),
+                        chunk_size: i(chunk_size),
+                        w_loc: i(w_loc),
+                        sink_tokens: i(sink_tokens),
+                    },
+                )
+            }
+        }
+    }
+
+    /// `tph::ring_copy_fp8_kernel<<<(ceil(ntok / 16), 8, 2), 128>>>`: E4M3 twin of [`Dev::swa_ring_copy`].
+    pub fn tph_ring_copy_fp8(
+        &self,
+        k_src_page: &DevBuf<u8>,
+        v_src_page: &DevBuf<u8>,
+        k_dst_page: &DevBuf<u8>,
+        v_dst_page: &DevBuf<u8>,
+        tok_lo: usize,
+        ntok: usize,
+    ) -> Result<()> {
+        if ntok == 0 {
+            return Ok(());
+        }
+        let page_bytes = KVH * 1024 * HD;
+        need(k_src_page, page_bytes, "tph_ring_copy_fp8 k_src")?;
+        need(v_src_page, page_bytes, "tph_ring_copy_fp8 v_src")?;
+        need(k_dst_page, page_bytes, "tph_ring_copy_fp8 k_dst")?;
+        need(v_dst_page, page_bytes, "tph_ring_copy_fp8 v_dst")?;
+        if tok_lo + ntok > 1024 {
+            return Err(CudaError::Bounds {
+                what: "tph_ring_copy_fp8 range",
+                detail: format!("tok_lo {tok_lo} + ntok {ntok} > 1024"),
+            });
+        }
+        // SAFETY: grid (ceil(ntok / 16), 8, 2), block 128 copies [tok_lo, tok_lo + ntok) x 8 heads x 128 bytes (uint4)
+        // for both K and V; all four 1,024-token page buffers and the token range are checked above.
+        unsafe {
+            self.k.tph_ring_copy_fp8_kernel(
+                self.st,
+                cfg([ntok.div_ceil(16), KVH, 2], 128, 0),
+                TphRingCopyFp8KernelArgs {
+                    k_src_page: b(k_src_page),
+                    v_src_page: b(v_src_page),
+                    k_dst_page: b(k_dst_page),
+                    v_dst_page: b(v_dst_page),
+                    tok_lo: i(tok_lo),
+                    ntok: i(ntok),
+                },
+            )
+        }
+    }
+
+    /// Target-PHOTON decode/verify attention: coarse split-K + local split-K + config-B combine (`1 <= R <= 16`).
+    pub fn tph_decode_attn(
+        &self,
+        p_crs: &tph::DecodeParams,
+        p_loc: &tph::DecodeParams,
+        fp8: bool,
+        n: usize,
+        grid_x_crs: usize,
+        grid_x_loc: usize,
+    ) -> Result<()> {
+        let r = usize::try_from(p_loc.da.R).unwrap_or(0);
+        if !(1..=16).contains(&r) || n == 0 {
+            return Err(CudaError::Bounds {
+                what: "tph_decode_attn",
+                detail: format!("R = {r}, n = {n}"),
+            });
+        }
+        let nw = crate::engine::meta::da_variant(r);
+        // SAFETY: `p_crs` reads paged coarse KV `[0..n_coarse)` and writes partials `[0..nch_c)`; `p_loc` reads the
+        // visit's persistent 2-page local ring `[loc_lo..pos]` and writes partials `[nch_c..nch_c+nch_l)`; `combine`
+        // merges all `nch_c + nch_l <= max_chunks` partials bounded by `da_opart` and writes `out`.
+        unsafe {
+            if nw > 3 {
+                let cc = cfg([grid_x_crs.max(1), 8, n], 4 * 32, DA_SMEM16);
+                let cl = cfg([grid_x_loc.max(1), 8, n], 4 * 32, DA_SMEM16);
+                if fp8 {
+                    self.k.tph_decode_coarse_kernel16_1(self.st, cc, p_crs)?;
+                    self.k.tph_decode_local_kernel16_1(self.st, cl, p_loc)?;
+                } else {
+                    self.k.tph_decode_coarse_kernel16_0(self.st, cc, p_crs)?;
+                    self.k.tph_decode_local_kernel16_0(self.st, cl, p_loc)?;
+                }
+            } else {
+                let cc = cfg([grid_x_crs.max(1), 8, n], 4 * 32, DA_SMEM);
+                let cl = cfg([grid_x_loc.max(1), 8, n], 4 * 32, DA_SMEM);
+                match (fp8, nw > 1) {
+                    (false, true) => {
+                        self.k.tph_decode_coarse_kernel_0_true(self.st, cc, p_crs)?;
+                        self.k.tph_decode_local_kernel_0_true(self.st, cl, p_loc)?;
+                    }
+                    (false, false) => {
+                        self.k.tph_decode_coarse_kernel_0_false(self.st, cc, p_crs)?;
+                        self.k.tph_decode_local_kernel_0_false(self.st, cl, p_loc)?;
+                    }
+                    (true, true) => {
+                        self.k.tph_decode_coarse_kernel_1_true(self.st, cc, p_crs)?;
+                        self.k.tph_decode_local_kernel_1_true(self.st, cl, p_loc)?;
+                    }
+                    (true, false) => {
+                        self.k.tph_decode_coarse_kernel_1_false(self.st, cc, p_crs)?;
+                        self.k.tph_decode_local_kernel_1_false(self.st, cl, p_loc)?;
+                    }
+                }
+            }
+            self.k.tph_combine_kernel(self.st, cfg([DA_G * r, 8, n], 128, 0), p_loc)
+        }
+    }
+
+    /// Target-PHOTON coarse FAR prefill attention (`tph::prefill_coarse_kernel<KV>`).
+    pub fn tph_prefill_coarse(&self, p: &tph::PrefillParams, fp8: bool, nitems: usize) -> Result<()> {
+        if nitems == 0 {
+            return Ok(());
+        }
+        // SAFETY: `p.pfa.items[0..nitems)` are coarse split work items generated by `meta::pa_tph_items` targeting
+        // paged coarse KV `[0..n_coarse)` and sharing `p.pfa.ws` / `p.pfa.cnt` with `tph_prefill_local`.
+        unsafe {
+            if fp8 {
+                self.k
+                    .tph_prefill_coarse_kernel_1(self.st, cfg([nitems, 8, 1], 128, PFA_FP8_FAR_SMEM), p)
+            } else {
+                self.k
+                    .tph_prefill_coarse_kernel_0(self.st, cfg([nitems, 8, 1], 128, PFA_FAR_SMEM), p)
+            }
+        }
+    }
+
+    /// Target-PHOTON exact local NEAR prefill attention (`tph::prefill_local_kernel<KV>`).
+    pub fn tph_prefill_local(&self, p: &tph::PrefillParams, fp8: bool, nitems: usize) -> Result<()> {
+        if nitems == 0 {
+            return Ok(());
+        }
+        // SAFETY: `p.pfa.items[0..nitems)` are local split work items generated by `meta::pa_tph_items` targeting
+        // `[loc_lo..qmax]` via `pt_tph_pf` and sharing `p.pfa.ws` / `p.pfa.cnt` with `tph_prefill_coarse`.
+        unsafe {
+            if fp8 {
+                self.k
+                    .tph_prefill_local_kernel_1(self.st, cfg([nitems, 8, 1], 128, PFA_FP8_SMEM), p)
+            } else {
+                self.k
+                    .tph_prefill_local_kernel_0(self.st, cfg([nitems, 8, 1], 128, PFA_SMEM), p)
+            }
+        }
+    }
+
     // ------------------------------------------------------------------------------------------------ convs
 
     /// `glue::attn_conv_partial_kernel<<<grid1(T H), 256>>>` (production glue).

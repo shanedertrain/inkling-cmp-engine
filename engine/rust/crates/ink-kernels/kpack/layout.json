@@ -54,6 +54,18 @@
   {"name": "cnt", "type": "int*", "offset": 152, "size": 8, "align": 8},
   {"name": "window", "type": "int", "offset": 160, "size": 4, "align": 4},
   {"name": "qk_scale", "type": "float", "offset": 164, "size": 4, "align": 4}]},
+ {"name": "tph::DecodeParams", "size": 200, "align": 8, "fields": [
+  {"name": "da", "type": "da::Params", "offset": 0, "size": 184, "align": 8},
+  {"name": "chunk_size", "type": "int", "offset": 184, "size": 4, "align": 4},
+  {"name": "w_loc", "type": "int", "offset": 188, "size": 4, "align": 4},
+  {"name": "sink_tokens", "type": "int", "offset": 192, "size": 4, "align": 4},
+  {"name": "log2_c", "type": "float", "offset": 196, "size": 4, "align": 4}]},
+ {"name": "tph::PrefillParams", "size": 184, "align": 8, "fields": [
+  {"name": "pfa", "type": "pfa::Params", "offset": 0, "size": 168, "align": 8},
+  {"name": "chunk_size", "type": "int", "offset": 168, "size": 4, "align": 4},
+  {"name": "w_loc", "type": "int", "offset": 172, "size": 4, "align": 4},
+  {"name": "sink_tokens", "type": "int", "offset": 176, "size": 4, "align": 4},
+  {"name": "log2_c", "type": "float", "offset": 180, "size": 4, "align": 4}]},
  {"name": "pmoe::Item", "size": 16, "align": 4, "fields": [
   {"name": "e", "type": "int", "offset": 0, "size": 4, "align": 4},
   {"name": "ft", "type": "int", "offset": 4, "size": 4, "align": 4},

@@ -120,6 +120,15 @@ pub const ARENA_SLACK_BYTES: usize = 16 << 20;
 /// The effective maximum session length when a start-up configures none: the production default.
 pub const DEFAULT_MAX_SESSION_TOKENS: usize = 262_144;
 
+/// Target-PHOTON KV pool parameters for [`MemConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetPhotonPlan {
+    /// Number of compressed global visits (`1..=8`).
+    pub n_comp: usize,
+    /// Coarse KV pool pages allocated per compressed visit.
+    pub num_crs_pages: usize,
+}
+
 /// Sizes that shape the plan (`EngineConfig`; defaults as in `ink_rt.h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemConfig {
@@ -135,6 +144,8 @@ pub struct MemConfig {
     pub logit_rows_max: usize,
     /// Store global-layer K/V cache in FP8 E4M3 (1 byte/elem instead of 2; SWA rings stay bf16).
     pub kv_fp8: bool,
+    /// Opt-in Frozen-Backbone Target-PHOTON KV compression plan (`None` = all 8 global visits uncompressed).
+    pub tph: Option<TargetPhotonPlan>,
 }
 
 impl Default for MemConfig {
@@ -146,6 +157,7 @@ impl Default for MemConfig {
             max_chunk: 2048,
             logit_rows_max: 128,
             kv_fp8: false,
+            tph: None,
         }
     }
 }
@@ -311,6 +323,35 @@ impl Overlay {
     }
 }
 
+/// Device buffers allocated only when opt-in Target-PHOTON KV compression is enabled.
+#[allow(missing_docs)]
+pub struct TargetPhotonBuffers<A: Alloc> {
+    /// Distilled `TFINKPH1` MlpPooler payload (`6.13 MiB`, all 64 global heads).
+    pub weights: A::Buf<u8>,
+    /// Paged coarse K/V pools `[n_comp][num_crs_pages][PAGE_ELEMS * elem]`.
+    pub crs_kpool: A::Buf<u8>,
+    pub crs_vpool: A::Buf<u8>,
+    /// Persistent local rings `[n_comp][max_slots][2]` + shared `[swa_scratch_pages]` K/V (`PAGE_ELEMS * elem`).
+    pub loc_kring: A::Buf<u8>,
+    pub loc_vring: A::Buf<u8>,
+    /// Coarse page table: call-order rows `[0, S)`, decode-order rows `[max_slots, max_slots + n_dec)`, `[2 max_slots][KPT]`.
+    pub pt_crs: A::Buf<i32>,
+    /// Per-compressed-visit local page table for prefill-carrying calls (`[n_comp][max_slots][KPT]`).
+    pub pt_loc_pf: A::Buf<i32>,
+    /// Per-slot pooled chunk watermarks (`[2 * max_slots]`): `[0..max_slots)` pre-call watermark, `[max_slots..2*max_slots)`
+    /// post-pre-pool watermark (`end_g(pos0)` for active segments) for post-attention prefill pooling.
+    pub done_g: A::Buf<u32>,
+    /// Per-call-segment start position (`pos0`, `[max_slots]`) and end position (`pos0 + m`, `[max_slots]`).
+    pub seg_pos0: A::Buf<i32>,
+    pub seg_end: A::Buf<i32>,
+    /// Decode-order slot indices (`[max_slots]`), aligned with `da_ctx`.
+    pub da_slot: A::Buf<i32>,
+    /// Prefill-attention work items and arrival counters for compressed global visits.
+    pub pa_cnt: A::Buf<i32>,
+    pub pa_items: A::Buf<u8>,
+    pub pa_items2: A::Buf<u8>,
+}
+
 /// Every buffer of `Engine::alloc`. Persistent buffers are taken directly from `ar`; lifetime-disjoint per-visit
 /// scratch buffers are typed views into `scratch_pool`.
 #[allow(missing_docs)]
@@ -423,6 +464,8 @@ pub struct Activations<A: Alloc> {
     pub mh: A::Buf<Bf16>,
     pub my: A::Buf<Bf16>,
     pub mx_work: A::Buf<Bf16>,
+    /// Optional Target-PHOTON KV compression pools & metadata (`None` when disabled: zero arena bytes).
+    pub tph: Option<TargetPhotonBuffers<A>>,
 }
 
 impl<A: Alloc> Activations<A> {
@@ -446,7 +489,9 @@ impl<A: Alloc> Activations<A> {
     pub fn alloc_with_cap(ar: &mut A, c: &MemConfig, max_session_tokens: usize) -> Result<Self, CudaError> {
         let (t, s) = (c.t_max, c.max_slots);
         let da_chunks = decode_chunks_cap(max_session_tokens);
-        let kv_bytes = FULL_VISITS * c.num_pages * PAGE_ELEMS * if c.kv_fp8 { 1 } else { 2 };
+        let kv_elem = if c.kv_fp8 { 1 } else { 2 };
+        let full_visits = FULL_VISITS - c.tph.map_or(0, |tp| tp.n_comp);
+        let kv_bytes = (full_visits * c.num_pages * PAGE_ELEMS * kv_elem).max(if full_visits == 0 { 1 } else { 0 });
         let kpool = ar.take::<u8>(kv_bytes, "kpool")?;
         let vpool = ar.take::<u8>(kv_bytes, "vpool")?;
         let ring_total_pages = RING_VISITS * s * c.ring_pages() + c.swa_scratch_pages();
@@ -603,6 +648,44 @@ impl<A: Alloc> Activations<A> {
         let my = ar.sub::<Bf16>(&scratch_pool, off_my, t * TOPK * H)?;
         let mx_work = ar.sub::<Bf16>(&scratch_pool, off_mx_work, t * H)?;
 
+        let tph = if let Some(tp) = c.tph {
+            let weights = ar.take::<u8>(crate::target_photon::PAYLOAD_BYTES, "tph weights")?;
+            let crs_bytes = tp.n_comp * tp.num_crs_pages * PAGE_ELEMS * kv_elem;
+            let crs_kpool = ar.take::<u8>(crs_bytes, "tph crs kpool")?;
+            let crs_vpool = ar.take::<u8>(crs_bytes, "tph crs vpool")?;
+            let loc_pages = tp.n_comp * s * c.ring_pages() + c.swa_scratch_pages();
+            let loc_bytes = loc_pages * PAGE_ELEMS * kv_elem;
+            let loc_kring = ar.take::<u8>(loc_bytes, "tph loc kring")?;
+            let loc_vring = ar.take::<u8>(loc_bytes, "tph loc vring")?;
+            let pt_crs = ar.take::<i32>(s * KPT * 2, "tph pt crs")?;
+            let pt_loc_pf = ar.take::<i32>(tp.n_comp * s * KPT, "tph pt loc pf")?;
+            let done_g = ar.take::<u32>(2 * s, "tph done_g")?;
+            let seg_pos0 = ar.take::<i32>(s, "tph seg_pos0")?;
+            let seg_end = ar.take::<i32>(s, "tph seg_end")?;
+            let da_slot = ar.take::<i32>(s, "tph da_slot")?;
+            let pa_cnt = ar.take::<i32>(pa_tiles_cap * 8, "tph pa cnt")?;
+            let pa_items = ar.take::<u8>(pa_items_cap * INT4_BYTES, "tph pa items")?;
+            let pa_items2 = ar.take::<u8>(pa_items_cap * INT4_BYTES, "tph pa items2")?;
+            Some(TargetPhotonBuffers {
+                weights,
+                crs_kpool,
+                crs_vpool,
+                loc_kring,
+                loc_vring,
+                pt_crs,
+                pt_loc_pf,
+                done_g,
+                seg_pos0,
+                seg_end,
+                da_slot,
+                pa_cnt,
+                pa_items,
+                pa_items2,
+            })
+        } else {
+            None
+        };
+
         Ok(Activations {
             kpool,
             vpool,
@@ -694,6 +777,7 @@ impl<A: Alloc> Activations<A> {
             mh,
             my,
             mx_work,
+            tph,
         })
     }
 }
@@ -879,5 +963,27 @@ mod tests {
         let mut p = ArenaPlan::new(fp8.arena_bytes());
         let a = Activations::alloc(&mut p, &fp8).unwrap();
         assert_eq!((a.kpool, a.vpool, a.kring), (0, 2 * GIB, 4 * GIB));
+    }
+
+    #[test]
+    fn target_photon_lossless_cuts_1m_global_kv_pool() {
+        let base = MemConfig {
+            max_slots: 8,
+            num_pages: 1024,
+            ..MemConfig::default()
+        };
+        let tph = MemConfig {
+            tph: Some(TargetPhotonPlan {
+                n_comp: 3,
+                num_crs_pages: 1024usize.div_ceil(8) + 16,
+            }),
+            ..base
+        };
+        let saved = base.arena_bytes_capped(1_048_576) - tph.arena_bytes_capped(1_048_576);
+        // Saves ~10 GiB on 1,024 BF16 pages (32 GiB -> ~22 GiB net after local rings + weights)
+        assert!(
+            saved > 9 * GIB,
+            "expected >9 GiB savings on 1024 BF16 pages, got {saved}"
+        );
     }
 }
