@@ -16,14 +16,11 @@ use std::time::{Duration, Instant};
 use ink_backend::{TokenConstraint, masks_along};
 use ink_rt_api::{
     AcceptBufs, CallRows, DRAFTS, DevBuf, DevSeg, DeviceSampling, DraftConfig, Drafter, FEAT_ROW_BYTES, MAX_DRAFTS,
-    Runtime, RuntimeError, VerifyWidth,
+    MAX_VERIFY_ROWS, Runtime, RuntimeError, VerifyWidth,
 };
 use ink_sched::{SegResult, Stop};
 
 use crate::lookup::{LookupPolicy, NgramIndex};
-
-/// Base rows of a drafter-only verify segment: the anchor and the 7 drafter drafts.
-pub(crate) const VERIFY_ROWS: usize = DRAFTS + 1;
 
 fn spec_of(rt: &mut dyn Runtime) -> Result<&mut dyn ink_rt_api::SpecRuntime, RuntimeError> {
     rt.spec()
@@ -96,15 +93,22 @@ pub(crate) struct Speculation {
     /// Drafter positions per slot.
     ctx: usize,
     slots: usize,
-    /// Maximum lookup tokens appended after the drafter's 7 (`0` = off, up to `8`).
+    /// Draft tokens proposed by the drafter per session (`7` for `B=8`, `15` for `B=16`).
+    drafter_k: usize,
+    /// Base verify rows for a drafter-only segment (`drafter_k + 1`: `8` or `16`).
+    base_verify_rows: usize,
+    /// Maximum gated verify width for drafter-only rounds (defaults to `base_verify_rows`; `INK_VERIFY_MAX_ROWS`).
+    verify_max_rows: usize,
+    /// Maximum lookup tokens configured (`0` = off, up to `8`; enables anchor rescue and, when `drafter_k < 15`,
+    /// post-draft verbatim extension).
     lookup_len: usize,
     /// Minimum backward verbatim match length `m` required to trigger lookup.
     lookup_min: usize,
-    /// Draft stride `K` (`7` without lookup, `7 + lookup_len` with lookup).
+    /// Draft stride `K` (`(drafter_k + lookup_len).min(MAX_DRAFTS)`).
     draft_k: usize,
-    /// Maximum verify rows per session (`draft_k + 1`: `8` without lookup, up to `16` with lookup).
+    /// Maximum verify rows per session (`draft_k + 1`: `8` or up to `16`).
     max_verify_rows: usize,
-    /// Accept result stride `K + 2` (`9` without lookup, up to `17` with lookup).
+    /// Accept result stride `K + 2` (`9` or up to `17`).
     res_stride: usize,
     bufs: AcceptBufs,
     vids: DevBuf,
@@ -177,7 +181,21 @@ impl Speculation {
                 MAX_DRAFTS - DRAFTS
             )));
         }
-        let draft_k = DRAFTS + lookup_len;
+        let sp = spec_of(rt)?;
+        let drafter = sp.create_drafter(draft)?;
+        let drafter_k = drafter.draft_count();
+        if !(1..=MAX_DRAFTS).contains(&drafter_k) {
+            return Err(RuntimeError::request(format!(
+                "drafter draft_count {drafter_k} outside 1..={MAX_DRAFTS}"
+            )));
+        }
+        let base_verify_rows = drafter_k + 1;
+        let verify_max_rows = std::env::var("INK_VERIFY_MAX_ROWS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v >= 2)
+            .map_or(base_verify_rows, |v| v.min(base_verify_rows));
+        let draft_k = (drafter_k + lookup_len).min(MAX_DRAFTS);
         let max_verify_rows = draft_k + 1;
         let res_stride = draft_k + 2;
         if ctx < max_verify_rows {
@@ -185,15 +203,13 @@ impl Speculation {
                 "drafter positions {ctx} below one verify segment ({max_verify_rows})"
             )));
         }
-        let sp = spec_of(rt)?;
-        let drafter = sp.create_drafter(draft)?;
         let drafts_buf = if lookup_len > 0 {
             sp.alloc(draft_k * n * 4)?
         } else {
             drafter.drafts()
         };
         let prop_drafts_dev = if lookup_len > 0 && drafter.proposal().is_some() {
-            Some(sp.alloc(DRAFTS * n * 4)?)
+            Some(sp.alloc(drafter_k * n * 4)?)
         } else {
             None
         };
@@ -209,8 +225,8 @@ impl Speculation {
             cfeats: sp.alloc(t_max.max(max_verify_rows * n) * FEAT_ROW_BYTES)?,
         };
         let vids = sp.alloc(max_verify_rows * n * 4)?;
-        // Packed device buffer for coalesced widths [0..n] + drafts [n..n + 7*n] single-sync D2H.
-        let wdev = sp.alloc((1 + DRAFTS) * n * 4)?;
+        // Packed device buffer for coalesced widths [0..n] + drafts [n..n + drafter_k*n] single-sync D2H.
+        let wdev = sp.alloc((1 + drafter_k) * n * 4)?;
         let ramp = sp.alloc(t_max * 4)?;
         let meta = sp.alloc(3 * t_max * 4)?;
         let rows: Vec<i32> = (0..t_max).map(to_i32).collect::<Result<_, _>>()?;
@@ -226,6 +242,9 @@ impl Speculation {
             drafter,
             ctx,
             slots: n,
+            drafter_k,
+            base_verify_rows,
+            verify_max_rows,
             lookup_len,
             lookup_min,
             draft_k,
@@ -234,7 +253,7 @@ impl Speculation {
             bufs,
             vids,
             wdev,
-            widths: vec![VERIFY_ROWS as i32; n],
+            widths: vec![verify_max_rows as i32; n],
             call_rows: match draft.verify {
                 VerifyWidth::Gated(c) => c,
                 VerifyWidth::Full => CallRows::RAGGED,
@@ -253,9 +272,9 @@ impl Speculation {
             lookup: (0..n).map(|_| NgramIndex::new()).collect(),
             lookup_policy,
             prop_drafts_dev,
-            prop_drafts_host: vec![-1; n * DRAFTS],
+            prop_drafts_host: vec![-1; n * drafter_k],
             lookup_start: vec![usize::MAX; n],
-            drafts_host: vec![0; n * DRAFTS],
+            drafts_host: vec![0; n * drafter_k],
             all_drafts: vec![-1; n * draft_k],
             res: Vec::new(),
             packed: Vec::new(),
@@ -384,27 +403,32 @@ impl Speculation {
         let mut filled = false;
         let round_drafts;
         let round_k;
+        let drafter_k = self.drafter_k;
+        let base_verify_rows = self.base_verify_rows;
+        let post_lookup_cap = self.draft_k.saturating_sub(drafter_k);
         if self.lookup_len > 0 {
             // Single-sync coalesced D2H of both gated widths and drafter drafts.
-            sp.verify_widths_and_drafts(
+            sp.verify_widths_and_drafts_k(
                 self.drafter.conf(),
                 self.drafter.drafts(),
                 self.verify_tau_ln,
                 self.slots,
+                drafter_k,
+                self.verify_max_rows,
                 self.wdev,
                 &mut self.widths,
                 &mut self.drafts_host,
             )?;
-            let mut extra = [0i32; VERIFY_ROWS];
+            let mut extra = [0i32; MAX_VERIFY_ROWS];
             let mut anchor_prop = [-1i32; MAX_DRAFTS];
-            let mut prop = [-1i32; MAX_DRAFTS - DRAFTS];
+            let mut prop = [-1i32; MAX_DRAFTS];
             // Lazily touch all_drafts + H2D upload ONLY if at least one session triggers lookup (or trace is active).
             let fill_all = |all_drafts: &mut [i32], drafts_host: &[i32], draft_k: usize| {
                 all_drafts.fill(-1);
                 for g2 in segs {
                     let q2 = g2.slot;
-                    let ds2 = &drafts_host[q2 * DRAFTS..(q2 + 1) * DRAFTS];
-                    all_drafts[q2 * draft_k..q2 * draft_k + DRAFTS].copy_from_slice(ds2);
+                    let ds2 = &drafts_host[q2 * drafter_k..(q2 + 1) * drafter_k];
+                    all_drafts[q2 * draft_k..q2 * draft_k + drafter_k].copy_from_slice(ds2);
                 }
             };
             if self.trace.is_some() {
@@ -413,7 +437,7 @@ impl Speculation {
             }
             for g in segs {
                 let q = g.slot;
-                let ds = &self.drafts_host[q * DRAFTS..(q + 1) * DRAFTS];
+                let ds = &self.drafts_host[q * drafter_k..(q + 1) * drafter_k];
                 if g.pos0 + self.max_verify_rows > self.ctx {
                     continue;
                 }
@@ -426,7 +450,7 @@ impl Speculation {
                     if cnt_a > 0 && self.lookup_policy.anchor_triggers(back_a, dist_a) {
                         let use_cnt = cnt_a.min(self.lookup_policy.anchor_cap(back_a, self.lookup_min, self.draft_k));
                         let lcp = if ds.iter().all(|&d| d >= 0) {
-                            (0..DRAFTS.min(use_cnt))
+                            (0..drafter_k.min(use_cnt))
                                 .take_while(|&j| ds[j] == anchor_prop[j])
                                 .count()
                         } else {
@@ -441,17 +465,17 @@ impl Speculation {
                                 self.prop_drafts_host.fill(-1);
                                 for g2 in segs {
                                     let q2 = g2.slot;
-                                    let ds2 = &self.drafts_host[q2 * DRAFTS..(q2 + 1) * DRAFTS];
-                                    self.prop_drafts_host[q2 * DRAFTS..(q2 + 1) * DRAFTS].copy_from_slice(ds2);
+                                    let ds2 = &self.drafts_host[q2 * drafter_k..(q2 + 1) * drafter_k];
+                                    self.prop_drafts_host[q2 * drafter_k..(q2 + 1) * drafter_k].copy_from_slice(ds2);
                                 }
                             }
                             self.all_drafts[q * self.draft_k + lcp..q * self.draft_k + use_cnt]
                                 .copy_from_slice(&anchor_prop[lcp..use_cnt]);
-                            if use_cnt < DRAFTS {
-                                self.all_drafts[q * self.draft_k + use_cnt..q * self.draft_k + DRAFTS].fill(-1);
+                            if use_cnt < drafter_k {
+                                self.all_drafts[q * self.draft_k + use_cnt..q * self.draft_k + drafter_k].fill(-1);
                             }
-                            for j in lcp..DRAFTS {
-                                self.prop_drafts_host[q * DRAFTS + j] = -1;
+                            for j in lcp..drafter_k {
+                                self.prop_drafts_host[q * drafter_k + j] = -1;
                                 prop_overridden = true;
                             }
                             self.widths[q] = to_i32(1 + use_cnt)?;
@@ -463,20 +487,20 @@ impl Speculation {
                         }
                     }
                 }
-                // 2. Post-draft verbatim extension on full-width (confident) sessions.
-                if !applied_anchor && w == VERIFY_ROWS && ds.iter().all(|&d| d >= 0) {
+                // 2. Post-draft verbatim extension on full-width (confident) sessions when extra slots remain.
+                if !applied_anchor && post_lookup_cap > 0 && w == base_verify_rows && ds.iter().all(|&d| d >= 0) {
                     extra[0] = self.anchor[q];
-                    extra[1..VERIFY_ROWS].copy_from_slice(ds);
-                    let (cnt, back) = self.lookup[q].propose(&extra, &mut prop[..self.lookup_len]);
+                    extra[1..base_verify_rows].copy_from_slice(ds);
+                    let (cnt, back) = self.lookup[q].propose(&extra[..base_verify_rows], &mut prop[..post_lookup_cap]);
                     if back >= self.lookup_min && cnt > 0 {
                         if !filled {
                             fill_all(&mut self.all_drafts, &self.drafts_host, self.draft_k);
                             filled = true;
                         }
-                        self.all_drafts[q * self.draft_k + DRAFTS..q * self.draft_k + DRAFTS + cnt]
+                        self.all_drafts[q * self.draft_k + drafter_k..q * self.draft_k + drafter_k + cnt]
                             .copy_from_slice(&prop[..cnt]);
-                        self.widths[q] = to_i32(VERIFY_ROWS + cnt)?;
-                        self.lookup_start[q] = DRAFTS;
+                        self.widths[q] = to_i32(base_verify_rows + cnt)?;
+                        self.lookup_start[q] = drafter_k;
                         t.lookup_triggers += 1;
                         self.lookup_triggers_total += 1;
                         any_lookup = true;
@@ -492,14 +516,22 @@ impl Speculation {
                 round_k = self.draft_k;
             } else {
                 round_drafts = self.drafter.drafts();
-                round_k = DRAFTS;
+                round_k = drafter_k;
             }
         } else {
             if let Some(conf) = self.drafter.conf() {
                 let wbuf = sub(self.wdev, 0, self.slots)?;
-                sp.verify_widths(conf, self.verify_tau_ln, self.slots, wbuf, &mut self.widths)?;
+                sp.verify_widths_k(
+                    conf,
+                    self.verify_tau_ln,
+                    self.slots,
+                    drafter_k,
+                    self.verify_max_rows,
+                    wbuf,
+                    &mut self.widths,
+                )?;
             } else {
-                self.widths.fill(VERIFY_ROWS as i32);
+                self.widths.fill(self.verify_max_rows as i32);
             }
             round_drafts = self.bufs.drafts;
             round_k = self.draft_k;
@@ -514,7 +546,7 @@ impl Speculation {
         let max_rows = if any_lookup || self.trace.is_some() {
             self.max_verify_rows
         } else {
-            VERIFY_ROWS
+            base_verify_rows
         };
         let width = |q: usize| -> Result<usize, RuntimeError> {
             usize::try_from(self.widths[q])
@@ -632,7 +664,7 @@ impl Speculation {
                         .prop_drafts_dev
                         .expect("prop_drafts_dev allocated when lookup_len > 0 and drafter has proposal");
                 }
-                sp.spec_accept_leviathan(&round_bufs, &prop, round_k, &params, &mut self.res)?;
+                sp.spec_accept_leviathan_k(&round_bufs, &prop, round_k, self.drafter_k, &params, &mut self.res)?;
             } else {
                 sp.spec_accept_sampled(&round_bufs, round_k, &params, &mut self.res)?;
             }

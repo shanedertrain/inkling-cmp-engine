@@ -265,6 +265,8 @@ struct Spec {
     n: usize,
     /// Drafter positions per session.
     ctx: usize,
+    drafter_k: usize,
+    base_verify_rows: usize,
     lookup_len: usize,
     lookup_min: usize,
     draft_k: usize,
@@ -335,8 +337,14 @@ impl Spec {
         lookup_min: usize,
         trace: Option<BufWriter<File>>,
     ) -> Result<Self> {
+        let drafter_k = drafter.draft_count();
+        ensure!(
+            (1..=MAX_DRAFTS).contains(&drafter_k),
+            "drafter draft_count {drafter_k} outside 1..={MAX_DRAFTS}"
+        );
         ensure!(DRAFTS + lookup_len <= MAX_DRAFTS, "lookup {lookup_len} exceeds max");
-        let draft_k = DRAFTS + lookup_len;
+        let base_verify_rows = drafter_k + 1;
+        let draft_k = (drafter_k + lookup_len).min(MAX_DRAFTS);
         let max_verify_rows = draft_k + 1;
         let res_stride = draft_k + 2;
         let drafts_buf = if lookup_len > 0 {
@@ -345,7 +353,7 @@ impl Spec {
             drafter.drafts()
         };
         let prop_drafts_dev = if lookup_len > 0 && drafter.proposal().is_some() {
-            Some(i32s(rt, DRAFTS * n)?)
+            Some(i32s(rt, drafter_k * n)?)
         } else {
             None
         };
@@ -370,6 +378,8 @@ impl Spec {
         Ok(Self {
             n,
             ctx,
+            drafter_k,
+            base_verify_rows,
             lookup_len,
             lookup_min,
             draft_k,
@@ -385,15 +395,15 @@ impl Spec {
             rounds_done: 0,
             tau: None,
             wdev,
-            w: vec![8; n],
+            w: vec![id(base_verify_rows); n],
             call_rows: CallRows::RAGGED,
             anchor_host: vec![0; n],
             lookup: (0..n).map(|_| NgramIndex::new()).collect(),
             lookup_policy: LookupPolicy::for_drafter(false),
             prop_drafts_dev,
-            prop_drafts_host: vec![-1; n * DRAFTS],
+            prop_drafts_host: vec![-1; n * drafter_k],
             lookup_start: vec![usize::MAX; n],
-            drafts_host: vec![0; n * DRAFTS],
+            drafts_host: vec![0; n * drafter_k],
             all_drafts: vec![-1; n * draft_k],
             lookup_triggers: 0,
             lookup_accepted: 0,
@@ -417,7 +427,7 @@ impl Spec {
             },
             Call::DraftSessions(sessions, drafts) => Op::DraftSessions {
                 sessions: sessions.into_iter().map(id).collect(),
-                drafts: device_i32s(rt, drafts, n * DRAFTS)?,
+                drafts: device_i32s(rt, drafts, n * self.drafter_k)?,
             },
         };
         log.op(&op)
@@ -584,23 +594,34 @@ impl Spec {
         self.log(rt, Call::DraftSessions(act.to_vec(), dr.drafts()))?;
         if let Some(tau) = self.tau {
             let conf = dr.conf().context("the gate needs the drafter probability")?;
-            spec_of(rt)?.verify_widths(conf, tau, self.n, self.wdev, &mut self.w)?;
+            spec_of(rt)?.verify_widths_k(
+                conf,
+                tau,
+                self.n,
+                self.drafter_k,
+                self.base_verify_rows,
+                self.wdev,
+                &mut self.w,
+            )?;
         } else {
-            self.w.fill(8);
+            self.w.fill(id(self.base_verify_rows));
         }
         let mut prop_overridden = false;
         self.lookup_start.fill(usize::MAX);
         if self.lookup_len > 0 {
+            let drafter_k = self.drafter_k;
+            let base_verify_rows = self.base_verify_rows;
+            let post_lookup_cap = self.draft_k.saturating_sub(drafter_k);
             spec_of(rt)?.download(dr.drafts(), &mut self.drafts_host)?;
             self.all_drafts.fill(-1);
             self.prop_drafts_host.fill(-1);
-            let mut extra = [0i32; DRAFTS + 1];
+            let mut extra = [0i32; MAX_DRAFTS + 1];
             let mut anchor_prop = [-1i32; MAX_DRAFTS];
-            let mut prop = [-1i32; MAX_DRAFTS - DRAFTS];
+            let mut prop = [-1i32; MAX_DRAFTS];
             for &q in act {
-                let ds = &self.drafts_host[q * DRAFTS..(q + 1) * DRAFTS];
-                self.all_drafts[q * self.draft_k..q * self.draft_k + DRAFTS].copy_from_slice(ds);
-                self.prop_drafts_host[q * DRAFTS..(q + 1) * DRAFTS].copy_from_slice(ds);
+                let ds = &self.drafts_host[q * drafter_k..(q + 1) * drafter_k];
+                self.all_drafts[q * self.draft_k..q * self.draft_k + drafter_k].copy_from_slice(ds);
+                self.prop_drafts_host[q * drafter_k..(q + 1) * drafter_k].copy_from_slice(ds);
                 let w = self.w[q] as usize;
                 let mut applied_anchor = false;
                 if self.lookup_policy.uses_anchor() {
@@ -609,7 +630,7 @@ impl Spec {
                     if cnt_a > 0 && self.lookup_policy.anchor_triggers(back_a, dist_a) {
                         let use_cnt = cnt_a.min(self.lookup_policy.anchor_cap(back_a, self.lookup_min, self.draft_k));
                         let lcp = if ds.iter().all(|&d| d >= 0) {
-                            (0..DRAFTS.min(use_cnt))
+                            (0..drafter_k.min(use_cnt))
                                 .take_while(|&j| ds[j] == anchor_prop[j])
                                 .count()
                         } else {
@@ -618,11 +639,11 @@ impl Spec {
                         if use_cnt > lcp {
                             self.all_drafts[q * self.draft_k + lcp..q * self.draft_k + use_cnt]
                                 .copy_from_slice(&anchor_prop[lcp..use_cnt]);
-                            if use_cnt < DRAFTS {
-                                self.all_drafts[q * self.draft_k + use_cnt..q * self.draft_k + DRAFTS].fill(-1);
+                            if use_cnt < drafter_k {
+                                self.all_drafts[q * self.draft_k + use_cnt..q * self.draft_k + drafter_k].fill(-1);
                             }
-                            for j in lcp..DRAFTS {
-                                self.prop_drafts_host[q * DRAFTS + j] = -1;
+                            for j in lcp..drafter_k {
+                                self.prop_drafts_host[q * drafter_k + j] = -1;
                                 prop_overridden = true;
                             }
                             self.w[q] = id(1 + use_cnt);
@@ -632,15 +653,15 @@ impl Spec {
                         }
                     }
                 }
-                if !applied_anchor && w == DRAFTS + 1 && ds.iter().all(|&d| d >= 0) {
+                if !applied_anchor && post_lookup_cap > 0 && w == base_verify_rows && ds.iter().all(|&d| d >= 0) {
                     extra[0] = self.anchor_host[q];
-                    extra[1..DRAFTS + 1].copy_from_slice(ds);
-                    let (cnt, back) = self.lookup[q].propose(&extra, &mut prop[..self.lookup_len]);
+                    extra[1..base_verify_rows].copy_from_slice(ds);
+                    let (cnt, back) = self.lookup[q].propose(&extra[..base_verify_rows], &mut prop[..post_lookup_cap]);
                     if back >= self.lookup_min && cnt > 0 {
-                        self.all_drafts[q * self.draft_k + DRAFTS..q * self.draft_k + DRAFTS + cnt]
+                        self.all_drafts[q * self.draft_k + drafter_k..q * self.draft_k + drafter_k + cnt]
                             .copy_from_slice(&prop[..cnt]);
-                        self.w[q] = id(DRAFTS + 1 + cnt);
-                        self.lookup_start[q] = DRAFTS;
+                        self.w[q] = id(base_verify_rows + cnt);
+                        self.lookup_start[q] = drafter_k;
                         self.lookup_triggers += 1;
                     }
                 }
@@ -701,7 +722,7 @@ impl Spec {
                         .prop_drafts_dev
                         .expect("prop_drafts_dev allocated when lookup_len > 0 and drafter has proposal");
                 }
-                sp.spec_accept_leviathan(&self.bufs, &prop, self.draft_k, &par, &mut res)?;
+                sp.spec_accept_leviathan_k(&self.bufs, &prop, self.draft_k, self.drafter_k, &par, &mut res)?;
             } else {
                 sp.spec_accept_sampled(&self.bufs, self.draft_k, &par, &mut res)?;
             }
@@ -1801,7 +1822,7 @@ fn main() -> Result<()> {
         bail!("--conf-trace (survivors per round) is not ported");
     }
     let gate = match cli.gate.as_str() {
-        "on" => cli.dflash2.is_none(),
+        "on" => cli.dflash2.is_none() || cli.tau.is_some(),
         "off" => false,
         g => bail!("--gate on|off, got {g}"),
     };
@@ -1815,7 +1836,8 @@ fn main() -> Result<()> {
         .iter()
         .filter(|c| c.group == "greedy" && (keep.is_empty() || keep.contains(c.id.as_str())))
         .collect();
-    let mut rt = cli.engine.open(pages, MAX_CHUNK)?;
+    let max_session_tokens = dctx.max(262_144);
+    let mut rt = cli.engine.open_with_ctx(pages, MAX_CHUNK, max_session_tokens)?;
     let source = rt.identity();
     let mode = match cli.mode {
         Mode::Greedy => "greedy",

@@ -380,8 +380,17 @@ fn session_cap_above_max_model_len_is_refused_at_startup() {
 /// file or checkpoint exists).
 #[test]
 fn draft_ctx_over_the_compiled_limit_is_refused_at_startup() {
+    let tmp_glob = std::env::temp_dir().join(format!("ink-server-df2-glob-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_glob).unwrap();
+    std::fs::write(
+        tmp_glob.join("config.json"),
+        r#"{"layer_types":["sliding_attention","full_attention","sliding_attention","full_attention","sliding_attention"]}"#,
+    )
+    .unwrap();
+    let glob_str = tmp_glob.to_string_lossy().into_owned();
     for args in [
-        ["--draft-dflash2", "/nonexistent-df2", "--draft-ctx", "262201"],
+        ["--draft-dflash2", "/nonexistent-df2", "--draft-ctx", "1048577"],
+        ["--draft-dflash2", glob_str.as_str(), "--draft-ctx", "262201"],
         ["--draft-fold", "/nonexistent-fold.bin", "--draft-ctx", "270329"],
     ] {
         let out = Command::new(BIN)
@@ -394,4 +403,5 @@ fn draft_ctx_over_the_compiled_limit_is_refused_at_startup() {
         assert!(err.contains("--draft-ctx"), "{args:?}: {err}");
         assert!(err.contains("compiled limit"), "{args:?}: {err}");
     }
+    let _ = std::fs::remove_dir_all(&tmp_glob);
 }

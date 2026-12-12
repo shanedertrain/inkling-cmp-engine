@@ -781,7 +781,7 @@ impl RustPhoton {
         rt(dev.rope_table(&cos_sin_global, COS_SIN_POS, cfg.global_rope_theta))?;
         rt(pdev.coarse_rope_table(&cos_sin_coarse, max_coarse_chunks, chunk_size, cfg.global_rope_theta))?;
         let mask_raw = rt(embed.slice(MASK_TOKEN_ID * H..(MASK_TOKEN_ID + 1) * H))?;
-        rt(dev.rms_norm(&mask_raw, &embed_norm, &mask_emb, 1, false))?;
+        rt(dev.rms_norm(&mask_raw, &embed_norm, &mask_emb, 1, false, BLK))?;
         rt(st.synchronize())?;
 
         // Select cuBLASLt algorithms for all PHOTON GEMM shapes
@@ -996,7 +996,7 @@ impl RustPhoton {
             self.cfg.chunk_size,
         )?;
         self.gemm_bf16(H, H, cls, &pooled, &pw.pool_proj, &z_proj, nc)?;
-        dev.rms_norm(&z_proj, &pw.pool_norm_out_w, &z_out, nc, false)?;
+        dev.rms_norm(&z_proj, &pw.pool_norm_out_w, &z_out, nc, false, BLK)?;
 
         // Update `z_last_sess[s]` with the highest chunk g completed for each session in this batch
         let mut best_for_sess: Vec<Option<(usize, usize)>> = vec![None; self.sessions];
@@ -1187,7 +1187,7 @@ impl RustPhoton {
             let kv = s.kv_tmp.slice(0..rc * 2 * KVH * HD)?;
 
             self.gemm_bf16(H, 4 * H, cls, &f, &w.fc, &ch, rc)?;
-            dev.rms_norm(&ch, &w.hidden_norm, &cn, rc, false)?;
+            dev.rms_norm(&ch, &w.hidden_norm, &cn, rc, false, BLK)?;
 
             for (li, ly) in w.layers.iter().enumerate() {
                 let w_kv = ly.qkv_proj.slice(kv_off..kv_off + kv_elems)?;
@@ -1239,7 +1239,7 @@ impl RustPhoton {
             rows,
         )?;
         dev.qkv_norm_rope_blk(
-            &s.qkv, &ly.q_norm, &ly.k_norm, cos_sin, &s.pos, &s.sel, &s.q_blk, &s.k_blk, &s.v_blk, k,
+            &s.qkv, &ly.q_norm, &ly.k_norm, cos_sin, &s.pos, &s.sel, &s.q_blk, &s.k_blk, &s.v_blk, k, BLK,
         )?;
 
         match &s.kv[li] {
@@ -1259,6 +1259,7 @@ impl RustPhoton {
                     k,
                     self.sessions,
                     splits,
+                    BLK,
                 )?;
             }
             LayerKv::CoarsePlusLocal {
@@ -1358,8 +1359,8 @@ impl RustPhoton {
         pdev.converter_silu_res_norm(&s.conv_raw, &s.z_parent, &w.photon.conv_slot_norm, &s.u_prefix, k)?;
 
         // 2. 5-layer DFlash2 backbone (SWA-2048 on L0/L2/L4 + PHOTON Coarse+Local on L1/L3)
-        dev.embed_block(&w.embed, &w.embed_norm, &w.mask_emb, &s.anchor, &s.sel, &s.x, k)?;
-        dev.rms_norm(&s.x, &w.layers[0].in_norm, &s.h, rows, false)?;
+        dev.embed_block(&w.embed, &w.embed_norm, &w.mask_emb, &s.anchor, &s.sel, &s.x, k, BLK)?;
+        dev.rms_norm(&s.x, &w.layers[0].in_norm, &s.h, rows, false, BLK)?;
 
         let nlayers = w.layers.len();
         for (li, ly) in w.layers.iter().enumerate() {
@@ -1372,7 +1373,7 @@ impl RustPhoton {
                 &s.dyn_buf,
                 rows,
             )?;
-            dev.grouped_conv_in(&s.h, &s.dyn_buf, &ly.attn_conv_base, &s.h_c, k)?;
+            dev.grouped_conv_in(&s.h, &s.dyn_buf, &ly.attn_conv_base, &s.h_c, k, BLK)?;
             self.run_layer_attention(li, k)?;
             self.gemm_bf16(H, NH * HD, PlanClass::Decode, &s.attn_out, &ly.o_proj, &s.sub, rows)?;
             dev.grouped_conv_out_res_norm(
@@ -1385,6 +1386,7 @@ impl RustPhoton {
                 None,
                 k,
                 false,
+                BLK,
             )?;
 
             self.gemm_bf16(
@@ -1396,7 +1398,7 @@ impl RustPhoton {
                 &s.dyn_buf,
                 rows,
             )?;
-            dev.grouped_conv_in(&s.h, &s.dyn_buf, &ly.mlp_conv_base, &s.h_c, k)?;
+            dev.grouped_conv_in(&s.h, &s.dyn_buf, &ly.mlp_conv_base, &s.h_c, k, BLK)?;
             self.gemm_bf16(
                 2 * INTER,
                 H,
@@ -1420,6 +1422,7 @@ impl RustPhoton {
                     None,
                     k,
                     false,
+                    BLK,
                 )?;
             } else {
                 let f16_dst = w.head_i8.is_some().then_some(&s.pred_h_f16);
@@ -1433,6 +1436,7 @@ impl RustPhoton {
                     f16_dst,
                     k,
                     true,
+                    BLK,
                 )?;
             }
         }
@@ -1459,6 +1463,7 @@ impl RustPhoton {
             &s.cand_ids,
             &s.row_z,
             drows,
+            BLK,
         )?;
         self.gemm_f32(SEL_RANK, H, PlanClass::Decode, &s.pred_h, &w.sel_proj, &s.hp, drows)?;
         dev.selector_walk(
@@ -1481,6 +1486,7 @@ impl RustPhoton {
             self.conf_mode,
             k,
             self.sessions,
+            BLK,
         )?;
 
         if let Some(dir) = dump_dir {

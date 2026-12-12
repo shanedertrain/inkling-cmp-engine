@@ -22,9 +22,9 @@ use std::rc::Rc;
 use ink_cuda::{AlgoPins, Arena, Bf16, Context, CudaError, DevBuf, Dtype, GemmShape, Graph, LtGemm, PlanClass, Stream};
 use ink_kernels::{F16, KernelId, Kernels};
 use ink_model::dflash2::{
-    self as m, ATTN_SMEM, ATTN_SPLITS, BLK, CONV_PROJ_N, COS_SIN_POS, DFlash2Checkpoints, DFlash2Config, DRAFTS,
-    GLOBAL_ATTN_SMEM, GLOBAL_ATTN_SPLITS, GLOBAL_KPT, GLOBAL_PAGE, H, HD, HEAD_N, INTER, KVH, LayerType, MASK_TOKEN_ID,
-    NH, NLAYERS, RING, SEL_RANK, TOP_K, TOPK_CHUNKS, VOCAB_PAD,
+    self as m, ATTN_SMEM, ATTN_SPLITS, BLK, BLK16, CONV_PROJ_N, DFlash2Checkpoints, DFlash2Config, GLOBAL_ATTN_SMEM,
+    GLOBAL_ATTN_SPLITS, GLOBAL_KPT, GLOBAL_PAGE, H, HD, HEAD_N, INTER, KVH, LayerType, MASK_TOKEN_ID, NH, NLAYERS,
+    RING, SEL_RANK, TOP_K, TOPK_CHUNKS, VOCAB_PAD,
 };
 use ink_rt_api::{DevBuf as ApiBuf, DraftConfig, Drafter, FEAT_ROW_BYTES, ProposalBufs, RuntimeError, VerifyWidth};
 
@@ -153,7 +153,11 @@ fn shape(n: usize, k: usize, output: Dtype, class: PlanClass) -> GemmShape {
     }
 }
 
-fn df2_shapes() -> Vec<(GemmShape, u32)> {
+fn df2_shapes(blk: usize) -> Vec<(GemmShape, u32)> {
+    let blk_m = (blk * 4) as u32;
+    let draft_m = ((blk - 1) * 4) as u32;
+    // For B=16, head_gemm_i8 covers k=1..4 (drows<=60) while BF16 cuBLASLt handles k>=5 (drows=75..240).
+    let head_m = if blk == BLK16 { 120 } else { draft_m };
     vec![
         // Commit GEMMs (both decode-size and prefill-chunk-size)
         (shape(H, 4 * H, Dtype::Bf16, PlanClass::Decode), 32),
@@ -163,20 +167,21 @@ fn df2_shapes() -> Vec<(GemmShape, u32)> {
             shape(2 * KVH * HD, H, Dtype::Bf16, PlanClass::Mixed),
             COMMIT_CHUNK as u32,
         ),
-        // Draft block GEMMs (M = 8 * k, tuned around k = 4 -> M = 32)
-        (shape(CONV_PROJ_N, H, Dtype::Bf16, PlanClass::Decode), 32),
-        (shape((NH + 2 * KVH) * HD, H, Dtype::Bf16, PlanClass::Decode), 32),
-        (shape(H, NH * HD, Dtype::Bf16, PlanClass::Decode), 32),
-        (shape(2 * INTER, H, Dtype::Bf16, PlanClass::Decode), 32),
-        (shape(H, INTER, Dtype::Bf16, PlanClass::Decode), 32),
-        // Selector projection + BF16 LM head fallback (M = 7 * k, tuned around k = 4 -> M = 28)
-        (shape(SEL_RANK, H, Dtype::F32, PlanClass::Decode), 28),
-        (shape(HEAD_N, H, Dtype::F32, PlanClass::Decode), 28),
+        // Draft block GEMMs (M = blk * k, tuned around k = 4)
+        (shape(CONV_PROJ_N, H, Dtype::Bf16, PlanClass::Decode), blk_m),
+        (shape((NH + 2 * KVH) * HD, H, Dtype::Bf16, PlanClass::Decode), blk_m),
+        (shape(H, NH * HD, Dtype::Bf16, PlanClass::Decode), blk_m),
+        (shape(2 * INTER, H, Dtype::Bf16, PlanClass::Decode), blk_m),
+        (shape(H, INTER, Dtype::Bf16, PlanClass::Decode), blk_m),
+        // Selector projection + BF16 LM head fallback (M = (blk - 1) * k)
+        (shape(SEL_RANK, H, Dtype::F32, PlanClass::Decode), draft_m),
+        (shape(HEAD_N, H, Dtype::F32, PlanClass::Decode), head_m),
     ]
 }
 
-fn part_slots_for(sessions: usize, has_global: bool) -> usize {
-    let base = sessions * ATTN_SPLITS;
+fn part_slots_for(sessions: usize, has_global: bool, blk: usize) -> usize {
+    let q_halves = blk / BLK;
+    let base = sessions * ATTN_SPLITS * q_halves;
     if has_global {
         base.max(GLOBAL_ATTN_SPLITS).max(sessions * 8)
     } else {
@@ -187,10 +192,13 @@ fn part_slots_for(sessions: usize, has_global: bool) -> usize {
 fn arena_bytes(
     sessions: usize,
     num_pages: usize,
+    cos_sin_pos: usize,
     cfg: &DFlash2Config,
     shared_target: bool,
     use_i8_head: bool,
 ) -> usize {
+    let blk = cfg.block_size();
+    let drafts = cfg.drafts();
     let w_layers = NLAYERS
         * ((2 * H
             + 4 * H
@@ -205,7 +213,7 @@ fn arena_bytes(
             * 2);
     let cos_sin_tables = 1 + usize::from(cfg.has_global());
     let w_other =
-        (H * 4 * H + 2 * H + SEL_RANK * H + 2 * VOCAB_PAD * SEL_RANK + H + cos_sin_tables * COS_SIN_POS * HD) * 2;
+        (H * 4 * H + 2 * H + SEL_RANK * H + 2 * VOCAB_PAD * SEL_RANK + H + cos_sin_tables * cos_sin_pos * HD) * 2;
     let w_target = if shared_target {
         0
     } else {
@@ -217,21 +225,22 @@ fn arena_bytes(
         cfg.global_count() * (2 * num_pages * KVH * GLOBAL_PAGE * HD + 2 * num_pages * KVH * GLOBAL_PAGE * 4);
     let pt_bytes = sessions * GLOBAL_KPT * 4;
     let commit_s = (COMMIT_CHUNK * (2 * H + 2 * KVH * HD)) * 2;
-    let rows = sessions * BLK;
-    let drows = sessions * DRAFTS;
-    let part_slots = part_slots_for(sessions, cfg.has_global());
+    let rows = sessions * blk;
+    let drows = sessions * drafts;
+    let part_slots = part_slots_for(sessions, cfg.has_global(), blk);
     let blk_s = rows * (4 * H + CONV_PROJ_N + (NH + 2 * KVH) * HD + (NH + 2 * KVH) * HD + NH * HD + 3 * INTER) * 2
         + part_slots * KVH * 32 * (2 + HD) * 4
         + drows * H * 4
-        + drows * (HEAD_N + SEL_RANK + TOPK_CHUNKS + 1 + 2 * TOPK_CHUNKS * TOP_K + 2 * TOP_K) * 4
-        + sessions * (3 + DRAFTS) * 4;
+        + drows * (HEAD_N + SEL_RANK + 2 * TOPK_CHUNKS + 2 + 2 * TOPK_CHUNKS * TOP_K + 2 * TOP_K) * 4
+        + sessions * (7 + 2 * drafts + 2 * drafts * TOP_K) * 4;
     // Generous alignment slack (64 MiB)
     w_layers + w_other + w_target + w_head_i8 + kv_swa + kv_global + pt_bytes + commit_s + blk_s + (64 << 20)
 }
 
 /// Split-KV partitions for `k` active sessions on SWA-2048 layers (targets >= 192 CTAs across 96 SMs).
-fn splits_for(k: usize) -> usize {
-    (256 / (k * KVH)).clamp(4, ATTN_SPLITS)
+fn splits_for(k: usize, blk: usize) -> usize {
+    let q_halves = blk / BLK;
+    (256 / (k * KVH * q_halves)).clamp(4, ATTN_SPLITS)
 }
 
 /// Split-KV partitions for `k` active sessions on global E4M3 layers (Design A: 2 warps/CTA, targets 4 CTAs/SM).
@@ -324,18 +333,22 @@ impl RustDFlash2 {
             .as_deref()
             .ok_or_else(|| RuntimeError::request("RustDFlash2 requires DraftConfig::dflash2_dir"))?;
         let cfg = rt(DFlash2Config::load(dflash_dir))?;
+        let blk = cfg.block_size();
+        let drafts = cfg.drafts();
         let sessions = config.sessions as usize;
         let max_ctx = config.max_ctx as usize;
         if sessions == 0 || max_ctx == 0 {
             return Err(RuntimeError::request("dflash2: sessions and max_ctx must be > 0"));
         }
-        if max_ctx + BLK > COS_SIN_POS {
+        let max_compiled = cfg.max_compiled_ctx();
+        if max_ctx > max_compiled {
             return Err(RuntimeError::request(format!(
-                "dflash2: max_ctx {max_ctx} + {BLK} exceeds RoPE table {COS_SIN_POS}"
+                "dflash2: max_ctx {max_ctx} exceeds compiled limit {max_compiled}"
             )));
         }
+        let cos_sin_pos = cfg.cos_sin_pos_for(max_ctx);
         let pages_per_sess = max_ctx.div_ceil(GLOBAL_PAGE);
-        if pages_per_sess > GLOBAL_KPT {
+        if cfg.has_global() && pages_per_sess > GLOBAL_KPT {
             return Err(RuntimeError::request(format!(
                 "dflash2: max_ctx {max_ctx} needs {pages_per_sess} global pages (> {GLOBAL_KPT})"
             )));
@@ -349,8 +362,12 @@ impl RustDFlash2 {
             0
         };
         let k = rt(Kernels::load(&ctx))?;
-        rt(k.function(KernelId::Df2SwaAttnSplitKernel)
-            .set_max_dynamic_smem(ATTN_SMEM as u32))?;
+        let swa_split_id = if blk == BLK16 {
+            KernelId::Df2SwaAttnSplitB16Kernel
+        } else {
+            KernelId::Df2SwaAttnSplitKernel
+        };
+        rt(k.function(swa_split_id).set_max_dynamic_smem(ATTN_SMEM as u32))?;
         if cfg.has_global() {
             rt(k.function(KernelId::Df2GlobalAttnE4m3SplitKernel)
                 .set_max_dynamic_smem(GLOBAL_ATTN_SMEM as u32))?;
@@ -361,7 +378,7 @@ impl RustDFlash2 {
 
         let is_shared = shared_target.is_some();
         let use_i8_head = !std::env::var("INK_DF2_BF16_HEAD").is_ok_and(|v| v != "0");
-        let total = arena_bytes(sessions, num_pages, &cfg, is_shared, use_i8_head);
+        let total = arena_bytes(sessions, num_pages, cos_sin_pos, &cfg, is_shared, use_i8_head);
         let mut arena = rt(Arena::new(&ctx, &st, total))?;
 
         let ck = rt(DFlash2Checkpoints::open(dflash_dir, Some(config.model_dir.as_path())))?;
@@ -481,9 +498,9 @@ impl RustDFlash2 {
         };
 
         let mask_emb = rt(arena.take::<Bf16>(H, "df2 mask_emb"))?;
-        let cos_sin = rt(arena.take::<Bf16>(COS_SIN_POS * HD, "df2 cos_sin"))?;
+        let cos_sin = rt(arena.take::<Bf16>(cos_sin_pos * HD, "df2 cos_sin"))?;
         let cos_sin_global = if cfg.has_global() {
-            Some(rt(arena.take::<Bf16>(COS_SIN_POS * HD, "df2 cos_sin_global"))?)
+            Some(rt(arena.take::<Bf16>(cos_sin_pos * HD, "df2 cos_sin_global"))?)
         } else {
             None
         };
@@ -525,9 +542,9 @@ impl RustDFlash2 {
         } else {
             rt(st.memset_zero(&pt_glob))?;
         }
-        let rows = sessions * BLK;
-        let drows = sessions * DRAFTS;
-        let part_slots = part_slots_for(sessions, cfg.has_global());
+        let rows = sessions * blk;
+        let drows = sessions * drafts;
+        let part_slots = part_slots_for(sessions, cfg.has_global(), blk);
         let s = State {
             kv,
             pt_glob,
@@ -566,10 +583,10 @@ impl RustDFlash2 {
             samp_temp: rt(arena.take::<f32>(sessions, "df2 samp_temp"))?,
             samp_top_p: rt(arena.take::<f32>(sessions, "df2 samp_top_p"))?,
             samp_seed: rt(arena.take::<u64>(sessions, "df2 samp_seed"))?,
-            drafts: rt(arena.take::<i32>(sessions * DRAFTS, "df2 drafts"))?,
-            prop_ids: rt(arena.take::<i32>(sessions * DRAFTS * TOP_K, "df2 prop_ids"))?,
-            prop_w: rt(arena.take::<u32>(sessions * DRAFTS * TOP_K, "df2 prop_w"))?,
-            conf: rt(arena.take::<f32>(sessions * DRAFTS, "df2 conf"))?,
+            drafts: rt(arena.take::<i32>(sessions * drafts, "df2 drafts"))?,
+            prop_ids: rt(arena.take::<i32>(sessions * drafts * TOP_K, "df2 prop_ids"))?,
+            prop_w: rt(arena.take::<u32>(sessions * drafts * TOP_K, "df2 prop_w"))?,
+            conf: rt(arena.take::<f32>(sessions * drafts, "df2 conf"))?,
         };
         rt(st.memset_zero(&s.anchor))?;
         rt(st.memset_zero(&s.pos))?;
@@ -583,18 +600,18 @@ impl RustDFlash2 {
         rt(st.memset_zero(&s.conf))?;
 
         // Precompute RoPE tables and normalized mask embedding
-        rt(dev.rope_table(&cos_sin, COS_SIN_POS, cfg.rope_theta))?;
+        rt(dev.rope_table(&cos_sin, cos_sin_pos, cfg.rope_theta))?;
         if let Some(ref csg) = cos_sin_global {
-            rt(dev.rope_table(csg, COS_SIN_POS, cfg.global_rope_theta))?;
+            rt(dev.rope_table(csg, cos_sin_pos, cfg.global_rope_theta))?;
         }
         let mask_raw = rt(embed.slice(MASK_TOKEN_ID * H..(MASK_TOKEN_ID + 1) * H))?;
-        rt(dev.rms_norm(&mask_raw, &embed_norm, &mask_emb, 1, false))?;
+        rt(dev.rms_norm(&mask_raw, &embed_norm, &mask_emb, 1, false, blk))?;
         rt(st.synchronize())?;
 
         // Select cuBLASLt algorithms for all DFlash2 GEMM shapes (workspace-free, split-K=1)
         let mut selector = rt(LtGemm::new(&st, AlgoPins::new(0)))?;
         let mut pins = AlgoPins::new(ctx.startup().cublaslt_version);
-        for (sh, m) in df2_shapes() {
+        for (sh, m) in df2_shapes(blk) {
             let sel_pin = rt(selector.select(sh, m))?;
             rt(pins.insert(sh, sel_pin.pin))?;
         }
@@ -632,7 +649,7 @@ impl RustDFlash2 {
             weights: prop_w_api,
         });
         eprintln!(
-            "[dflash2] arena used {:.2} GiB (sessions {sessions}, max_ctx {max_ctx}, global_pages {num_pages}, layers {} swa + {} global, shared_target {is_shared}, head {})",
+            "[dflash2] arena used {:.2} GiB (block_size {blk}, sessions {sessions}, max_ctx {max_ctx}, rope_pos {cos_sin_pos}, global_pages {num_pages}, layers {} swa + {} global, shared_target {is_shared}, head {})",
             arena.plan().used() as f64 / 1_073_741_824.0,
             cfg.swa_count(),
             cfg.global_count(),
@@ -812,7 +829,7 @@ impl RustDFlash2 {
             let kv = s.kv_tmp.slice(0..rc * 2 * KVH * HD)?;
 
             self.gemm_bf16(H, 4 * H, cls, &f, &w.fc, &ch, rc)?;
-            dev.rms_norm(&ch, &w.hidden_norm, &cn, rc, false)?;
+            dev.rms_norm(&ch, &w.hidden_norm, &cn, rc, false, self.cfg.block_size())?;
 
             let kv_off = NH * HD * H;
             let kv_elems = 2 * KVH * HD * H;
@@ -858,9 +875,11 @@ impl RustDFlash2 {
         const GLOB_MARKS: [&str; NLAYERS] = ["l0_global", "l1_global", "l2_global", "l3_global", "l4_global"];
         let dev = self.dev();
         let (w, s) = (&self.w, &self.s);
-        let rows = k * BLK;
-        let drows = k * DRAFTS;
-        let splits = splits_for(k);
+        let blk = self.cfg.block_size();
+        let drafts = self.cfg.drafts();
+        let rows = k * blk;
+        let drows = k * drafts;
+        let splits = splits_for(k, blk);
         let g_splits = global_splits_for(k, self.sm_count, self.part_slots);
         let mut evs: Vec<(&'static str, ink_cuda::Event)> = Vec::new();
         let mut mark = |name: &'static str| -> Result<(), CudaError> {
@@ -873,9 +892,9 @@ impl RustDFlash2 {
         };
         mark("start")?;
 
-        // 1. Block embeddings [k, 8, H] and layer-0 input RMSNorm
-        dev.embed_block(&w.embed, &w.embed_norm, &w.mask_emb, &s.anchor, &s.sel, &s.x, k)?;
-        dev.rms_norm(&s.x, &w.layers[0].in_norm, &s.h, rows, false)?;
+        // 1. Block embeddings [k, blk, H] and layer-0 input RMSNorm
+        dev.embed_block(&w.embed, &w.embed_norm, &w.mask_emb, &s.anchor, &s.sel, &s.x, k, blk)?;
+        dev.rms_norm(&s.x, &w.layers[0].in_norm, &s.h, rows, false, blk)?;
         mark("embed")?;
 
         // 2. Five Qwen3-DFlash2 decoder layers (hybrid SWA-2048 BF16 ring + optional Global E4M3)
@@ -891,7 +910,7 @@ impl RustDFlash2 {
                 &s.dyn_buf,
                 rows,
             )?;
-            dev.grouped_conv_in(&s.h, &s.dyn_buf, &ly.attn_conv_base, &s.h_c, k)?;
+            dev.grouped_conv_in(&s.h, &s.dyn_buf, &ly.attn_conv_base, &s.h_c, k, blk)?;
             if li == 0 {
                 mark("l0_aconv")?;
             }
@@ -915,7 +934,7 @@ impl RustDFlash2 {
                 &w.cos_sin
             };
             dev.qkv_norm_rope_blk(
-                &s.qkv, &ly.q_norm, &ly.k_norm, cos_sin, &s.pos, &s.sel, &s.q_blk, &s.k_blk, &s.v_blk, k,
+                &s.qkv, &ly.q_norm, &ly.k_norm, cos_sin, &s.pos, &s.sel, &s.q_blk, &s.k_blk, &s.v_blk, k, blk,
             )?;
             if li == 0 {
                 mark("l0_rope")?;
@@ -940,6 +959,7 @@ impl RustDFlash2 {
                         k,
                         self.sessions,
                         splits,
+                        blk,
                     )?;
                 }
                 LayerKv::GlobalE4m3 {
@@ -997,6 +1017,7 @@ impl RustDFlash2 {
                 None,
                 k,
                 false,
+                blk,
             )?;
             if li == 0 {
                 mark("l0_aout")?;
@@ -1012,7 +1033,7 @@ impl RustDFlash2 {
                 &s.dyn_buf,
                 rows,
             )?;
-            dev.grouped_conv_in(&s.h, &s.dyn_buf, &ly.mlp_conv_base, &s.h_c, k)?;
+            dev.grouped_conv_in(&s.h, &s.dyn_buf, &ly.mlp_conv_base, &s.h_c, k, blk)?;
             if li == 0 {
                 mark("l0_mconv")?;
             }
@@ -1036,7 +1057,7 @@ impl RustDFlash2 {
                 mark("l0_down")?;
             }
 
-            // Fused MLP conv finish + residual + next layer's input_layernorm (or final norm on rows 1..7)
+            // Fused MLP conv finish + residual + next layer's input_layernorm (or final norm on rows 1..blk)
             if li + 1 < NLAYERS {
                 dev.grouped_conv_out_res_norm(
                     &s.sub,
@@ -1048,6 +1069,7 @@ impl RustDFlash2 {
                     None,
                     k,
                     false,
+                    blk,
                 )?;
             } else {
                 let f16_dst = w.head_i8.is_some().then_some(&s.pred_h_f16);
@@ -1061,6 +1083,7 @@ impl RustDFlash2 {
                     f16_dst,
                     k,
                     true,
+                    blk,
                 )?;
             }
             if li == 0 {
@@ -1092,6 +1115,7 @@ impl RustDFlash2 {
             &s.cand_ids,
             &s.row_z,
             drows,
+            blk,
         )?;
         mark("topk16")?;
         self.gemm_f32(SEL_RANK, H, PlanClass::Decode, &s.pred_h, &w.sel_proj, &s.hp, drows)?;
@@ -1116,6 +1140,7 @@ impl RustDFlash2 {
             self.conf_mode,
             k,
             self.sessions,
+            blk,
         )?;
         mark("sel_walk")?;
         if let Some(dir) = dump_dir {
@@ -1127,8 +1152,8 @@ impl RustDFlash2 {
             let mut c_host = vec![0u8; drows * TOP_K * 4];
             self.st.dtoh(&mut c_host, &c_sl.cast::<u8>()?)?;
             let _ = fs::write(dir.join("cand_ids.bin"), &c_host);
-            let d_sl = s.drafts.slice(0..self.sessions * DRAFTS)?;
-            let mut d_host = vec![0u8; self.sessions * DRAFTS * 4];
+            let d_sl = s.drafts.slice(0..self.sessions * drafts)?;
+            let mut d_host = vec![0u8; self.sessions * drafts * 4];
             self.st.dtoh(&mut d_host, &d_sl.cast::<u8>()?)?;
             let _ = fs::write(dir.join("drafts.bin"), &d_host);
         }
@@ -1256,6 +1281,10 @@ impl Drafter for RustDFlash2 {
         self.drafts_api
     }
 
+    fn draft_count(&self) -> usize {
+        self.cfg.drafts()
+    }
+
     fn conf(&self) -> Option<ApiBuf> {
         self.conf_api
     }
@@ -1321,20 +1350,28 @@ mod tests {
 
     #[test]
     fn global_splits_scale_with_sm_count_within_part_slots() {
-        let slots8 = part_slots_for(8, true);
+        let slots8 = part_slots_for(8, true, BLK);
         assert_eq!(slots8, 128);
         assert_eq!(global_splits_for(1, 74, slots8), 74);
         assert_eq!(global_splits_for(1, 112, slots8), 112);
         assert_eq!(global_splits_for(1, 128, slots8), 128);
         for &sm in &[70usize, 74, 106, 112, 124, 128, 256] {
             for sessions in [1usize, 2, 4, 8] {
-                let ps = part_slots_for(sessions, true);
+                let ps = part_slots_for(sessions, true, BLK);
                 for k in 1..=sessions {
                     let gs = global_splits_for(k, sm, ps);
                     assert_eq!(gs % 2, 0);
                     assert!(gs >= 8);
                     assert!(k * gs <= ps, "k={k} sm={sm} gs={gs} > ps={ps}");
                 }
+            }
+        }
+        // B=16 SWA split invariants up to 16 concurrent slots.
+        for sessions in [1usize, 4, 8, 16] {
+            let ps = part_slots_for(sessions, false, BLK16);
+            for k in 1..=sessions {
+                let sp = splits_for(k, BLK16);
+                assert!(k * 2 * sp <= ps, "b16 k={k} sp={sp} > ps={ps}");
             }
         }
     }

@@ -238,7 +238,14 @@ fn parse_max_model_len(s: &str) -> Result<u32, String> {
 /// `None` when no drafter is configured. The limit is the RoPE table minus the draft block, and (DFlash2) the
 /// global page-table row stride; the construction-time checks stay the single place that enforces it on the device.
 fn drafter_compiled_limit(cli: &Cli) -> Option<(&'static str, u32)> {
-    if cli.draft_dflash2.is_some() {
+    if let Some(dir) = cli.draft_dflash2.as_deref() {
+        if ink_model::photon::PhotonConfig::try_load(dir).ok().flatten().is_some() {
+            let rope = ink_model::dflash2::COS_SIN_POS.saturating_sub(ink_model::dflash2::BLK);
+            return Some(("PHOTON", rope as u32));
+        }
+        if let Ok(cfg) = ink_model::dflash2::DFlash2Config::load(dir) {
+            return Some(("DFlash2", cfg.max_compiled_ctx() as u32));
+        }
         let rope = ink_model::dflash2::COS_SIN_POS.saturating_sub(ink_model::dflash2::BLK);
         let pages = ink_model::dflash2::GLOBAL_KPT * ink_model::dflash2::GLOBAL_PAGE;
         Some(("DFlash2", rope.min(pages) as u32))
@@ -368,35 +375,44 @@ const DEFAULT_ENGINE_PREFILL_CHUNK: u32 = 3072;
 
 /// The scheduler configuration of the fake and engine back ends.
 fn sched_config(cli: &Cli) -> Config {
-    let mut cfg = Config::default();
+    let mut cfg = Config {
+        slots: cli.slots,
+        ..Config::default()
+    };
     if let Some(n) = cli.max_running {
         cfg.max_running = n;
     }
     if let Some(ms) = cli.stall_budget_ms {
         cfg.stall_budget_ms = ms;
     }
+    let verify_cap = (cli.slots * 16).max(64);
     if matches!(cli.backend, BackendKind::Engine) {
         let rows = cli.prefill_chunk.unwrap_or(DEFAULT_ENGINE_PREFILL_CHUNK);
         cfg.max_chunk = rows;
         cfg.max_prefill_rows = cfg.max_prefill_rows.max(rows);
-        cfg.t_max = cfg.t_max.max(rows + 64);
+        cfg.t_max = cfg.t_max.max(rows + verify_cap);
         cfg.cost_prefill_tok_ms = 0.140;
         cfg.cost_attn_ms_per_tok_kkey = 0.00195;
     } else if let Some(rows) = cli.prefill_chunk {
         cfg.max_chunk = rows;
         cfg.max_prefill_rows = cfg.max_prefill_rows.max(rows);
-        cfg.t_max = cfg.t_max.max(rows + 64);
+        cfg.t_max = cfg.t_max.max(rows + verify_cap);
     }
     // The session cap defaults to the configured model maximum clamped to the KV pool;
-    // --session-cap is the explicit lower override.
-    let pool = cli.kv_pool_tokens.unwrap_or(Config::default().pool_tokens);
+    // --session-cap is the explicit lower override. For `--backend engine`, size the scheduler's
+    // pool from `--kv-pages` unless `--kv-pool-tokens` explicitly sets a lower/custom bound.
+    let pool = cli.kv_pool_tokens.unwrap_or_else(|| {
+        if matches!(cli.backend, BackendKind::Engine) {
+            u64::from(cli.kv_pages) * ink_model::dflash2::GLOBAL_PAGE as u64
+        } else {
+            Config::default().pool_tokens
+        }
+    });
     cfg.session_cap_tokens = match cli.session_cap {
         Some(cap) => cap,
         None => u64::from(cli.max_model_len).min(pool),
     };
-    if let Some(n) = cli.kv_pool_tokens {
-        cfg.pool_tokens = n;
-    }
+    cfg.pool_tokens = pool;
     cfg.mask_ms_hard = cli.mask_ms_hard;
     cfg.mask_budget_min_masks = cli.mask_budget_min_masks;
     cfg.mask_ms_mean = cli.mask_ms_mean;
@@ -473,13 +489,15 @@ fn engine_backend(cli: &Cli) -> Result<(EngineBackend, Source)> {
     // The engine's memory plan grows with the effective session cap.
     let max_session_tokens = engine_max_session_tokens(cli, &sched_cfg);
     let max_chunk = cli.prefill_chunk.unwrap_or(DEFAULT_ENGINE_PREFILL_CHUNK);
+    let verify_cap = (cli.slots * 16).max(128);
     let config = EngineConfig {
         model_dir: cli.model_dir.clone(),
         gemm_algos,
         max_slots: cli.slots,
         num_pages: cli.kv_pages,
-        t_max: max_chunk + 128,
+        t_max: max_chunk.max(verify_cap) + verify_cap,
         max_chunk,
+        logit_rows_max: verify_cap,
         graphs: Graphs::On,
         graph_mem: cli.graph_mem_mib << 20,
         kv_fp8: cli.kv_fp8,
@@ -510,7 +528,7 @@ fn engine_backend(cli: &Cli) -> Result<(EngineBackend, Source)> {
             if df2_cfg.has_global() {
                 ink_model::dflash2::GLOBAL_DEFAULT_CTX
             } else {
-                262_144
+                max_session_tokens.max(262_144)
             }
         };
         Some(DraftConfig {
@@ -792,8 +810,9 @@ mod tests {
     #[test]
     fn draft_ctx_above_the_drafter_compiled_limit_is_refused() {
         use super::validate_length_flags;
+        // SWA-only DFlash2 scales to 1M (1,048,576); DSpark is bounded at 270,328.
         for (drafter, args) in [
-            ("DFlash2", vec!["--draft-dflash2", "/df2", "--draft-ctx", "262201"]),
+            ("DFlash2-SWA", vec!["--draft-dflash2", "/df2", "--draft-ctx", "1048577"]),
             ("DSpark", vec!["--draft-fold", "/fold.bin", "--draft-ctx", "270329"]),
         ] {
             let c = cli(&args);
@@ -803,9 +822,25 @@ mod tests {
             assert!(err.contains("--draft-ctx"), "{drafter}: {err}");
             assert!(err.contains("compiled limit"), "{drafter}: {err}");
         }
+        // Hybrid global DFlash2 stays bounded at 262,200 (RoPE + GLOBAL_KPT).
+        let tmp_glob = std::env::temp_dir().join(format!("ink-df2-glob-test-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp_glob).unwrap();
+        std::fs::write(
+            tmp_glob.join("config.json"),
+            r#"{"layer_types":["sliding_attention","full_attention","sliding_attention","full_attention","sliding_attention"]}"#,
+        )
+        .unwrap();
+        let glob_str = tmp_glob.to_string_lossy().into_owned();
+        let c = cli(&["--draft-dflash2", &glob_str, "--draft-ctx", "262201"]);
+        let err = validate_length_flags(&c).expect_err("DFlash2-Global limit").to_string();
+        assert!(err.contains("--draft-ctx") && err.contains("compiled limit"), "{err}");
+        let c = cli(&["--draft-dflash2", &glob_str, "--draft-ctx", "262200"]);
+        validate_length_flags(&c).expect("DFlash2-Global at its compiled limit");
+        let _ = std::fs::remove_dir_all(&tmp_glob);
+
         // at the compiled limit is fine
-        let c = cli(&["--draft-dflash2", "/df2", "--draft-ctx", "262200"]);
-        validate_length_flags(&c).expect("DFlash2 at its compiled limit");
+        let c = cli(&["--draft-dflash2", "/df2", "--draft-ctx", "1048576"]);
+        validate_length_flags(&c).expect("DFlash2 SWA at 1M compiled limit");
         let c = cli(&["--draft-fold", "/fold.bin", "--draft-ctx", "270328"]);
         validate_length_flags(&c).expect("DSpark at its compiled limit");
         // the default is within the compiled limit
@@ -830,6 +865,28 @@ mod tests {
             "/fold.bin",
         ]);
         validate_length_flags(&c).expect("max-model-len above the drafter's positions starts");
+    }
+
+    #[test]
+    fn sched_config_honors_16_slots_and_large_kv_pool() {
+        let c = cli(&[
+            "--backend",
+            "engine",
+            "--slots",
+            "16",
+            "--max-running",
+            "16",
+            "--kv-pages",
+            "2528",
+            "--max-model-len",
+            "1048576",
+        ]);
+        let s = sched_config(&c);
+        assert_eq!(s.slots, 16);
+        assert_eq!(s.max_running, 16);
+        assert_eq!(s.pool_tokens, 2528 * 1024);
+        assert_eq!(s.session_cap_tokens, 1_048_576);
+        assert_eq!(engine_max_session_tokens(&c, &s), 1_048_576);
     }
 
     #[test]

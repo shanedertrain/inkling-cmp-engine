@@ -80,7 +80,7 @@ PY
 
 auto_pages() {
   local vram_mib="$1" ecc_on="$2"
-  python3 - "$vram_mib" "$ecc_on" "$KV_FP8" "$SLOTS" "$CHUNK" "$DFLASH2_DIR" <<'PY'
+  python3 - "$vram_mib" "$ecc_on" "$KV_FP8" "$SLOTS" "$CHUNK" "$DFLASH2_DIR" "$MAX_CTX" <<'PY'
 import json, os, sys
 
 vram_mib = int(sys.argv[1])
@@ -89,6 +89,7 @@ kv_fp8 = int(sys.argv[3])
 slots = int(sys.argv[4])
 chunk = int(sys.argv[5])
 df2_dir = sys.argv[6]
+max_ctx = int(sys.argv[7])
 
 # Usable VRAM after ECC (~0.89% overhead measured on 64G/80G GA100 HBM2e).
 usable_mib = vram_mib * 0.9911 if ecc_on else float(vram_mib)
@@ -98,20 +99,32 @@ reserve_mib = 2200.0
 chunk_extra_mib = max(0, chunk - 8192) * 0.25
 
 df2_global_layers = 2
+df2_block_size = 8
 if df2_dir:
     cfg_path = os.path.join(df2_dir, "config.json")
     if os.path.isfile(cfg_path):
         try:
-            lt = json.load(open(cfg_path)).get("layer_types")
+            cfg = json.load(open(cfg_path))
+            lt = cfg.get("layer_types")
             if isinstance(lt, list):
                 df2_global_layers = sum(1 for x in lt if x == "full_attention")
+            bs = (cfg.get("dflash_config") or {}).get("block_size") or cfg.get("block_size")
+            if isinstance(bs, int):
+                df2_block_size = bs
         except Exception:
             pass
+
+# Extra fixed scratch when scaling beyond 262K RoPE/partials or B=16/SLOTS=16 logits.
+ctx_extra_mib = 0.0
+if max_ctx > 262144:
+    # SWA-only DFlash2 RoPE table grows up to +200 MiB at 1M, plus target decode partials/page tables.
+    ctx_extra_mib = 256.0 + max(0, slots - 8) * 32.0
+b16_extra_mib = max(0, slots) * 16.0 if df2_block_size == 16 else 0.0
 
 # Empirically measured fixed base at SLOTS=8, CHUNK=8192: 27,939 MiB (64G & 80G, BF16 & FP8).
 # Both DFlash2-Global (s3_l13) and pooled E4M3 DSpark 262K fit cleanly inside this conservative envelope
 # (yielding 40G->288, 48G->512, 64G->960, 80G->1408, 96G->1856 BF16; 512..3328 FP8).
-base_mib = 27940.0 + (slots - 8) * 700.0 + chunk_extra_mib
+base_mib = 27940.0 + (slots - 8) * 760.0 + chunk_extra_mib + ctx_extra_mib + b16_extra_mib
 per_page_mib = (16.0 if kv_fp8 else 32.0) + df2_global_layers * 2.0625
 
 avail_mib = usable_mib - base_mib - reserve_mib
@@ -221,12 +234,15 @@ for G in $GPUS; do
     --backend engine
     --slots "$SLOTS"
     --kv-pages "$GPU_PAGES"
+    --max-model-len "$MAX_CTX"
     --prefill-chunk "$CHUNK"
     --max-running "$MAX_RUNNING"
     --enable-prompt-tokens-details
-    --draft-ctx "$DCTX"
     --lookup "$LOOKUP"
   )
+  if [ "$DCTX" != "auto" ] && [ -n "$DCTX" ]; then
+    ARGS+=(--draft-ctx "$DCTX")
+  fi
   MOUNTS=(
     -v "$MODEL_DIR:/model:ro"
     -v "$BIN_DIR:/bin_ink:ro"

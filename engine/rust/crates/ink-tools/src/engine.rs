@@ -78,18 +78,35 @@ impl EngineArgs {
     ///
     /// Fails when the library or a flag is refused or the engine cannot be created.
     pub fn open(&self, pages: u32, max_chunk: u32) -> Result<Box<dyn Runtime>> {
+        self.open_with_ctx(pages, max_chunk, EngineConfig::default().max_session_tokens)
+    }
+
+    /// As [`EngineArgs::open`], sizing the engine's memory plan for `max_session_tokens`.
+    ///
+    /// # Errors
+    ///
+    /// As [`EngineArgs::open`].
+    pub fn open_with_ctx(&self, pages: u32, max_chunk: u32, max_session_tokens: u32) -> Result<Box<dyn Runtime>> {
         let (glue, graphs) = (self.glue_mode()?, self.graph_mode()?);
+        let logit_rows_max = (self.slots * 16).max(128);
+        let t_max = if self.slots > 8 {
+            max_chunk.max(logit_rows_max) + logit_rows_max
+        } else {
+            max_chunk + 64
+        };
         let config = EngineConfig {
             model_dir: self.model.clone(),
             gemm_algos: self.gemm_algos.clone(),
             max_slots: self.slots,
             num_pages: pages,
-            t_max: max_chunk + 64,
+            t_max,
             max_chunk,
+            logit_rows_max,
             gemm_tune_m: self.tune_m,
             graphs,
             graph_mem: self.graph_mem_mib << 20,
             kv_fp8: self.kv_fp8,
+            max_session_tokens,
             ..EngineConfig::default()
         };
         let mut rt = open_runtime(config)?;

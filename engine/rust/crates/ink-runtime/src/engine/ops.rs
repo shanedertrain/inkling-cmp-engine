@@ -1196,6 +1196,64 @@ impl Dev<'_> {
         }
     }
 
+    /// `ink::sample_leviathan_k_kernel<<<nlog, 1024>>>(LeviathanKArgs)`: exact Leviathan rejection + residual sampling
+    /// over a sparse top-16 drafter proposal distribution (`[slots][prop_k][16]`, e.g. `prop_k = 15` for `B=16`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_leviathan_k(
+        &self,
+        nlog: usize,
+        t: usize,
+        nseg: usize,
+        max_slots: usize,
+        prop_k: usize,
+        lg: &DevBuf<f32>,
+        par: &DevBuf<ink::SampleParam>,
+        lrow: &DevBuf<i32>,
+        rows: (&DevBuf<i32>, &DevBuf<i32>, &DevBuf<i32>, &DevBuf<i32>),
+        drafts: &DevBuf<i32>,
+        prop_ids: &DevBuf<i32>,
+        prop_w: &DevBuf<u32>,
+        out: &DevBuf<i32>,
+    ) -> Result<()> {
+        let (pos, seg, row0, slot) = rows;
+        need(lg, nlog * VOCAB_PAD, "logits")?;
+        need(par, nseg, "sampling controls")?;
+        need(lrow, nlog, "logit rows")?;
+        need(pos, t, "positions")?;
+        need(seg, t, "segments")?;
+        need(row0, nseg, "row0")?;
+        need(slot, nseg, "slot")?;
+        need(drafts, max_slots * prop_k, "drafts")?;
+        need(prop_ids, max_slots * prop_k * 16, "proposal ids")?;
+        need(prop_w, max_slots * prop_k * 16, "proposal weights")?;
+        need(out, nlog, "sampled out")?;
+        let a = ink::LeviathanKArgs {
+            lg: lg.ptr(),
+            ld: i(VOCAB_PAD),
+            vocab: i(VOCAB),
+            par: par.ptr(),
+            lrow: lrow.ptr(),
+            call_pos: pos.ptr(),
+            call_seg: seg.ptr(),
+            call_row0: row0.ptr(),
+            call_slot: slot.ptr(),
+            nseg: i(nseg),
+            T: i(t),
+            prop_k: i(prop_k),
+            _pad0: [0; 4],
+            drafts: drafts.ptr(),
+            prop_ids: prop_ids.ptr(),
+            prop_w: prop_w.ptr(),
+            out: out.ptr(),
+        };
+        // SAFETY: all buffer extents are checked above; block r < nlog reads lrow[r] < T, seg < nseg, slot < max_slots,
+        // and drafts/prop_ids/prop_w indexed by slot * prop_k + j (j < prop_k).
+        unsafe {
+            self.k
+                .ink_sample_leviathan_k_kernel(self.st, cfg([nlog, 1, 1], 1024, 0), &a)
+        }
+    }
+
     /// `ink::sample_rows_kernel<<<rows, 1024>>>(SampleArgs)` with the explicit test mapping (`spec.cpp` `test_rows`):
     /// row r reads logit row `t_lrow[r]`, controls `par[t_par[r]]`, position `t_pos[r]`; writes `out[r]`, and
     /// optionally `stats[r * 8 .. (r + 1) * 8]` and `keys[r * VOCAB .. (r + 1) * VOCAB]`.
@@ -3381,6 +3439,76 @@ impl Dev<'_> {
                     drafts: opt(drafts),
                     tau,
                     n: i(n),
+                    out: b(out),
+                },
+            )
+        }
+    }
+
+    /// `verify_width_k_kernel<<<1, 64>>>(conf, tau, n, K, max_w, width)`: gated verify width of slots `0..n` over
+    /// `K` drafter probabilities, bucketed into `{1, 2, 4, 8, 12, 16}` clamped to `max_w`.
+    pub fn verify_widths_k(
+        &self,
+        n: usize,
+        k: usize,
+        max_w: usize,
+        conf: &DevBuf<f32>,
+        tau: f32,
+        width: &DevBuf<i32>,
+    ) -> Result<()> {
+        need(conf, k * n, "conf")?;
+        need(width, n, "widths")?;
+        // SAFETY: thread q < n <= 64 reads conf[q][0..k] and writes width[q] (both checked).
+        unsafe {
+            self.k.ink_verify_width_k_kernel(
+                self.st,
+                cfg([1, 1, 1], 64, 0),
+                InkVerifyWidthKKernelArgs {
+                    margin: b(conf),
+                    tau,
+                    n: i(n),
+                    K: i(k),
+                    max_w: i(max_w),
+                    width: b(width),
+                },
+            )
+        }
+    }
+
+    /// `verify_width_pack_k_kernel<<<1, 256>>>(conf, drafts, tau, n, K, max_w, out)`: packs `[widths[0..n],
+    /// drafts[0..K*n]]` into one contiguous device buffer for single-sync D2H download.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_widths_pack_k(
+        &self,
+        n: usize,
+        k: usize,
+        max_w: usize,
+        conf: Option<&DevBuf<f32>>,
+        drafts: Option<&DevBuf<i32>>,
+        tau: f32,
+        out: &DevBuf<i32>,
+    ) -> Result<()> {
+        if let Some(c) = conf {
+            need(c, k * n, "conf")?;
+        }
+        if let Some(d) = drafts {
+            need(d, k * n, "drafts")?;
+            need(out, (1 + k) * n, "packed widths+drafts")?;
+        } else {
+            need(out, n, "widths")?;
+        }
+        // SAFETY: threads compute widths[0..n] into out[0..n] and copy drafts[0..k*n] into out[n..(1+k)*n].
+        unsafe {
+            self.k.ink_verify_width_pack_k_kernel(
+                self.st,
+                cfg([1, 1, 1], 256, 0),
+                InkVerifyWidthPackKKernelArgs {
+                    margin: opt(conf),
+                    drafts: opt(drafts),
+                    tau,
+                    n: i(n),
+                    K: i(k),
+                    max_w: i(max_w),
                     out: b(out),
                 },
             )

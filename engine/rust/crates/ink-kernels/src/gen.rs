@@ -8,7 +8,7 @@ use ink_cuda::{Bf16, DevPtr, KernelArgs, LaunchCfg, Result, Stream};
 use crate::{CubinInfo, F16, KernelInfo, Kernels, Ptr, push_ptr};
 
 /// Id of the kernel pack this file was generated from (`manifest.json` `kpack_id`).
-pub const KPACK_ID: &str = "fa0ac41a61749f6d0963dd783a5406d81cca4267ffd23709896abb83f765d0c4";
+pub const KPACK_ID: &str = "b691e9a68f15745ae3f56e498941744ee6c1c844788dbadc9e4571dcc79ced43";
 
 /// FNV-1a 64 of the generator's sources (`xtask/src/kernels/`), checked by `check_fresh.py`: a gen.rs written
 /// by another generator version is stale even when the pack is not.
@@ -19,16 +19,16 @@ pub const CUBINS: [CubinInfo; 2] = [
     CubinInfo {
         tu: "engine",
         file: "pack_engine.cubin",
-        bytes: 26116768,
-        sha256: "87929a62c7772dbbb1d5f7a8a588600cbc2650e6b3ae18848ade411397a77f91",
-        fnv1a64: 0xa1e82863fa597df8,
+        bytes: 26650016,
+        sha256: "83a03812bf6191a2e0e61f8a423c910616ccbbacc8aba3cd7936f04bcd277856",
+        fnv1a64: 0xc23b84744c1a871d,
     },
     CubinInfo {
         tu: "drafter",
         file: "pack_drafter.cubin",
-        bytes: 16803600,
-        sha256: "5c62667a009620962a40a9cc243a003a213b1bb1afddb3b92f7a5c265fa2f7c8",
-        fnv1a64: 0x85b0453147330fcd,
+        bytes: 17262032,
+        sha256: "1e1dd0e903df0b547ebc18a4c77f0c4586690f3d41e5283b94626ef5c64fd8e9",
+        fnv1a64: 0x563a202ff2373308,
     },
 ];
 
@@ -245,14 +245,20 @@ pub enum KernelId {
     InkProjSplitKernel,
     /// `ink::(anonymous namespace)::rmsnorm_f32out_kernel(float const*, float const*, float*, float)`
     InkRmsnormF32outKernel,
+    /// `ink::(anonymous namespace)::sample_leviathan_k_kernel(ink::LeviathanKArgs)`
+    InkSampleLeviathanKKernel,
     /// `ink::(anonymous namespace)::sample_leviathan_kernel(ink::LeviathanArgs)`
     InkSampleLeviathanKernel,
     /// `ink::(anonymous namespace)::sample_rows_kernel(ink::SampleArgs)`
     InkSampleRowsKernel,
     /// `ink::(anonymous namespace)::verify_ids_kernel(int const*, int const*, int*, int, int)`
     InkVerifyIdsKernel,
+    /// `ink::(anonymous namespace)::verify_width_k_kernel(float const*, float, int, int, int, int*)`
+    InkVerifyWidthKKernel,
     /// `ink::(anonymous namespace)::verify_width_kernel(float const*, float, int, int*)`
     InkVerifyWidthKernel,
+    /// `ink::(anonymous namespace)::verify_width_pack_k_kernel(float const*, int const*, float, int, int, int, int*)`
+    InkVerifyWidthPackKKernel,
     /// `ink::(anonymous namespace)::verify_width_pack_kernel(float const*, int const*, float, int, int*)`
     InkVerifyWidthPackKernel,
     /// `moedev::moe_build_dec_kernel(int const*, float const*, int, int*, int*, int*, float*, pmoe::Item*, int*)`
@@ -823,6 +829,24 @@ pub enum KernelId {
     Df2Topk16Stage2Kernel,
     /// `df2::selector_walk_kernel(int const*, float const*, float const*, float const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, int const*, float const*, float const*, unsigned long long const*, int*, int*, unsigned int*, float*, int, int)`
     Df2SelectorWalkKernel,
+    /// `df2::embed_block_b16_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, __nv_bfloat16*, int)`
+    Df2EmbedBlockB16Kernel,
+    /// `df2::rms_norm_b16_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16*, int, int)`
+    Df2RmsNormB16Kernel,
+    /// `df2::grouped_conv_in_b16_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16*, int)`
+    Df2GroupedConvInB16Kernel,
+    /// `df2::grouped_conv_out_res_norm_b16_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16*, __nv_bfloat16 const*, __nv_bfloat16*, __half*, int, int)`
+    Df2GroupedConvOutResNormB16Kernel,
+    /// `df2::qkv_norm_rope_blk_b16_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, int)`
+    Df2QkvNormRopeBlkB16Kernel,
+    /// `df2::swa_attn_split_b16_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, float*, float*, int, int)`
+    Df2SwaAttnSplitB16Kernel,
+    /// `df2::swa_attn_reduce_b16_kernel(float const*, float const*, __nv_bfloat16*, int, int)`
+    Df2SwaAttnReduceB16Kernel,
+    /// `df2::topk16_chunk_max_b16_kernel(float const*, float*, float*, int*, float const*, int const*, int, int)`
+    Df2Topk16ChunkMaxB16Kernel,
+    /// `df2::selector_walk_b16_kernel(int const*, float const*, float const*, float const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, int const*, float const*, float const*, unsigned long long const*, int*, int*, unsigned int*, float*, int, int)`
+    Df2SelectorWalkB16Kernel,
     /// `photon::bounded_local_attn_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, __nv_bfloat16*, float*, float*, int, int, int, int)`
     PhotonBoundedLocalAttnKernel,
     /// `photon::commit_coarse_chunk_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, float const*, __nv_bfloat16*, int, int)`
@@ -844,7 +868,7 @@ pub enum KernelId {
 }
 
 /// Kernel table, in [`KernelId`] order.
-pub static KERNELS: [KernelInfo; 403] = [
+pub static KERNELS: [KernelInfo; 415] = [
     KernelInfo {
         key: "da_combine_kernel",
         tu: 0,
@@ -1913,6 +1937,14 @@ pub static KERNELS: [KernelInfo; 403] = [
         coop: false,
     },
     KernelInfo {
+        key: "ink_sample_leviathan_k_kernel",
+        tu: 0,
+        symbol: "_ZN3ink47_GLOBAL__N__0f761cec_14_pack_engine_cu_58abf99825sample_leviathan_k_kernelENS_14LeviathanKArgsE",
+        params: &["ink::LeviathanKArgs"],
+        param_bytes: 112,
+        coop: false,
+    },
+    KernelInfo {
         key: "ink_sample_leviathan_kernel",
         tu: 0,
         symbol: "_ZN3ink47_GLOBAL__N__0f761cec_14_pack_engine_cu_58abf99823sample_leviathan_kernelENS_13LeviathanArgsE",
@@ -1937,11 +1969,27 @@ pub static KERNELS: [KernelInfo; 403] = [
         coop: false,
     },
     KernelInfo {
+        key: "ink_verify_width_k_kernel",
+        tu: 0,
+        symbol: "_ZN3ink47_GLOBAL__N__0f761cec_14_pack_engine_cu_58abf99821verify_width_k_kernelEPKffiiiPi",
+        params: &["float const*", "float", "int", "int", "int", "int*"],
+        param_bytes: 32,
+        coop: false,
+    },
+    KernelInfo {
         key: "ink_verify_width_kernel",
         tu: 0,
         symbol: "_ZN3ink47_GLOBAL__N__0f761cec_14_pack_engine_cu_58abf99819verify_width_kernelEPKffiPi",
         params: &["float const*", "float", "int", "int*"],
         param_bytes: 24,
+        coop: false,
+    },
+    KernelInfo {
+        key: "ink_verify_width_pack_k_kernel",
+        tu: 0,
+        symbol: "_ZN3ink47_GLOBAL__N__0f761cec_14_pack_engine_cu_58abf99826verify_width_pack_k_kernelEPKfPKifiiiPi",
+        params: &["float const*", "int const*", "float", "int", "int", "int", "int*"],
+        param_bytes: 40,
         coop: false,
     },
     KernelInfo {
@@ -4830,6 +4878,159 @@ pub static KERNELS: [KernelInfo; 403] = [
         coop: false,
     },
     KernelInfo {
+        key: "df2_embed_block_b16_kernel",
+        tu: 1,
+        symbol: "_ZN3df222embed_block_b16_kernelEPK13__nv_bfloat16S2_S2_PKiS4_PS0_i",
+        params: &[
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "int const*",
+            "int const*",
+            "__nv_bfloat16*",
+            "int",
+        ],
+        param_bytes: 52,
+        coop: false,
+    },
+    KernelInfo {
+        key: "df2_rms_norm_b16_kernel",
+        tu: 1,
+        symbol: "_ZN3df219rms_norm_b16_kernelEPK13__nv_bfloat16S2_PS0_ii",
+        params: &[
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16*",
+            "int",
+            "int",
+        ],
+        param_bytes: 32,
+        coop: false,
+    },
+    KernelInfo {
+        key: "df2_grouped_conv_in_b16_kernel",
+        tu: 1,
+        symbol: "_ZN3df226grouped_conv_in_b16_kernelEPK13__nv_bfloat16S2_S2_PS0_i",
+        params: &[
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16*",
+            "int",
+        ],
+        param_bytes: 36,
+        coop: false,
+    },
+    KernelInfo {
+        key: "df2_grouped_conv_out_res_norm_b16_kernel",
+        tu: 1,
+        symbol: "_ZN3df236grouped_conv_out_res_norm_b16_kernelEPK13__nv_bfloat16S2_S2_PS0_S2_S3_P6__halfii",
+        params: &[
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16*",
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16*",
+            "__half*",
+            "int",
+            "int",
+        ],
+        param_bytes: 64,
+        coop: false,
+    },
+    KernelInfo {
+        key: "df2_qkv_norm_rope_blk_b16_kernel",
+        tu: 1,
+        symbol: "_ZN3df228qkv_norm_rope_blk_b16_kernelEPK13__nv_bfloat16S2_S2_S2_PKiS4_PS0_S5_S5_i",
+        params: &[
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "int const*",
+            "int const*",
+            "__nv_bfloat16*",
+            "__nv_bfloat16*",
+            "__nv_bfloat16*",
+            "int",
+        ],
+        param_bytes: 76,
+        coop: false,
+    },
+    KernelInfo {
+        key: "df2_swa_attn_split_b16_kernel",
+        tu: 1,
+        symbol: "_ZN3df225swa_attn_split_b16_kernelEPK13__nv_bfloat16S2_S2_S2_S2_PKiS4_PfS5_ii",
+        params: &[
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "int const*",
+            "int const*",
+            "float*",
+            "float*",
+            "int",
+            "int",
+        ],
+        param_bytes: 80,
+        coop: false,
+    },
+    KernelInfo {
+        key: "df2_swa_attn_reduce_b16_kernel",
+        tu: 1,
+        symbol: "_ZN3df226swa_attn_reduce_b16_kernelEPKfS1_P13__nv_bfloat16ii",
+        params: &["float const*", "float const*", "__nv_bfloat16*", "int", "int"],
+        param_bytes: 32,
+        coop: false,
+    },
+    KernelInfo {
+        key: "df2_topk16_chunk_max_b16_kernel",
+        tu: 1,
+        symbol: "_ZN3df227topk16_chunk_max_b16_kernelEPKfPfS2_PiS1_PKiii",
+        params: &[
+            "float const*",
+            "float*",
+            "float*",
+            "int*",
+            "float const*",
+            "int const*",
+            "int",
+            "int",
+        ],
+        param_bytes: 56,
+        coop: false,
+    },
+    KernelInfo {
+        key: "df2_selector_walk_b16_kernel",
+        tu: 1,
+        symbol: "_ZN3df224selector_walk_b16_kernelEPKiPKfS3_S3_PK13__nv_bfloat16S6_S1_S1_S1_S3_S3_PKyPiS9_PjPfii",
+        params: &[
+            "int const*",
+            "float const*",
+            "float const*",
+            "float const*",
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "int const*",
+            "int const*",
+            "int const*",
+            "float const*",
+            "float const*",
+            "unsigned long long const*",
+            "int*",
+            "int*",
+            "unsigned int*",
+            "float*",
+            "int",
+            "int",
+        ],
+        param_bytes: 136,
+        coop: false,
+    },
+    KernelInfo {
         key: "photon_bounded_local_attn_kernel",
         tu: 1,
         symbol: "_ZN6photon25bounded_local_attn_kernelEPK13__nv_bfloat16S2_S2_S2_S2_S2_S2_PKiS4_PS0_PfS6_iiii",
@@ -5315,6 +5516,50 @@ pub mod ink {
     unsafe impl bytemuck::Zeroable for LeviathanArgs {}
     // SAFETY: as above; every field is Pod, so every bit pattern is valid; Copy and 'static.
     unsafe impl bytemuck::Pod for LeviathanArgs {}
+    /// `ink::LeviathanKArgs`: 112 bytes, align 8 (C++ definition: engine/kernels/pack/structs.def).
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct LeviathanKArgs {
+        /// `float const*`, offset 0.
+        pub lg: DevPtr<f32>,
+        /// `int`, offset 8.
+        pub ld: i32,
+        /// `int`, offset 12.
+        pub vocab: i32,
+        /// `ink::SampleParam const*`, offset 16.
+        pub par: DevPtr<ink::SampleParam>,
+        /// `int const*`, offset 24.
+        pub lrow: DevPtr<i32>,
+        /// `int const*`, offset 32.
+        pub call_pos: DevPtr<i32>,
+        /// `int const*`, offset 40.
+        pub call_seg: DevPtr<i32>,
+        /// `int const*`, offset 48.
+        pub call_row0: DevPtr<i32>,
+        /// `int const*`, offset 56.
+        pub call_slot: DevPtr<i32>,
+        /// `int`, offset 64.
+        pub nseg: i32,
+        /// `int`, offset 68.
+        pub T: i32,
+        /// `int`, offset 72.
+        pub prop_k: i32,
+        /// Padding the C++ compiler inserts (explicit, so the mirror has no padding bytes).
+        pub _pad0: [u8; 4],
+        /// `int const*`, offset 80.
+        pub drafts: DevPtr<i32>,
+        /// `int const*`, offset 88.
+        pub prop_ids: DevPtr<i32>,
+        /// `unsigned int const*`, offset 96.
+        pub prop_w: DevPtr<u32>,
+        /// `int*`, offset 104.
+        pub out: DevPtr<i32>,
+    }
+    // SAFETY: repr(C) with explicit padding fields, so no padding bytes (checked by the layout assertions:
+    // fields tile the size); every field is Zeroable (integers, floats, DevPtr, arrays, other mirrors).
+    unsafe impl bytemuck::Zeroable for LeviathanKArgs {}
+    // SAFETY: as above; every field is Pod, so every bit pattern is valid; Copy and 'static.
+    unsafe impl bytemuck::Pod for LeviathanKArgs {}
 }
 
 /// Mirrors of the launch-argument structs of C++ namespace `pfa`.
@@ -5928,6 +6173,24 @@ const _: () = {
     assert!(std::mem::offset_of!(ink::LeviathanArgs, prop_ids) == 80);
     assert!(std::mem::offset_of!(ink::LeviathanArgs, prop_w) == 88);
     assert!(std::mem::offset_of!(ink::LeviathanArgs, out) == 96);
+    assert!(std::mem::size_of::<ink::LeviathanKArgs>() == 112);
+    assert!(std::mem::align_of::<ink::LeviathanKArgs>() == 8);
+    assert!(std::mem::offset_of!(ink::LeviathanKArgs, lg) == 0);
+    assert!(std::mem::offset_of!(ink::LeviathanKArgs, ld) == 8);
+    assert!(std::mem::offset_of!(ink::LeviathanKArgs, vocab) == 12);
+    assert!(std::mem::offset_of!(ink::LeviathanKArgs, par) == 16);
+    assert!(std::mem::offset_of!(ink::LeviathanKArgs, lrow) == 24);
+    assert!(std::mem::offset_of!(ink::LeviathanKArgs, call_pos) == 32);
+    assert!(std::mem::offset_of!(ink::LeviathanKArgs, call_seg) == 40);
+    assert!(std::mem::offset_of!(ink::LeviathanKArgs, call_row0) == 48);
+    assert!(std::mem::offset_of!(ink::LeviathanKArgs, call_slot) == 56);
+    assert!(std::mem::offset_of!(ink::LeviathanKArgs, nseg) == 64);
+    assert!(std::mem::offset_of!(ink::LeviathanKArgs, T) == 68);
+    assert!(std::mem::offset_of!(ink::LeviathanKArgs, prop_k) == 72);
+    assert!(std::mem::offset_of!(ink::LeviathanKArgs, drafts) == 80);
+    assert!(std::mem::offset_of!(ink::LeviathanKArgs, prop_ids) == 88);
+    assert!(std::mem::offset_of!(ink::LeviathanKArgs, prop_w) == 96);
+    assert!(std::mem::offset_of!(ink::LeviathanKArgs, out) == 104);
     assert!(std::mem::size_of::<glue::NormG>() == 96);
     assert!(std::mem::align_of::<glue::NormG>() == 8);
     assert!(std::mem::offset_of!(glue::NormG, r#in) == 0);
@@ -6646,6 +6909,93 @@ pub(crate) const RUST_LAYOUTS: &[crate::RustLayout] = &[
             (
                 "out",
                 std::mem::offset_of!(ink::LeviathanArgs, out),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+        ],
+    },
+    crate::RustLayout {
+        name: "ink::LeviathanKArgs",
+        size: std::mem::size_of::<ink::LeviathanKArgs>(),
+        align: std::mem::align_of::<ink::LeviathanKArgs>(),
+        fields: &[
+            (
+                "lg",
+                std::mem::offset_of!(ink::LeviathanKArgs, lg),
+                std::mem::size_of::<DevPtr<f32>>(),
+            ),
+            (
+                "ld",
+                std::mem::offset_of!(ink::LeviathanKArgs, ld),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "vocab",
+                std::mem::offset_of!(ink::LeviathanKArgs, vocab),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "par",
+                std::mem::offset_of!(ink::LeviathanKArgs, par),
+                std::mem::size_of::<DevPtr<ink::SampleParam>>(),
+            ),
+            (
+                "lrow",
+                std::mem::offset_of!(ink::LeviathanKArgs, lrow),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "call_pos",
+                std::mem::offset_of!(ink::LeviathanKArgs, call_pos),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "call_seg",
+                std::mem::offset_of!(ink::LeviathanKArgs, call_seg),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "call_row0",
+                std::mem::offset_of!(ink::LeviathanKArgs, call_row0),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "call_slot",
+                std::mem::offset_of!(ink::LeviathanKArgs, call_slot),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "nseg",
+                std::mem::offset_of!(ink::LeviathanKArgs, nseg),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "T",
+                std::mem::offset_of!(ink::LeviathanKArgs, T),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "prop_k",
+                std::mem::offset_of!(ink::LeviathanKArgs, prop_k),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "drafts",
+                std::mem::offset_of!(ink::LeviathanKArgs, drafts),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "prop_ids",
+                std::mem::offset_of!(ink::LeviathanKArgs, prop_ids),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "prop_w",
+                std::mem::offset_of!(ink::LeviathanKArgs, prop_w),
+                std::mem::size_of::<DevPtr<u32>>(),
+            ),
+            (
+                "out",
+                std::mem::offset_of!(ink::LeviathanKArgs, out),
                 std::mem::size_of::<DevPtr<i32>>(),
             ),
         ],
@@ -8220,6 +8570,22 @@ pub struct InkVerifyIdsKernelArgs<'a> {
     pub K: i32,
 }
 
+/// Arguments of [`Kernels::ink_verify_width_k_kernel`] by C++ parameter name (`ink::(anonymous namespace)::verify_width_k_kernel(float const*, float, int, int, int, int*)`).
+pub struct InkVerifyWidthKKernelArgs<'a> {
+    /// `float const*`
+    pub margin: Ptr<'a, f32>,
+    /// `float`
+    pub tau: f32,
+    /// `int`
+    pub n: i32,
+    /// `int`
+    pub K: i32,
+    /// `int`
+    pub max_w: i32,
+    /// `int*`
+    pub width: Ptr<'a, i32>,
+}
+
 /// Arguments of [`Kernels::ink_verify_width_kernel`] by C++ parameter name (`ink::(anonymous namespace)::verify_width_kernel(float const*, float, int, int*)`).
 pub struct InkVerifyWidthKernelArgs<'a> {
     /// `float const*`
@@ -8230,6 +8596,24 @@ pub struct InkVerifyWidthKernelArgs<'a> {
     pub n: i32,
     /// `int*`
     pub width: Ptr<'a, i32>,
+}
+
+/// Arguments of [`Kernels::ink_verify_width_pack_k_kernel`] by C++ parameter name (`ink::(anonymous namespace)::verify_width_pack_k_kernel(float const*, int const*, float, int, int, int, int*)`).
+pub struct InkVerifyWidthPackKKernelArgs<'a> {
+    /// `float const*`
+    pub margin: Ptr<'a, f32>,
+    /// `int const*`
+    pub drafts: Ptr<'a, i32>,
+    /// `float`
+    pub tau: f32,
+    /// `int`
+    pub n: i32,
+    /// `int`
+    pub K: i32,
+    /// `int`
+    pub max_w: i32,
+    /// `int*`
+    pub out: Ptr<'a, i32>,
 }
 
 /// Arguments of [`Kernels::ink_verify_width_pack_kernel`] by C++ parameter name (`ink::(anonymous namespace)::verify_width_pack_kernel(float const*, int const*, float, int, int*)`).
@@ -10476,6 +10860,198 @@ pub struct Df2Topk16Stage2KernelArgs<'a> {
 
 /// Arguments of [`Kernels::df2_selector_walk_kernel`] by C++ parameter name (`df2::selector_walk_kernel(int const*, float const*, float const*, float const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, int const*, float const*, float const*, unsigned long long const*, int*, int*, unsigned int*, float*, int, int)`).
 pub struct Df2SelectorWalkKernelArgs<'a> {
+    /// `int const*`
+    pub cand_ids: Ptr<'a, i32>,
+    /// `float const*`
+    pub unary: Ptr<'a, f32>,
+    /// `float const*`
+    pub row_z: Ptr<'a, f32>,
+    /// `float const*`
+    pub hp: Ptr<'a, f32>,
+    /// `__nv_bfloat16 const*`
+    pub pred_cb: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub succ_cb: Ptr<'a, Bf16>,
+    /// `int const*`
+    pub anchor: Ptr<'a, i32>,
+    /// `int const*`
+    pub pos: Ptr<'a, i32>,
+    /// `int const*`
+    pub sel: Ptr<'a, i32>,
+    /// `float const*`
+    pub samp_temp: Ptr<'a, f32>,
+    /// `float const*`
+    pub samp_top_p: Ptr<'a, f32>,
+    /// `unsigned long long const*`
+    pub samp_seed: Ptr<'a, u64>,
+    /// `int*`
+    pub drafts: Ptr<'a, i32>,
+    /// `int*`
+    pub prop_ids: Ptr<'a, i32>,
+    /// `unsigned int*`
+    pub prop_w: Ptr<'a, u32>,
+    /// `float*`
+    pub conf: Ptr<'a, f32>,
+    /// `int`
+    pub conf_mode: i32,
+    /// `int`
+    pub k: i32,
+}
+
+/// Arguments of [`Kernels::df2_embed_block_b16_kernel`] by C++ parameter name (`df2::embed_block_b16_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, __nv_bfloat16*, int)`).
+pub struct Df2EmbedBlockB16KernelArgs<'a> {
+    /// `__nv_bfloat16 const*`
+    pub embed: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub embed_norm: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub mask_emb: Ptr<'a, Bf16>,
+    /// `int const*`
+    pub anchor: Ptr<'a, i32>,
+    /// `int const*`
+    pub sel: Ptr<'a, i32>,
+    /// `__nv_bfloat16*`
+    pub out: Ptr<'a, Bf16>,
+    /// `int`
+    pub k: i32,
+}
+
+/// Arguments of [`Kernels::df2_rms_norm_b16_kernel`] by C++ parameter name (`df2::rms_norm_b16_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16*, int, int)`).
+pub struct Df2RmsNormB16KernelArgs<'a> {
+    /// `__nv_bfloat16 const*`
+    pub x: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub w: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16*`
+    pub out: Ptr<'a, Bf16>,
+    /// `int`
+    pub rows: i32,
+    /// `int`
+    pub skip_anchor: i32,
+}
+
+/// Arguments of [`Kernels::df2_grouped_conv_in_b16_kernel`] by C++ parameter name (`df2::grouped_conv_in_b16_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16*, int)`).
+pub struct Df2GroupedConvInB16KernelArgs<'a> {
+    /// `__nv_bfloat16 const*`
+    pub h: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub r#dyn: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub base: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16*`
+    pub out: Ptr<'a, Bf16>,
+    /// `int`
+    pub k: i32,
+}
+
+/// Arguments of [`Kernels::df2_grouped_conv_out_res_norm_b16_kernel`] by C++ parameter name (`df2::grouped_conv_out_res_norm_b16_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16*, __nv_bfloat16 const*, __nv_bfloat16*, __half*, int, int)`).
+pub struct Df2GroupedConvOutResNormB16KernelArgs<'a> {
+    /// `__nv_bfloat16 const*`
+    pub sub: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub r#dyn: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub base: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16*`
+    pub residual: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub norm_w: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16*`
+    pub norm_out: Ptr<'a, Bf16>,
+    /// `__half*`
+    pub f16_out: Ptr<'a, F16>,
+    /// `int`
+    pub k: i32,
+    /// `int`
+    pub skip_anchor_norm: i32,
+}
+
+/// Arguments of [`Kernels::df2_qkv_norm_rope_blk_b16_kernel`] by C++ parameter name (`df2::qkv_norm_rope_blk_b16_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, int)`).
+pub struct Df2QkvNormRopeBlkB16KernelArgs<'a> {
+    /// `__nv_bfloat16 const*`
+    pub qkv: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub q_norm: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub k_norm: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub cos_sin: Ptr<'a, Bf16>,
+    /// `int const*`
+    pub pos: Ptr<'a, i32>,
+    /// `int const*`
+    pub sel: Ptr<'a, i32>,
+    /// `__nv_bfloat16*`
+    pub q_blk: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16*`
+    pub k_blk: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16*`
+    pub v_blk: Ptr<'a, Bf16>,
+    /// `int`
+    pub k: i32,
+}
+
+/// Arguments of [`Kernels::df2_swa_attn_split_b16_kernel`] by C++ parameter name (`df2::swa_attn_split_b16_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, float*, float*, int, int)`).
+pub struct Df2SwaAttnSplitB16KernelArgs<'a> {
+    /// `__nv_bfloat16 const*`
+    pub q_blk: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub k_blk: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub v_blk: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub k_ring: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub v_ring: Ptr<'a, Bf16>,
+    /// `int const*`
+    pub pos: Ptr<'a, i32>,
+    /// `int const*`
+    pub sel: Ptr<'a, i32>,
+    /// `float*`
+    pub part_ml: Ptr<'a, f32>,
+    /// `float*`
+    pub part_o: Ptr<'a, f32>,
+    /// `int`
+    pub k: i32,
+    /// `int`
+    pub splits: i32,
+}
+
+/// Arguments of [`Kernels::df2_swa_attn_reduce_b16_kernel`] by C++ parameter name (`df2::swa_attn_reduce_b16_kernel(float const*, float const*, __nv_bfloat16*, int, int)`).
+pub struct Df2SwaAttnReduceB16KernelArgs<'a> {
+    /// `float const*`
+    pub part_ml: Ptr<'a, f32>,
+    /// `float const*`
+    pub part_o: Ptr<'a, f32>,
+    /// `__nv_bfloat16*`
+    pub out: Ptr<'a, Bf16>,
+    /// `int`
+    pub k: i32,
+    /// `int`
+    pub splits: i32,
+}
+
+/// Arguments of [`Kernels::df2_topk16_chunk_max_b16_kernel`] by C++ parameter name (`df2::topk16_chunk_max_b16_kernel(float const*, float*, float*, int*, float const*, int const*, int, int)`).
+pub struct Df2Topk16ChunkMaxB16KernelArgs<'a> {
+    /// `float const*`
+    pub logits: Ptr<'a, f32>,
+    /// `float*`
+    pub chunk_max: Ptr<'a, f32>,
+    /// `float*`
+    pub chunk_z: Ptr<'a, f32>,
+    /// `int*`
+    pub cand_count: Ptr<'a, i32>,
+    /// `float const*`
+    pub samp_temp: Ptr<'a, f32>,
+    /// `int const*`
+    pub sel: Ptr<'a, i32>,
+    /// `int`
+    pub rows: i32,
+    /// `int`
+    pub logit_stride: i32,
+}
+
+/// Arguments of [`Kernels::df2_selector_walk_b16_kernel`] by C++ parameter name (`df2::selector_walk_b16_kernel(int const*, float const*, float const*, float const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, int const*, float const*, float const*, unsigned long long const*, int*, int*, unsigned int*, float*, int, int)`).
+pub struct Df2SelectorWalkB16KernelArgs<'a> {
     /// `int const*`
     pub cand_ids: Ptr<'a, i32>,
     /// `float const*`
@@ -13291,6 +13867,29 @@ impl Kernels {
         unsafe { stream.launch(self.function(KernelId::InkRmsnormF32outKernel), cfg, &mut args) }
     }
 
+    /// `ink::(anonymous namespace)::sample_leviathan_k_kernel(ink::LeviathanKArgs)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn ink_sample_leviathan_k_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: &ink::LeviathanKArgs,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(a);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::InkSampleLeviathanKKernel), cfg, &mut args) }
+    }
+
     /// `ink::(anonymous namespace)::sample_leviathan_kernel(ink::LeviathanArgs)` in `pack_engine.cubin`.
     ///
     /// # Safety
@@ -13359,6 +13958,34 @@ impl Kernels {
         unsafe { stream.launch(self.function(KernelId::InkVerifyIdsKernel), cfg, &mut args) }
     }
 
+    /// `ink::(anonymous namespace)::verify_width_k_kernel(float const*, float, int, int, int, int*)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn ink_verify_width_k_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: InkVerifyWidthKKernelArgs<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.margin);
+        args.value(&a.tau);
+        args.value(&a.n);
+        args.value(&a.K);
+        args.value(&a.max_w);
+        push_ptr(&mut args, a.width);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::InkVerifyWidthKKernel), cfg, &mut args) }
+    }
+
     /// `ink::(anonymous namespace)::verify_width_kernel(float const*, float, int, int*)` in `pack_engine.cubin`.
     ///
     /// # Safety
@@ -13383,6 +14010,35 @@ impl Kernels {
         // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
         // the kernel's memory contract is the caller's (# Safety).
         unsafe { stream.launch(self.function(KernelId::InkVerifyWidthKernel), cfg, &mut args) }
+    }
+
+    /// `ink::(anonymous namespace)::verify_width_pack_k_kernel(float const*, int const*, float, int, int, int, int*)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn ink_verify_width_pack_k_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: InkVerifyWidthPackKKernelArgs<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.margin);
+        push_ptr(&mut args, a.drafts);
+        args.value(&a.tau);
+        args.value(&a.n);
+        args.value(&a.K);
+        args.value(&a.max_w);
+        push_ptr(&mut args, a.out);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::InkVerifyWidthPackKKernel), cfg, &mut args) }
     }
 
     /// `ink::(anonymous namespace)::verify_width_pack_kernel(float const*, int const*, float, int, int*)` in `pack_engine.cubin`.
@@ -19815,6 +20471,288 @@ impl Kernels {
         // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
         // the kernel's memory contract is the caller's (# Safety).
         unsafe { stream.launch(self.function(KernelId::Df2SelectorWalkKernel), cfg, &mut args) }
+    }
+
+    /// `df2::embed_block_b16_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, __nv_bfloat16*, int)` in `pack_drafter.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn df2_embed_block_b16_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: Df2EmbedBlockB16KernelArgs<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.embed);
+        push_ptr(&mut args, a.embed_norm);
+        push_ptr(&mut args, a.mask_emb);
+        push_ptr(&mut args, a.anchor);
+        push_ptr(&mut args, a.sel);
+        push_ptr(&mut args, a.out);
+        args.value(&a.k);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::Df2EmbedBlockB16Kernel), cfg, &mut args) }
+    }
+
+    /// `df2::rms_norm_b16_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16*, int, int)` in `pack_drafter.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn df2_rms_norm_b16_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: Df2RmsNormB16KernelArgs<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.x);
+        push_ptr(&mut args, a.w);
+        push_ptr(&mut args, a.out);
+        args.value(&a.rows);
+        args.value(&a.skip_anchor);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::Df2RmsNormB16Kernel), cfg, &mut args) }
+    }
+
+    /// `df2::grouped_conv_in_b16_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16*, int)` in `pack_drafter.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn df2_grouped_conv_in_b16_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: Df2GroupedConvInB16KernelArgs<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.h);
+        push_ptr(&mut args, a.r#dyn);
+        push_ptr(&mut args, a.base);
+        push_ptr(&mut args, a.out);
+        args.value(&a.k);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::Df2GroupedConvInB16Kernel), cfg, &mut args) }
+    }
+
+    /// `df2::grouped_conv_out_res_norm_b16_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16*, __nv_bfloat16 const*, __nv_bfloat16*, __half*, int, int)` in `pack_drafter.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn df2_grouped_conv_out_res_norm_b16_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: Df2GroupedConvOutResNormB16KernelArgs<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.sub);
+        push_ptr(&mut args, a.r#dyn);
+        push_ptr(&mut args, a.base);
+        push_ptr(&mut args, a.residual);
+        push_ptr(&mut args, a.norm_w);
+        push_ptr(&mut args, a.norm_out);
+        push_ptr(&mut args, a.f16_out);
+        args.value(&a.k);
+        args.value(&a.skip_anchor_norm);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe {
+            stream.launch(
+                self.function(KernelId::Df2GroupedConvOutResNormB16Kernel),
+                cfg,
+                &mut args,
+            )
+        }
+    }
+
+    /// `df2::qkv_norm_rope_blk_b16_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, int)` in `pack_drafter.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn df2_qkv_norm_rope_blk_b16_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: Df2QkvNormRopeBlkB16KernelArgs<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.qkv);
+        push_ptr(&mut args, a.q_norm);
+        push_ptr(&mut args, a.k_norm);
+        push_ptr(&mut args, a.cos_sin);
+        push_ptr(&mut args, a.pos);
+        push_ptr(&mut args, a.sel);
+        push_ptr(&mut args, a.q_blk);
+        push_ptr(&mut args, a.k_blk);
+        push_ptr(&mut args, a.v_blk);
+        args.value(&a.k);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::Df2QkvNormRopeBlkB16Kernel), cfg, &mut args) }
+    }
+
+    /// `df2::swa_attn_split_b16_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, float*, float*, int, int)` in `pack_drafter.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn df2_swa_attn_split_b16_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: Df2SwaAttnSplitB16KernelArgs<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.q_blk);
+        push_ptr(&mut args, a.k_blk);
+        push_ptr(&mut args, a.v_blk);
+        push_ptr(&mut args, a.k_ring);
+        push_ptr(&mut args, a.v_ring);
+        push_ptr(&mut args, a.pos);
+        push_ptr(&mut args, a.sel);
+        push_ptr(&mut args, a.part_ml);
+        push_ptr(&mut args, a.part_o);
+        args.value(&a.k);
+        args.value(&a.splits);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::Df2SwaAttnSplitB16Kernel), cfg, &mut args) }
+    }
+
+    /// `df2::swa_attn_reduce_b16_kernel(float const*, float const*, __nv_bfloat16*, int, int)` in `pack_drafter.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn df2_swa_attn_reduce_b16_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: Df2SwaAttnReduceB16KernelArgs<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.part_ml);
+        push_ptr(&mut args, a.part_o);
+        push_ptr(&mut args, a.out);
+        args.value(&a.k);
+        args.value(&a.splits);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::Df2SwaAttnReduceB16Kernel), cfg, &mut args) }
+    }
+
+    /// `df2::topk16_chunk_max_b16_kernel(float const*, float*, float*, int*, float const*, int const*, int, int)` in `pack_drafter.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn df2_topk16_chunk_max_b16_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: Df2Topk16ChunkMaxB16KernelArgs<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.logits);
+        push_ptr(&mut args, a.chunk_max);
+        push_ptr(&mut args, a.chunk_z);
+        push_ptr(&mut args, a.cand_count);
+        push_ptr(&mut args, a.samp_temp);
+        push_ptr(&mut args, a.sel);
+        args.value(&a.rows);
+        args.value(&a.logit_stride);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::Df2Topk16ChunkMaxB16Kernel), cfg, &mut args) }
+    }
+
+    /// `df2::selector_walk_b16_kernel(int const*, float const*, float const*, float const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, int const*, float const*, float const*, unsigned long long const*, int*, int*, unsigned int*, float*, int, int)` in `pack_drafter.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn df2_selector_walk_b16_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: Df2SelectorWalkB16KernelArgs<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.cand_ids);
+        push_ptr(&mut args, a.unary);
+        push_ptr(&mut args, a.row_z);
+        push_ptr(&mut args, a.hp);
+        push_ptr(&mut args, a.pred_cb);
+        push_ptr(&mut args, a.succ_cb);
+        push_ptr(&mut args, a.anchor);
+        push_ptr(&mut args, a.pos);
+        push_ptr(&mut args, a.sel);
+        push_ptr(&mut args, a.samp_temp);
+        push_ptr(&mut args, a.samp_top_p);
+        push_ptr(&mut args, a.samp_seed);
+        push_ptr(&mut args, a.drafts);
+        push_ptr(&mut args, a.prop_ids);
+        push_ptr(&mut args, a.prop_w);
+        push_ptr(&mut args, a.conf);
+        args.value(&a.conf_mode);
+        args.value(&a.k);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::Df2SelectorWalkB16Kernel), cfg, &mut args) }
     }
 
     /// `photon::bounded_local_attn_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, __nv_bfloat16*, float*, float*, int, int, int, int)` in `pack_drafter.cubin`.

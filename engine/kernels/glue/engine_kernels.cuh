@@ -127,6 +127,36 @@ __global__ void verify_width_pack_kernel(const float* margin, const int* drafts,
   }
 }
 
+// K-generalized confidence-gated verify width (K = 7 or 15, buckets 1/2/4/8/12/16 clamped to max_w).
+__global__ void verify_width_k_kernel(const float* margin, float tau, int n, int K, int max_w, int* width) {
+  const int q = threadIdx.x;
+  if (q >= n) return;
+  int lead = 0;
+  while (lead < K && margin[(size_t)q * K + lead] >= tau) ++lead;
+  int w = lead == 0 ? 1 : lead == 1 ? 2 : lead <= 3 ? 4 : lead <= 7 ? 8 : lead <= 11 ? 12 : 16;
+  if (w > max_w) w = max_w;
+  width[q] = w;
+}
+
+// Coalesced K-generalized verify widths + drafter drafts into one contiguous [n + K*n] int buffer.
+__global__ void verify_width_pack_k_kernel(const float* margin, const int* drafts, float tau, int n, int K, int max_w,
+                                           int* out) {
+  const int tid = threadIdx.x;
+  if (tid < n) {
+    int w = max_w;
+    if (margin) {
+      int lead = 0;
+      while (lead < K && margin[(size_t)tid * K + lead] >= tau) ++lead;
+      w = lead == 0 ? 1 : lead == 1 ? 2 : lead <= 3 ? 4 : lead <= 7 ? 8 : lead <= 11 ? 12 : 16;
+      if (w > max_w) w = max_w;
+    }
+    out[tid] = w;
+  }
+  if (drafts) {
+    for (int i = tid; i < n * K; i += blockDim.x) out[n + i] = drafts[i];
+  }
+}
+
 // vids[q][0..K] = anchor[q], drafts[q][0..K-1] (K drafts per slot; a missing draft < 0 becomes token 0)
 __global__ void verify_ids_kernel(const int* anchor, const int* drafts, int* vids, int n, int K) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;

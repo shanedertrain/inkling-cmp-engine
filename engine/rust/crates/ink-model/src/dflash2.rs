@@ -28,8 +28,12 @@ pub const INTER: usize = 6912;
 pub const NLAYERS: usize = 5;
 /// Draft block size (1 anchor + 7 mask tokens).
 pub const BLK: usize = 8;
-/// Draft tokens proposed per round.
+/// Draft tokens proposed per round (`BLK = 8`).
 pub const DRAFTS: usize = 7;
+/// Extended draft block size (1 anchor + 15 mask tokens, e.g. `WiSE70-BF16`).
+pub const BLK16: usize = 16;
+/// Extended draft tokens proposed per round (`BLK16 = 16`).
+pub const DRAFTS16: usize = 15;
 /// Mask token id (`config.json` `dflash_config.mask_token_id`).
 pub const MASK_TOKEN_ID: usize = 200_056;
 /// Valid (unpadded) vocabulary size of Inkling-2-Mini.
@@ -64,8 +68,10 @@ pub const GLOBAL_DEFAULT_CTX: u32 = 262_144;
 pub const GLOBAL_PAGE: usize = 1024;
 /// Global page-table row stride per session (`264 * 1024 = 270,336 >= 262,144 + BLK`).
 pub const GLOBAL_KPT: usize = 264;
-/// Positions precomputed in the RoPE cos/sin table (`262144 + 64`).
+/// Default positions precomputed in the RoPE cos/sin table (`262144 + 64`).
 pub const COS_SIN_POS: usize = 262_208;
+/// Maximum positions precomputed in the RoPE cos/sin table for 1M SWA-only speculation (`1048576 + 64`).
+pub const MAX_COS_SIN_POS: usize = crate::dims::MAX_SESSION_TOKENS + 64;
 /// Maximum split-KV partitions for SWA-2048 block attention.
 pub const ATTN_SPLITS: usize = 16;
 /// Maximum split-KV partitions for global E4M3 block attention (up to 64 CTAs x 2 warps = 512 CTAs = 4 CTAs/SM on 128 SMs).
@@ -93,6 +99,8 @@ pub enum LayerType {
 pub struct DFlash2Config {
     /// Attention type for each of the 5 draft decoder layers.
     pub layer_types: [LayerType; NLAYERS],
+    /// Draft block size (`8` = 1 anchor + 7 drafts, or `16` = 1 anchor + 15 drafts).
+    pub block_size: usize,
     /// RoPE base frequency for `sliding_attention` layers.
     pub rope_theta: f32,
     /// RoPE base frequency for `full_attention` layers.
@@ -103,6 +111,7 @@ impl Default for DFlash2Config {
     fn default() -> Self {
         Self {
             layer_types: [LayerType::SlidingAttention; NLAYERS],
+            block_size: BLK,
             rope_theta: ROPE_THETA,
             global_rope_theta: GLOBAL_ROPE_THETA,
         }
@@ -116,8 +125,15 @@ struct RawRopeParams {
 }
 
 #[derive(Deserialize)]
+struct RawDFlashBlockConfig {
+    block_size: Option<usize>,
+}
+
+#[derive(Deserialize)]
 struct RawDFlash2Config {
     layer_types: Option<Vec<String>>,
+    block_size: Option<usize>,
+    dflash_config: Option<RawDFlashBlockConfig>,
     rope_theta: Option<f32>,
     global_rope_theta: Option<f32>,
     rope_parameters: Option<RawRopeParams>,
@@ -168,6 +184,24 @@ impl DFlash2Config {
                 };
             }
         }
+        let block_size = raw
+            .dflash_config
+            .as_ref()
+            .and_then(|c| c.block_size)
+            .or(raw.block_size)
+            .unwrap_or(BLK);
+        if block_size != BLK && block_size != BLK16 {
+            return Err(invalid(
+                "dflash2 config.json",
+                format!("unsupported block_size {block_size} (supported: {BLK}, {BLK16})"),
+            ));
+        }
+        if block_size == BLK16 && layer_types.contains(&LayerType::FullAttention) {
+            return Err(invalid(
+                "dflash2 config.json",
+                "block_size=16 is only supported with sliding_attention layers",
+            ));
+        }
         let rope_theta = raw
             .rope_parameters
             .as_ref()
@@ -192,9 +226,45 @@ impl DFlash2Config {
         }
         Ok(Self {
             layer_types,
+            block_size,
             rope_theta,
             global_rope_theta,
         })
+    }
+
+    /// Draft block size (`8` or `16`).
+    #[must_use]
+    pub const fn block_size(&self) -> usize {
+        self.block_size
+    }
+
+    /// Draft tokens proposed per round (`block_size - 1`: `7` or `15`).
+    #[must_use]
+    pub const fn drafts(&self) -> usize {
+        self.block_size - 1
+    }
+
+    /// Maximum session length this DFlash2 configuration can speculate to.
+    ///
+    /// SWA-only drafters (`!has_global()`) use fixed 4,096-token ring buffers and scale their RoPE table up to
+    /// `MAX_SESSION_TOKENS` (1,048,576). Hybrid global drafters are bounded by `GLOBAL_KPT * GLOBAL_PAGE` and
+    /// `COS_SIN_POS`.
+    #[must_use]
+    pub fn max_compiled_ctx(&self) -> usize {
+        if self.has_global() {
+            COS_SIN_POS
+                .saturating_sub(self.block_size)
+                .min(GLOBAL_KPT * GLOBAL_PAGE)
+        } else {
+            crate::dims::MAX_SESSION_TOKENS
+        }
+    }
+
+    /// RoPE table length required for `max_ctx` positions (`COS_SIN_POS` at `<= 262,144`, scaling up to
+    /// `MAX_COS_SIN_POS` at `1,048,576`).
+    #[must_use]
+    pub fn cos_sin_pos_for(&self, max_ctx: usize) -> usize {
+        (max_ctx + self.block_size).next_multiple_of(64).max(COS_SIN_POS)
     }
 
     /// Returns `true` if layer `li` uses `full_attention`.
@@ -340,5 +410,28 @@ mod tests {
     fn config_rejects_invalid_layer_type() {
         let j = r#"{"layer_types": ["sliding_attention","linear_attention","sliding_attention","sliding_attention","sliding_attention"]}"#;
         assert!(DFlash2Config::from_json(j).is_err());
+    }
+
+    #[test]
+    fn config_block_size_16_and_1m_rope() {
+        let j = r#"{
+            "layer_types": ["sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention"],
+            "dflash_config": {"block_size": 16}
+        }"#;
+        let cfg = DFlash2Config::from_json(j).unwrap();
+        assert_eq!(cfg.block_size(), 16);
+        assert_eq!(cfg.drafts(), 15);
+        assert_eq!(cfg.max_compiled_ctx(), 1_048_576);
+        assert_eq!(cfg.cos_sin_pos_for(262_144), COS_SIN_POS);
+        assert_eq!(cfg.cos_sin_pos_for(1_048_576), MAX_COS_SIN_POS);
+
+        let bad_size = r#"{"dflash_config": {"block_size": 12}}"#;
+        assert!(DFlash2Config::from_json(bad_size).is_err());
+
+        let bad_combo = r#"{
+            "layer_types": ["sliding_attention","full_attention","sliding_attention","sliding_attention","sliding_attention"],
+            "dflash_config": {"block_size": 16}
+        }"#;
+        assert!(DFlash2Config::from_json(bad_combo).is_err());
     }
 }

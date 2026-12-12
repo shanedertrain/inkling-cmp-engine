@@ -619,6 +619,30 @@ pub trait SpecRuntime {
             "this runtime has no Leviathan rejection sampler".to_owned(),
         ))
     }
+    /// Generalized exact Leviathan rejection + residual sampling for a drafter with `prop_k` draft slots per session
+    /// (`7` for `B=8` drafters, `15` for `B=16` drafters). Defaults to [`SpecRuntime::spec_accept_leviathan`] when
+    /// `prop_k == DRAFTS`.
+    ///
+    /// # Errors
+    ///
+    /// As [`SpecRuntime::spec_accept_leviathan`], or when `prop_k != DRAFTS` is not supported by this runtime.
+    fn spec_accept_leviathan_k(
+        &mut self,
+        bufs: &AcceptBufs,
+        prop: &ProposalBufs,
+        k: usize,
+        prop_k: usize,
+        params: &[DeviceSampling],
+        res: &mut Vec<i32>,
+    ) -> Result<(), RuntimeError> {
+        if prop_k == DRAFTS {
+            return self.spec_accept_leviathan(bufs, prop, k, params, res);
+        }
+        let _ = (bufs, prop, k, params, res);
+        Err(RuntimeError::request(format!(
+            "this runtime does not support Leviathan sampling with prop_k={prop_k}"
+        )))
+    }
     /// The probability-gated verify width of slots `0..n` (`engine.hpp` `verify_widths`): 1 + the leading drafts whose
     /// `conf` (f32 `[n][7]`, [`Drafter::conf`]) is at or above `tau` (the log of a probability), rounded up to 1 / 2 / 4
     /// / 8 rows, into `widths` (i32 `[n]` on the device) and `out` (one host sync). A runtime without the width kernel
@@ -640,6 +664,32 @@ pub trait SpecRuntime {
         Err(RuntimeError::request(
             "this runtime has no gated verify width".to_owned(),
         ))
+    }
+    /// Generalized probability-gated verify width for a drafter with `k` draft slots per session (`7` or `15`),
+    /// rounded up into `{1, 2, 4, 8, 12, 16}` clamped to `max_w`. Defaults to [`SpecRuntime::verify_widths`] when
+    /// `k == DRAFTS && max_w == DRAFTS + 1`.
+    ///
+    /// # Errors
+    ///
+    /// As [`SpecRuntime::verify_widths`], or when `k` / `max_w` is unsupported.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_widths_k(
+        &mut self,
+        conf: DevBuf,
+        tau: f32,
+        n: usize,
+        k: usize,
+        max_w: usize,
+        widths: DevBuf,
+        out: &mut Vec<i32>,
+    ) -> Result<(), RuntimeError> {
+        if k == DRAFTS && max_w == DRAFTS + 1 {
+            return self.verify_widths(conf, tau, n, widths, out);
+        }
+        let _ = (conf, tau, n, widths, out);
+        Err(RuntimeError::request(format!(
+            "this runtime has no gated verify width for k={k} max_w={max_w}"
+        )))
     }
     /// Coalesced verify widths + drafter drafts download in a single D2H sync: packs `[widths[0..n], drafts[0..7*n]]`
     /// into `packed` (`(1 + DRAFTS) * n` i32s on device) when supported, falling back to `verify_widths` + `download`.
@@ -666,6 +716,40 @@ pub trait SpecRuntime {
         } else {
             widths_out.clear();
             widths_out.resize(n, (DRAFTS + 1) as i32);
+        }
+        self.download(drafts, drafts_out)
+    }
+    /// Generalized coalesced verify widths + drafter drafts download for a drafter with `k` draft slots per session
+    /// (`7` or `15`), clamping gated widths to `max_w`. Defaults to [`SpecRuntime::verify_widths_and_drafts`] when
+    /// `k == DRAFTS && max_w == DRAFTS + 1`.
+    ///
+    /// # Errors
+    ///
+    /// As [`SpecRuntime::verify_widths_and_drafts`].
+    #[allow(clippy::too_many_arguments)]
+    fn verify_widths_and_drafts_k(
+        &mut self,
+        conf: Option<DevBuf>,
+        drafts: DevBuf,
+        tau: f32,
+        n: usize,
+        k: usize,
+        max_w: usize,
+        packed: DevBuf,
+        widths_out: &mut Vec<i32>,
+        drafts_out: &mut [i32],
+    ) -> Result<(), RuntimeError> {
+        if k == DRAFTS && max_w == DRAFTS + 1 {
+            return self.verify_widths_and_drafts(conf, drafts, tau, n, packed, widths_out, drafts_out);
+        }
+        if let Some(c) = conf {
+            let wbuf = packed
+                .i32s(0, n)
+                .ok_or_else(|| RuntimeError::request("packed buffer too small for widths".to_owned()))?;
+            self.verify_widths_k(c, tau, n, k, max_w, wbuf, widths_out)?;
+        } else {
+            widths_out.clear();
+            widths_out.resize(n, max_w.min(k + 1) as i32);
         }
         self.download(drafts, drafts_out)
     }
@@ -1091,8 +1175,12 @@ pub trait Drafter: std::fmt::Debug {
         let _ = sessions;
         Err(RuntimeError::request("this drafter drafts every session".to_owned()))
     }
-    /// The drafts `[sessions][7]` (i32) on the device.
+    /// The drafts `[sessions][draft_count]` (i32) on the device.
     fn drafts(&self) -> DevBuf;
+    /// Number of draft tokens proposed per session per round (`7` for `B=8` drafters, `15` for `B=16` DFlash2).
+    fn draft_count(&self) -> usize {
+        DRAFTS
+    }
     /// The cumulative log drafter probability of each session's drafts 0..i `[sessions][7]` (f32) on the device, of
     /// the session's last draft; `None` when the drafter was created with [`VerifyWidth::Full`] (no probability pass),
     /// which is the default.

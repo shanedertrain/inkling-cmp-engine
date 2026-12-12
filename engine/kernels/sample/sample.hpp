@@ -52,6 +52,23 @@ struct LeviathanArgs {
   int* out;                   // [rows] accepted draft token or residual/plain sample
 };
 
+// K-generalized LeviathanArgs for drafters with prop_k drafts per session (e.g., 7 or 15).
+struct LeviathanKArgs {
+  const float* lg;            // logit rows [rows][ld], the first `vocab` valid
+  int ld, vocab;
+  const SampleParam* par;     // [nseg] sampling controls
+  const int* lrow;            // [rows] call row index per logit row
+  const int* call_pos;        // [T] position of each call row
+  const int* call_seg;        // [T] segment index of each call row
+  const int* call_row0;       // [nseg] first call row of each segment
+  const int* call_slot;       // [nseg] engine slot of each segment
+  int nseg, T, prop_k;
+  const int* drafts;          // [max_slots][prop_k] drafted tokens
+  const int* prop_ids;        // [max_slots][prop_k][16] sparse proposal token ids
+  const unsigned int* prop_w; // [max_slots][prop_k][16] proposal weights summing to 2^22
+  int* out;                   // [rows] accepted draft token or residual/plain sample
+};
+
 // sample_rows_kernel over `rows` blocks on stream st (engine.cu)
 void launch_sample_rows(const SampleArgs& a, int rows, cudaStream_t st);
 void launch_sample_leviathan(const LeviathanArgs& a, int rows, cudaStream_t st);

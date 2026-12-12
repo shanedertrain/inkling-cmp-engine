@@ -969,7 +969,12 @@ impl Fwd<'_> {
         let any_pre = self.m.call.iter().any(|c| c.m > MAX_DEC_ROWS);
         let any_dec = self.m.call.iter().any(|c| c.m <= MAX_DEC_ROWS);
         let fused_qkv_pf = !reference && !tapping && any_pre;
-        let fused_qkv_dec = !reference && !tapping && !any_pre && self.m.dec_rows <= FUSED_ROWS;
+        let fused_qkv_dec = !reference && !tapping && !any_pre;
+        let qkvf_dec = if self.m.dec_rows <= FUSED_ROWS {
+            &a.qkvf
+        } else {
+            &a.qkvf_pf
+        };
         let nq = 2 * QD + NH * DREL + NH;
         let nk = KD + if l.full { 32 } else { 0 };
         let nt = nq + 2 * nk;
@@ -1006,9 +1011,9 @@ impl Fwd<'_> {
             } else if fused_qkv_dec {
                 let c = class(dec);
                 if pk_is_xq && pv_is_xq {
-                    self.run(c, (nt, H, H), px, o * H, H, &l.wqkv, 0, &a.qkvf, o * nt, nt, n)?;
+                    self.run(c, (nt, H, H), px, o * H, H, &l.wqkv, 0, qkvf_dec, o * nt, nt, n)?;
                 } else {
-                    self.run(c, (nq, H, H), px, o * H, H, &l.wqkv, 0, &a.qkvf, o * nt, nt, n)?;
+                    self.run(c, (nq, H, H), px, o * H, H, &l.wqkv, 0, qkvf_dec, o * nt, nt, n)?;
                     let shape = GemmShape {
                         n: nk as u32,
                         k: H as u32,
@@ -1025,7 +1030,7 @@ impl Fwd<'_> {
                             H as u32,
                             (tm * H) as u64,
                             &at(&l.wqkv, nq * H)?,
-                            &at(&a.qkvf, o * nt + nq)?,
+                            &at(qkvf_dec, o * nt + nq)?,
                             nt as u32,
                             n as u32,
                         )
@@ -1138,7 +1143,7 @@ impl Fwd<'_> {
                 .rt()?;
         } else if fused_qkv_dec {
             self.dev
-                .qkv_post_fused_rows(t, &a.qkvf, nt, &a.gate, &a.sink, &a.len, qp)
+                .qkv_post_fused_rows(t, qkvf_dec, nt, &a.gate, &a.sink, &a.len, qp)
                 .rt()?;
             self.dev.rel_logits_decode(t, &a.rel, &l.rel_proj, &a.rel_logits).rt()?;
         } else if !reference && any_pre {

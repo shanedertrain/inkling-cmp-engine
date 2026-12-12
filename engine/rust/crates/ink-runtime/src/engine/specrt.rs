@@ -172,7 +172,7 @@ impl Engine {
     fn accept_rows(
         &mut self,
         bufs: &AcceptBufs,
-        prop: Option<&ProposalBufs>,
+        prop: Option<(&ProposalBufs, usize)>,
         k: usize,
         params: Option<&[DeviceSampling]>,
         res: &mut Vec<i32>,
@@ -208,10 +208,15 @@ impl Engine {
         let lastfeat = b.typed::<ink_cuda::Bf16>(bufs.lastfeat, top * FEAT_ROW_BYTES / 2, "lastfeat")?;
         let cfeats = b.typed::<ink_cuda::Bf16>(bufs.cfeats, r * FEAT_ROW_BYTES / 2, "cfeats")?;
         match (params, prop) {
-            (Some(params), Some(pr)) => {
-                let prop_drafts = b.typed::<i32>(pr.drafts, top * DRAFTS, "prop_drafts")?;
-                let prop_ids = b.typed::<i32>(pr.ids, top * DRAFTS * 16, "prop_ids")?;
-                let prop_w = b.typed::<u32>(pr.weights, top * DRAFTS * 16, "prop_w")?;
+            (Some(params), Some((pr, prop_k))) => {
+                if !(1..=MAX_DRAFTS).contains(&prop_k) {
+                    return Err(RuntimeError::request(format!(
+                        "spec_accept_leviathan: prop_k must be 1..{MAX_DRAFTS}"
+                    )));
+                }
+                let prop_drafts = b.typed::<i32>(pr.drafts, top * prop_k, "prop_drafts")?;
+                let prop_ids = b.typed::<i32>(pr.ids, top * prop_k * 16, "prop_ids")?;
+                let prop_w = b.typed::<u32>(pr.weights, top * prop_k * 16, "prop_w")?;
                 drop(b);
                 if params.len() != s {
                     return Err(RuntimeError::request(format!(
@@ -234,22 +239,42 @@ impl Engine {
                     self.spec.last_samp_bytes.extend_from_slice(raw);
                 }
                 let a = &self.a;
-                self.spec_dev()
-                    .sample_leviathan(
-                        nlog,
-                        t,
-                        s,
-                        top,
-                        &a.logits,
-                        par,
-                        &a.logit_rows,
-                        (&a.pos, &a.seg, &a.row0, &a.slot),
-                        &prop_drafts,
-                        &prop_ids,
-                        &prop_w,
-                        &a.amax,
-                    )
-                    .rt()?;
+                if prop_k == DRAFTS {
+                    self.spec_dev()
+                        .sample_leviathan(
+                            nlog,
+                            t,
+                            s,
+                            top,
+                            &a.logits,
+                            par,
+                            &a.logit_rows,
+                            (&a.pos, &a.seg, &a.row0, &a.slot),
+                            &prop_drafts,
+                            &prop_ids,
+                            &prop_w,
+                            &a.amax,
+                        )
+                        .rt()?;
+                } else {
+                    self.spec_dev()
+                        .sample_leviathan_k(
+                            nlog,
+                            t,
+                            s,
+                            top,
+                            prop_k,
+                            &a.logits,
+                            par,
+                            &a.logit_rows,
+                            (&a.pos, &a.seg, &a.row0, &a.slot),
+                            &prop_drafts,
+                            &prop_ids,
+                            &prop_w,
+                            &a.amax,
+                        )
+                        .rt()?;
+                }
             }
             (Some(params), None) => {
                 drop(b);
@@ -387,7 +412,19 @@ impl SpecRuntime for Engine {
         params: &[DeviceSampling],
         res: &mut Vec<i32>,
     ) -> Res<()> {
-        self.accept_rows(bufs, Some(prop), k, Some(params), res)
+        self.accept_rows(bufs, Some((prop, DRAFTS)), k, Some(params), res)
+    }
+
+    fn spec_accept_leviathan_k(
+        &mut self,
+        bufs: &AcceptBufs,
+        prop: &ProposalBufs,
+        k: usize,
+        prop_k: usize,
+        params: &[DeviceSampling],
+        res: &mut Vec<i32>,
+    ) -> Res<()> {
+        self.accept_rows(bufs, Some((prop, prop_k)), k, Some(params), res)
     }
 
     fn verify_widths(&mut self, conf: ApiBuf, tau: f32, n: usize, widths: ApiBuf, out: &mut Vec<i32>) -> Res<()> {
@@ -401,6 +438,39 @@ impl SpecRuntime for Engine {
         let c = b.typed::<f32>(conf, n * DRAFTS, "conf")?;
         let w = b.typed::<i32>(widths, n, "widths")?;
         self.spec_dev().verify_widths(n, &c, tau, &w).rt()?;
+        out.clear();
+        out.resize(n, 0);
+        self.st.dtoh(out, &w).rt()
+    }
+
+    fn verify_widths_k(
+        &mut self,
+        conf: ApiBuf,
+        tau: f32,
+        n: usize,
+        k: usize,
+        max_w: usize,
+        widths: ApiBuf,
+        out: &mut Vec<i32>,
+    ) -> Res<()> {
+        if k == DRAFTS && max_w == DRAFTS + 1 {
+            return self.verify_widths(conf, tau, n, widths, out);
+        }
+        if n == 0 || n > self.mem.max_slots {
+            return Err(RuntimeError::request(format!(
+                "verify_widths_k: n must be 1..{}",
+                self.mem.max_slots
+            )));
+        }
+        if !(1..=MAX_DRAFTS).contains(&k) || !(1..=k + 1).contains(&max_w) {
+            return Err(RuntimeError::request(format!(
+                "verify_widths_k: invalid k={k} max_w={max_w}"
+            )));
+        }
+        let b = self.spec.bufs.borrow();
+        let c = b.typed::<f32>(conf, n * k, "conf")?;
+        let w = b.typed::<i32>(widths, n, "widths")?;
+        self.spec_dev().verify_widths_k(n, k, max_w, &c, tau, &w).rt()?;
         out.clear();
         out.resize(n, 0);
         self.st.dtoh(out, &w).rt()
@@ -439,6 +509,59 @@ impl SpecRuntime for Engine {
         let p = b.typed::<i32>(packed, total, "packed widths+drafts")?;
         self.spec_dev()
             .verify_widths_pack(n, c.as_ref(), Some(&d), tau, &p)
+            .rt()?;
+        drop(b);
+        self.spec.width_pack_host.resize(total, 0);
+        self.st.dtoh(&mut self.spec.width_pack_host, &p).rt()?;
+        widths_out.clear();
+        widths_out.extend_from_slice(&self.spec.width_pack_host[..n]);
+        drafts_out.copy_from_slice(&self.spec.width_pack_host[n..total]);
+        Ok(())
+    }
+
+    fn verify_widths_and_drafts_k(
+        &mut self,
+        conf: Option<ApiBuf>,
+        drafts: ApiBuf,
+        tau: f32,
+        n: usize,
+        k: usize,
+        max_w: usize,
+        packed: ApiBuf,
+        widths_out: &mut Vec<i32>,
+        drafts_out: &mut [i32],
+    ) -> Res<()> {
+        if k == DRAFTS && max_w == DRAFTS + 1 {
+            return self.verify_widths_and_drafts(conf, drafts, tau, n, packed, widths_out, drafts_out);
+        }
+        if n == 0 || n > self.mem.max_slots {
+            return Err(RuntimeError::request(format!(
+                "verify_widths_and_drafts_k: n must be 1..{}",
+                self.mem.max_slots
+            )));
+        }
+        if !(1..=MAX_DRAFTS).contains(&k) || !(1..=k + 1).contains(&max_w) {
+            return Err(RuntimeError::request(format!(
+                "verify_widths_and_drafts_k: invalid k={k} max_w={max_w}"
+            )));
+        }
+        let total = n * (1 + k);
+        if drafts_out.len() != n * k {
+            return Err(RuntimeError::request(format!(
+                "verify_widths_and_drafts_k: drafts_out len {}, expected {}",
+                drafts_out.len(),
+                n * k
+            )));
+        }
+        let b = self.spec.bufs.borrow();
+        let c = match conf {
+            Some(h) => Some(b.typed::<f32>(h, n * k, "conf")?),
+            None => None,
+        };
+        let d = b.typed::<i32>(drafts, n * k, "drafts")?;
+        let p = b.typed::<i32>(packed, total, "packed widths+drafts")?;
+        self.spec_dev()
+            .verify_widths_pack_k(n, k, max_w, c.as_ref(), Some(&d), tau, &p)
             .rt()?;
         drop(b);
         self.spec.width_pack_host.resize(total, 0);

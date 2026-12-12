@@ -5,15 +5,17 @@
 use bytemuck::{Pod, Zeroable};
 use ink_cuda::{Bf16, CudaError, DevBuf, LaunchCfg, Result, Stream};
 use ink_kernels::{
-    Df2EmbedBlockKernelArgs, Df2GlobalAttnE4m3SplitKernelArgs, Df2GroupedConvInKernelArgs,
+    Df2EmbedBlockB16KernelArgs, Df2EmbedBlockKernelArgs, Df2GlobalAttnE4m3SplitKernelArgs,
+    Df2GroupedConvInB16KernelArgs, Df2GroupedConvInKernelArgs, Df2GroupedConvOutResNormB16KernelArgs,
     Df2GroupedConvOutResNormKernelArgs, Df2KvNormRopeStoreGlobalE4m3KernelArgs, Df2KvNormRopeStoreKernelArgs,
-    Df2QkvNormRopeBlkKernelArgs, Df2RmsNormKernelArgs, Df2RopeTableKernelArgs, Df2SelectorWalkKernelArgs,
-    Df2SiluMulKernelArgs, Df2SwaAttnReduceKernelArgs, Df2SwaAttnSplitKernelArgs, Df2Topk16ChunkMaxKernelArgs,
-    Df2Topk16FilterKernelArgs, Df2Topk16Stage2KernelArgs, F16, KernelId, Kernels, Ptr, S2fPermuteFragI8Args,
-    S2fQuantRowsI8Args, s2f,
+    Df2QkvNormRopeBlkB16KernelArgs, Df2QkvNormRopeBlkKernelArgs, Df2RmsNormB16KernelArgs, Df2RmsNormKernelArgs,
+    Df2RopeTableKernelArgs, Df2SelectorWalkB16KernelArgs, Df2SelectorWalkKernelArgs, Df2SiluMulKernelArgs,
+    Df2SwaAttnReduceB16KernelArgs, Df2SwaAttnReduceKernelArgs, Df2SwaAttnSplitB16KernelArgs, Df2SwaAttnSplitKernelArgs,
+    Df2Topk16ChunkMaxB16KernelArgs, Df2Topk16ChunkMaxKernelArgs, Df2Topk16FilterKernelArgs, Df2Topk16Stage2KernelArgs,
+    F16, KernelId, Kernels, Ptr, S2fPermuteFragI8Args, S2fQuantRowsI8Args, s2f,
 };
 use ink_model::dflash2::{
-    ATTN_SMEM, BLK, CONV_PROJ_N, DRAFTS, GLOBAL_ATTN_SMEM, GLOBAL_KPT, GLOBAL_PAGE, H, HD, INTER, KVH, NH, RING,
+    ATTN_SMEM, BLK, BLK16, CONV_PROJ_N, GLOBAL_ATTN_SMEM, GLOBAL_KPT, GLOBAL_PAGE, H, HD, INTER, KVH, NH, RING,
     SEL_RANK, TOP_K, TOPK_CHUNKS,
 };
 use ink_model::drafter::XS;
@@ -203,26 +205,46 @@ impl Dev<'_> {
         sel: &DevBuf<i32>,
         out: &DevBuf<Bf16>,
         k: usize,
+        blk: usize,
     ) -> Result<()> {
         need(embed_norm, H, "df2 embed_norm")?;
         need(mask_emb, H, "df2 mask_emb")?;
         need(sel, k, "df2 sel")?;
-        need(out, k * BLK * H, "df2 embed out")?;
+        need(out, k * blk * H, "df2 embed out")?;
         // SAFETY: caller guarantees anchor[sel[0..k]] < VOCAB and sel[0..k] < n.
         unsafe {
-            self.k.df2_embed_block_kernel(
-                self.st,
-                cfg([k * BLK, 1, 1], 256),
-                Df2EmbedBlockKernelArgs {
-                    embed: Ptr::Buf(embed),
-                    embed_norm: Ptr::Buf(embed_norm),
-                    mask_emb: Ptr::Buf(mask_emb),
-                    anchor: Ptr::Buf(anchor),
-                    sel: Ptr::Buf(sel),
-                    out: Ptr::Buf(out),
-                    k: i(k),
-                },
-            )
+            match blk {
+                BLK => self.k.df2_embed_block_kernel(
+                    self.st,
+                    cfg([k * BLK, 1, 1], 256),
+                    Df2EmbedBlockKernelArgs {
+                        embed: Ptr::Buf(embed),
+                        embed_norm: Ptr::Buf(embed_norm),
+                        mask_emb: Ptr::Buf(mask_emb),
+                        anchor: Ptr::Buf(anchor),
+                        sel: Ptr::Buf(sel),
+                        out: Ptr::Buf(out),
+                        k: i(k),
+                    },
+                ),
+                BLK16 => self.k.df2_embed_block_b16_kernel(
+                    self.st,
+                    cfg([k * BLK16, 1, 1], 256),
+                    Df2EmbedBlockB16KernelArgs {
+                        embed: Ptr::Buf(embed),
+                        embed_norm: Ptr::Buf(embed_norm),
+                        mask_emb: Ptr::Buf(mask_emb),
+                        anchor: Ptr::Buf(anchor),
+                        sel: Ptr::Buf(sel),
+                        out: Ptr::Buf(out),
+                        k: i(k),
+                    },
+                ),
+                _ => Err(CudaError::Bounds {
+                    what: "df2 embed_block",
+                    detail: format!("unsupported block_size {blk}"),
+                }),
+            }
         }
     }
 
@@ -233,27 +255,43 @@ impl Dev<'_> {
         out: &DevBuf<Bf16>,
         rows: usize,
         skip_anchor: bool,
+        blk: usize,
     ) -> Result<()> {
         if rows == 0 {
             return Ok(());
         }
-        let src_rows = if skip_anchor { (rows / DRAFTS) * BLK } else { rows };
+        let drafts = blk - 1;
+        let src_rows = if skip_anchor { (rows / drafts) * blk } else { rows };
         need(x, src_rows * H, "df2 rms_norm x")?;
         need(w, H, "df2 rms_norm w")?;
         need(out, rows * H, "df2 rms_norm out")?;
         // SAFETY: x, w, out hold the checked rows * H elements.
         unsafe {
-            self.k.df2_rms_norm_kernel(
-                self.st,
-                cfg([rows, 1, 1], 256),
-                Df2RmsNormKernelArgs {
-                    x: Ptr::Buf(x),
-                    w: Ptr::Buf(w),
-                    out: Ptr::Buf(out),
-                    rows: i(rows),
-                    skip_anchor: i32::from(skip_anchor),
-                },
-            )
+            if skip_anchor && blk == BLK16 {
+                self.k.df2_rms_norm_b16_kernel(
+                    self.st,
+                    cfg([rows, 1, 1], 256),
+                    Df2RmsNormB16KernelArgs {
+                        x: Ptr::Buf(x),
+                        w: Ptr::Buf(w),
+                        out: Ptr::Buf(out),
+                        rows: i(rows),
+                        skip_anchor: 1,
+                    },
+                )
+            } else {
+                self.k.df2_rms_norm_kernel(
+                    self.st,
+                    cfg([rows, 1, 1], 256),
+                    Df2RmsNormKernelArgs {
+                        x: Ptr::Buf(x),
+                        w: Ptr::Buf(w),
+                        out: Ptr::Buf(out),
+                        rows: i(rows),
+                        skip_anchor: i32::from(skip_anchor),
+                    },
+                )
+            }
         }
     }
 
@@ -264,25 +302,43 @@ impl Dev<'_> {
         base: &DevBuf<Bf16>,
         out: &DevBuf<Bf16>,
         k: usize,
+        blk: usize,
     ) -> Result<()> {
-        let rows = k * BLK;
+        let rows = k * blk;
         need(h, rows * H, "df2 conv_in h")?;
         need(dyn_buf, rows * CONV_PROJ_N, "df2 conv_in dyn")?;
         need(base, 4 * H, "df2 conv_in base")?;
         need(out, rows * H, "df2 conv_in out")?;
         // SAFETY: all buffers hold rows * stride elements; tap 1 reads row-1 only when j > 0.
         unsafe {
-            self.k.df2_grouped_conv_in_kernel(
-                self.st,
-                cfg([rows, 1, 1], 256),
-                Df2GroupedConvInKernelArgs {
-                    h: Ptr::Buf(h),
-                    r#dyn: Ptr::Buf(dyn_buf),
-                    base: Ptr::Buf(base),
-                    out: Ptr::Buf(out),
-                    k: i(k),
-                },
-            )
+            match blk {
+                BLK => self.k.df2_grouped_conv_in_kernel(
+                    self.st,
+                    cfg([rows, 1, 1], 256),
+                    Df2GroupedConvInKernelArgs {
+                        h: Ptr::Buf(h),
+                        r#dyn: Ptr::Buf(dyn_buf),
+                        base: Ptr::Buf(base),
+                        out: Ptr::Buf(out),
+                        k: i(k),
+                    },
+                ),
+                BLK16 => self.k.df2_grouped_conv_in_b16_kernel(
+                    self.st,
+                    cfg([rows, 1, 1], 256),
+                    Df2GroupedConvInB16KernelArgs {
+                        h: Ptr::Buf(h),
+                        r#dyn: Ptr::Buf(dyn_buf),
+                        base: Ptr::Buf(base),
+                        out: Ptr::Buf(out),
+                        k: i(k),
+                    },
+                ),
+                _ => Err(CudaError::Bounds {
+                    what: "df2 grouped_conv_in",
+                    detail: format!("unsupported block_size {blk}"),
+                }),
+            }
         }
     }
 
@@ -298,13 +354,15 @@ impl Dev<'_> {
         f16_out: Option<&DevBuf<F16>>,
         k: usize,
         skip_anchor_norm: bool,
+        blk: usize,
     ) -> Result<()> {
-        let rows = k * BLK;
+        let rows = k * blk;
+        let drafts = blk - 1;
         need(sub, rows * H, "df2 conv_out sub")?;
         need(dyn_buf, rows * CONV_PROJ_N, "df2 conv_out dyn")?;
         need(base, 4 * H, "df2 conv_out base")?;
         need(residual, rows * H, "df2 conv_out residual")?;
-        let out_rows = if skip_anchor_norm { k * DRAFTS } else { rows };
+        let out_rows = if skip_anchor_norm { k * drafts } else { rows };
         if let Some(w) = norm_w {
             need(w, H, "df2 conv_out norm_w")?;
             let out = norm_out.ok_or_else(|| CudaError::Bounds {
@@ -318,21 +376,42 @@ impl Dev<'_> {
         }
         // SAFETY: all non-null buffers checked above.
         unsafe {
-            self.k.df2_grouped_conv_out_res_norm_kernel(
-                self.st,
-                cfg([rows, 1, 1], 256),
-                Df2GroupedConvOutResNormKernelArgs {
-                    sub: Ptr::Buf(sub),
-                    r#dyn: Ptr::Buf(dyn_buf),
-                    base: Ptr::Buf(base),
-                    residual: Ptr::Buf(residual),
-                    norm_w: norm_w.map_or(Ptr::Null, Ptr::Buf),
-                    norm_out: norm_out.map_or(Ptr::Null, Ptr::Buf),
-                    f16_out: f16_out.map_or(Ptr::Null, Ptr::Buf),
-                    k: i(k),
-                    skip_anchor_norm: i32::from(skip_anchor_norm),
-                },
-            )
+            match blk {
+                BLK => self.k.df2_grouped_conv_out_res_norm_kernel(
+                    self.st,
+                    cfg([rows, 1, 1], 256),
+                    Df2GroupedConvOutResNormKernelArgs {
+                        sub: Ptr::Buf(sub),
+                        r#dyn: Ptr::Buf(dyn_buf),
+                        base: Ptr::Buf(base),
+                        residual: Ptr::Buf(residual),
+                        norm_w: norm_w.map_or(Ptr::Null, Ptr::Buf),
+                        norm_out: norm_out.map_or(Ptr::Null, Ptr::Buf),
+                        f16_out: f16_out.map_or(Ptr::Null, Ptr::Buf),
+                        k: i(k),
+                        skip_anchor_norm: i32::from(skip_anchor_norm),
+                    },
+                ),
+                BLK16 => self.k.df2_grouped_conv_out_res_norm_b16_kernel(
+                    self.st,
+                    cfg([rows, 1, 1], 256),
+                    Df2GroupedConvOutResNormB16KernelArgs {
+                        sub: Ptr::Buf(sub),
+                        r#dyn: Ptr::Buf(dyn_buf),
+                        base: Ptr::Buf(base),
+                        residual: Ptr::Buf(residual),
+                        norm_w: norm_w.map_or(Ptr::Null, Ptr::Buf),
+                        norm_out: norm_out.map_or(Ptr::Null, Ptr::Buf),
+                        f16_out: f16_out.map_or(Ptr::Null, Ptr::Buf),
+                        k: i(k),
+                        skip_anchor_norm: i32::from(skip_anchor_norm),
+                    },
+                ),
+                _ => Err(CudaError::Bounds {
+                    what: "df2 grouped_conv_out_res_norm",
+                    detail: format!("unsupported block_size {blk}"),
+                }),
+            }
         }
     }
 
@@ -444,8 +523,9 @@ impl Dev<'_> {
         k_blk: &DevBuf<Bf16>,
         v_blk: &DevBuf<Bf16>,
         k: usize,
+        blk: usize,
     ) -> Result<()> {
-        let rows = k * BLK;
+        let rows = k * blk;
         need(qkv, rows * (NH + 2 * KVH) * HD, "df2 qkv")?;
         need(q_norm, HD, "df2 q_norm")?;
         need(k_norm, HD, "df2 k_norm")?;
@@ -453,24 +533,46 @@ impl Dev<'_> {
         need(q_blk, rows * NH * HD, "df2 q_blk")?;
         need(k_blk, rows * KVH * HD, "df2 k_blk")?;
         need(v_blk, rows * KVH * HD, "df2 v_blk")?;
-        // SAFETY: caller guarantees pos[sel[0..k]] + 7 < cos_sin_pos.
+        // SAFETY: caller guarantees pos[sel[0..k]] + (blk - 1) < cos_sin_pos.
         unsafe {
-            self.k.df2_qkv_norm_rope_blk_kernel(
-                self.st,
-                cfg([rows, NH + KVH, 1], HD),
-                Df2QkvNormRopeBlkKernelArgs {
-                    qkv: Ptr::Buf(qkv),
-                    q_norm: Ptr::Buf(q_norm),
-                    k_norm: Ptr::Buf(k_norm),
-                    cos_sin: Ptr::Buf(cos_sin),
-                    pos: Ptr::Buf(pos),
-                    sel: Ptr::Buf(sel),
-                    q_blk: Ptr::Buf(q_blk),
-                    k_blk: Ptr::Buf(k_blk),
-                    v_blk: Ptr::Buf(v_blk),
-                    k: i(k),
-                },
-            )
+            match blk {
+                BLK => self.k.df2_qkv_norm_rope_blk_kernel(
+                    self.st,
+                    cfg([rows, NH + KVH, 1], HD),
+                    Df2QkvNormRopeBlkKernelArgs {
+                        qkv: Ptr::Buf(qkv),
+                        q_norm: Ptr::Buf(q_norm),
+                        k_norm: Ptr::Buf(k_norm),
+                        cos_sin: Ptr::Buf(cos_sin),
+                        pos: Ptr::Buf(pos),
+                        sel: Ptr::Buf(sel),
+                        q_blk: Ptr::Buf(q_blk),
+                        k_blk: Ptr::Buf(k_blk),
+                        v_blk: Ptr::Buf(v_blk),
+                        k: i(k),
+                    },
+                ),
+                BLK16 => self.k.df2_qkv_norm_rope_blk_b16_kernel(
+                    self.st,
+                    cfg([rows, NH + KVH, 1], HD),
+                    Df2QkvNormRopeBlkB16KernelArgs {
+                        qkv: Ptr::Buf(qkv),
+                        q_norm: Ptr::Buf(q_norm),
+                        k_norm: Ptr::Buf(k_norm),
+                        cos_sin: Ptr::Buf(cos_sin),
+                        pos: Ptr::Buf(pos),
+                        sel: Ptr::Buf(sel),
+                        q_blk: Ptr::Buf(q_blk),
+                        k_blk: Ptr::Buf(k_blk),
+                        v_blk: Ptr::Buf(v_blk),
+                        k: i(k),
+                    },
+                ),
+                _ => Err(CudaError::Bounds {
+                    what: "df2 qkv_norm_rope_blk",
+                    detail: format!("unsupported block_size {blk}"),
+                }),
+            }
         }
     }
 
@@ -490,47 +592,87 @@ impl Dev<'_> {
         k: usize,
         sessions: usize,
         splits: usize,
+        blk: usize,
     ) -> Result<()> {
-        let rows = k * BLK;
+        let rows = k * blk;
+        let q_halves = blk / BLK;
         need(q_blk, rows * NH * HD, "df2 attn q_blk")?;
         need(k_blk, rows * KVH * HD, "df2 attn k_blk")?;
         need(v_blk, rows * KVH * HD, "df2 attn v_blk")?;
         need(k_ring, sessions * KVH * RING * HD, "df2 attn k_ring")?;
         need(v_ring, sessions * KVH * RING * HD, "df2 attn v_ring")?;
         need(sel, k, "df2 attn sel")?;
-        need(part_ml, k * KVH * splits * 32 * 2, "df2 attn part_ml")?;
-        need(part_o, k * KVH * splits * 32 * HD, "df2 attn part_o")?;
+        need(part_ml, k * KVH * q_halves * splits * 32 * 2, "df2 attn part_ml")?;
+        need(part_o, k * KVH * q_halves * splits * 32 * HD, "df2 attn part_o")?;
         need(out, rows * NH * HD, "df2 attn out")?;
         // SAFETY: all extents checked above; ATTN_SMEM configured at startup; sel[0..k] < sessions.
         unsafe {
-            self.k.df2_swa_attn_split_kernel(
-                self.st,
-                cfg_smem([splits, KVH, k], 128, ATTN_SMEM),
-                Df2SwaAttnSplitKernelArgs {
-                    q_blk: Ptr::Buf(q_blk),
-                    k_blk: Ptr::Buf(k_blk),
-                    v_blk: Ptr::Buf(v_blk),
-                    k_ring: Ptr::Buf(k_ring),
-                    v_ring: Ptr::Buf(v_ring),
-                    pos: Ptr::Buf(pos),
-                    sel: Ptr::Buf(sel),
-                    part_ml: Ptr::Buf(part_ml),
-                    part_o: Ptr::Buf(part_o),
-                    k: i(k),
-                    splits: i(splits),
-                },
-            )?;
-            self.k.df2_swa_attn_reduce_kernel(
-                self.st,
-                cfg([k * KVH * 32, 1, 1], HD),
-                Df2SwaAttnReduceKernelArgs {
-                    part_ml: Ptr::Buf(part_ml),
-                    part_o: Ptr::Buf(part_o),
-                    out: Ptr::Buf(out),
-                    k: i(k),
-                    splits: i(splits),
-                },
-            )
+            match blk {
+                BLK => {
+                    self.k.df2_swa_attn_split_kernel(
+                        self.st,
+                        cfg_smem([splits, KVH, k], 128, ATTN_SMEM),
+                        Df2SwaAttnSplitKernelArgs {
+                            q_blk: Ptr::Buf(q_blk),
+                            k_blk: Ptr::Buf(k_blk),
+                            v_blk: Ptr::Buf(v_blk),
+                            k_ring: Ptr::Buf(k_ring),
+                            v_ring: Ptr::Buf(v_ring),
+                            pos: Ptr::Buf(pos),
+                            sel: Ptr::Buf(sel),
+                            part_ml: Ptr::Buf(part_ml),
+                            part_o: Ptr::Buf(part_o),
+                            k: i(k),
+                            splits: i(splits),
+                        },
+                    )?;
+                    self.k.df2_swa_attn_reduce_kernel(
+                        self.st,
+                        cfg([k * KVH * 32, 1, 1], HD),
+                        Df2SwaAttnReduceKernelArgs {
+                            part_ml: Ptr::Buf(part_ml),
+                            part_o: Ptr::Buf(part_o),
+                            out: Ptr::Buf(out),
+                            k: i(k),
+                            splits: i(splits),
+                        },
+                    )
+                }
+                BLK16 => {
+                    self.k.df2_swa_attn_split_b16_kernel(
+                        self.st,
+                        cfg_smem([splits, KVH * 2, k], 128, ATTN_SMEM),
+                        Df2SwaAttnSplitB16KernelArgs {
+                            q_blk: Ptr::Buf(q_blk),
+                            k_blk: Ptr::Buf(k_blk),
+                            v_blk: Ptr::Buf(v_blk),
+                            k_ring: Ptr::Buf(k_ring),
+                            v_ring: Ptr::Buf(v_ring),
+                            pos: Ptr::Buf(pos),
+                            sel: Ptr::Buf(sel),
+                            part_ml: Ptr::Buf(part_ml),
+                            part_o: Ptr::Buf(part_o),
+                            k: i(k),
+                            splits: i(splits),
+                        },
+                    )?;
+                    self.k.df2_swa_attn_reduce_b16_kernel(
+                        self.st,
+                        cfg([k * KVH * 64, 1, 1], HD),
+                        Df2SwaAttnReduceB16KernelArgs {
+                            part_ml: Ptr::Buf(part_ml),
+                            part_o: Ptr::Buf(part_o),
+                            out: Ptr::Buf(out),
+                            k: i(k),
+                            splits: i(splits),
+                        },
+                    )
+                }
+                _ => Err(CudaError::Bounds {
+                    what: "df2 swa_attn",
+                    detail: format!("unsupported block_size {blk}"),
+                }),
+            }
         }
     }
 
@@ -641,6 +783,7 @@ impl Dev<'_> {
         cand_ids: &DevBuf<i32>,
         row_z: &DevBuf<f32>,
         rows: usize,
+        blk: usize,
     ) -> Result<()> {
         need(logits, rows * logit_stride, "df2 topk logits")?;
         need(chunk_max, rows * TOPK_CHUNKS, "df2 topk chunk_max")?;
@@ -653,20 +796,42 @@ impl Dev<'_> {
         need(row_z, rows, "df2 topk row_z")?;
         // SAFETY: all extents checked above; VALID_VOCAB <= logit_stride and logit_stride % 4 == 0.
         unsafe {
-            self.k.df2_topk16_chunk_max_kernel(
-                self.st,
-                cfg([rows, TOPK_CHUNKS, 1], 256),
-                Df2Topk16ChunkMaxKernelArgs {
-                    logits: Ptr::Buf(logits),
-                    chunk_max: Ptr::Buf(chunk_max),
-                    chunk_z: Ptr::Buf(chunk_z),
-                    cand_count: Ptr::Buf(cand_count),
-                    samp_temp: Ptr::Buf(samp_temp),
-                    sel: Ptr::Buf(sel),
-                    rows: i(rows),
-                    logit_stride: i(logit_stride),
-                },
-            )?;
+            match blk {
+                BLK => self.k.df2_topk16_chunk_max_kernel(
+                    self.st,
+                    cfg([rows, TOPK_CHUNKS, 1], 256),
+                    Df2Topk16ChunkMaxKernelArgs {
+                        logits: Ptr::Buf(logits),
+                        chunk_max: Ptr::Buf(chunk_max),
+                        chunk_z: Ptr::Buf(chunk_z),
+                        cand_count: Ptr::Buf(cand_count),
+                        samp_temp: Ptr::Buf(samp_temp),
+                        sel: Ptr::Buf(sel),
+                        rows: i(rows),
+                        logit_stride: i(logit_stride),
+                    },
+                )?,
+                BLK16 => self.k.df2_topk16_chunk_max_b16_kernel(
+                    self.st,
+                    cfg([rows, TOPK_CHUNKS, 1], 256),
+                    Df2Topk16ChunkMaxB16KernelArgs {
+                        logits: Ptr::Buf(logits),
+                        chunk_max: Ptr::Buf(chunk_max),
+                        chunk_z: Ptr::Buf(chunk_z),
+                        cand_count: Ptr::Buf(cand_count),
+                        samp_temp: Ptr::Buf(samp_temp),
+                        sel: Ptr::Buf(sel),
+                        rows: i(rows),
+                        logit_stride: i(logit_stride),
+                    },
+                )?,
+                _ => {
+                    return Err(CudaError::Bounds {
+                        what: "df2 topk16",
+                        detail: format!("unsupported block_size {blk}"),
+                    });
+                }
+            }
             self.k.df2_topk16_filter_kernel(
                 self.st,
                 cfg([rows, TOPK_CHUNKS, 1], 256),
@@ -719,46 +884,78 @@ impl Dev<'_> {
         conf_mode: i32,
         k: usize,
         sessions: usize,
+        blk: usize,
     ) -> Result<()> {
-        need(cand_ids, k * DRAFTS * TOP_K, "df2 sel cand_ids")?;
-        need(unary, k * DRAFTS * TOP_K, "df2 sel unary")?;
-        need(row_z, k * DRAFTS, "df2 sel row_z")?;
-        need(hp, k * DRAFTS * SEL_RANK, "df2 sel hp")?;
+        let draft_n = blk - 1;
+        need(cand_ids, k * draft_n * TOP_K, "df2 sel cand_ids")?;
+        need(unary, k * draft_n * TOP_K, "df2 sel unary")?;
+        need(row_z, k * draft_n, "df2 sel row_z")?;
+        need(hp, k * draft_n * SEL_RANK, "df2 sel hp")?;
         need(pos, sessions, "df2 sel pos")?;
         need(sel, k, "df2 sel")?;
         need(samp_temp, sessions, "df2 samp_temp")?;
         need(samp_top_p, sessions, "df2 samp_top_p")?;
         need(samp_seed, sessions, "df2 samp_seed")?;
-        need(drafts, sessions * DRAFTS, "df2 drafts")?;
-        need(prop_ids, sessions * DRAFTS * TOP_K, "df2 prop_ids")?;
-        need(prop_w, sessions * DRAFTS * TOP_K, "df2 prop_w")?;
-        need(conf, sessions * DRAFTS, "df2 conf")?;
+        need(drafts, sessions * draft_n, "df2 drafts")?;
+        need(prop_ids, sessions * draft_n * TOP_K, "df2 prop_ids")?;
+        need(prop_w, sessions * draft_n * TOP_K, "df2 prop_w")?;
+        need(conf, sessions * draft_n, "df2 conf")?;
         // SAFETY: cand_ids < VALID_VOCAB < VOCAB_PAD, anchor[sel[0..k]] < VALID_VOCAB, sel[0..k] < sessions.
         unsafe {
-            self.k.df2_selector_walk_kernel(
-                self.st,
-                cfg([k, 1, 1], 512),
-                Df2SelectorWalkKernelArgs {
-                    cand_ids: Ptr::Buf(cand_ids),
-                    unary: Ptr::Buf(unary),
-                    row_z: Ptr::Buf(row_z),
-                    hp: Ptr::Buf(hp),
-                    pred_cb: Ptr::Buf(pred_cb),
-                    succ_cb: Ptr::Buf(succ_cb),
-                    anchor: Ptr::Buf(anchor),
-                    pos: Ptr::Buf(pos),
-                    sel: Ptr::Buf(sel),
-                    samp_temp: Ptr::Buf(samp_temp),
-                    samp_top_p: Ptr::Buf(samp_top_p),
-                    samp_seed: Ptr::Buf(samp_seed),
-                    drafts: Ptr::Buf(drafts),
-                    prop_ids: Ptr::Buf(prop_ids),
-                    prop_w: Ptr::Buf(prop_w),
-                    conf: Ptr::Buf(conf),
-                    conf_mode,
-                    k: i(k),
-                },
-            )
+            match blk {
+                BLK => self.k.df2_selector_walk_kernel(
+                    self.st,
+                    cfg([k, 1, 1], 512),
+                    Df2SelectorWalkKernelArgs {
+                        cand_ids: Ptr::Buf(cand_ids),
+                        unary: Ptr::Buf(unary),
+                        row_z: Ptr::Buf(row_z),
+                        hp: Ptr::Buf(hp),
+                        pred_cb: Ptr::Buf(pred_cb),
+                        succ_cb: Ptr::Buf(succ_cb),
+                        anchor: Ptr::Buf(anchor),
+                        pos: Ptr::Buf(pos),
+                        sel: Ptr::Buf(sel),
+                        samp_temp: Ptr::Buf(samp_temp),
+                        samp_top_p: Ptr::Buf(samp_top_p),
+                        samp_seed: Ptr::Buf(samp_seed),
+                        drafts: Ptr::Buf(drafts),
+                        prop_ids: Ptr::Buf(prop_ids),
+                        prop_w: Ptr::Buf(prop_w),
+                        conf: Ptr::Buf(conf),
+                        conf_mode,
+                        k: i(k),
+                    },
+                ),
+                BLK16 => self.k.df2_selector_walk_b16_kernel(
+                    self.st,
+                    cfg([k, 1, 1], 512),
+                    Df2SelectorWalkB16KernelArgs {
+                        cand_ids: Ptr::Buf(cand_ids),
+                        unary: Ptr::Buf(unary),
+                        row_z: Ptr::Buf(row_z),
+                        hp: Ptr::Buf(hp),
+                        pred_cb: Ptr::Buf(pred_cb),
+                        succ_cb: Ptr::Buf(succ_cb),
+                        anchor: Ptr::Buf(anchor),
+                        pos: Ptr::Buf(pos),
+                        sel: Ptr::Buf(sel),
+                        samp_temp: Ptr::Buf(samp_temp),
+                        samp_top_p: Ptr::Buf(samp_top_p),
+                        samp_seed: Ptr::Buf(samp_seed),
+                        drafts: Ptr::Buf(drafts),
+                        prop_ids: Ptr::Buf(prop_ids),
+                        prop_w: Ptr::Buf(prop_w),
+                        conf: Ptr::Buf(conf),
+                        conf_mode,
+                        k: i(k),
+                    },
+                ),
+                _ => Err(CudaError::Bounds {
+                    what: "df2 selector_walk",
+                    detail: format!("unsupported block_size {blk}"),
+                }),
+            }
         }
     }
 }

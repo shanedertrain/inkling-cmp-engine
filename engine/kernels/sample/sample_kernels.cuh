@@ -696,5 +696,213 @@ __global__ void __launch_bounds__(kSampT) sample_leviathan_kernel(LeviathanArgs 
   if (t == 0) a.out[r] = s.tok >= 0 ? s.tok : amax;
 }
 
+// K-generalized exact Leviathan rejection + residual sampling for prop_k drafts per session (7 or 15).
+__global__ void __launch_bounds__(kSampT) sample_leviathan_k_kernel(LeviathanKArgs a) {
+  __shared__ SampShared s;
+  __shared__ int s_pid[kLevTopK];
+  __shared__ unsigned int s_pq[kLevTopK];
+  __shared__ unsigned long long s_qlo[kLevTopK];
+  __shared__ unsigned long long s_qhi[kLevTopK];
+  __shared__ unsigned long long s_rlo, s_rhi;
+  __shared__ int s_accept;
+
+  const int r = blockIdx.x, t = threadIdx.x;
+  const int c_row = a.lrow[r];
+  const int pi = a.call_seg[c_row];
+  const int pos = a.call_pos[c_row] + 1;
+  const SampleParam p = a.par[pi];
+  const float* x = a.lg + (size_t)r * a.ld;
+  const int V = a.vocab;
+
+  float bv = -INFINITY;
+  int bi = 0x7fffffff;
+  for (int c = t; c < V; c += kSampT) {
+    const float v = x[c];
+    if (v > bv || (v == bv && c < bi)) { bv = v; bi = c; }
+  }
+  for (int o = 16; o > 0; o >>= 1) {
+    const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+    const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+  }
+  if ((t & 31) == 0) { s.sv[t >> 5] = bv; s.si[t >> 5] = bi; }
+  __syncthreads();
+  if (t == 0) {
+    for (int w = 1; w < kSampT / 32; ++w)
+      if (s.sv[w] > bv || (s.sv[w] == bv && s.si[w] < bi)) { bv = s.sv[w]; bi = s.si[w]; }
+    s.sv[0] = bv;
+    s.si[0] = bi;
+    s.nlist = 0;
+  }
+  __syncthreads();
+  bv = s.sv[0];
+  bi = s.si[0];
+  const int amax = bi == 0x7fffffff ? 0 : bi;
+  unsigned flags = 0;
+  if (p.greedy || bi == 0x7fffffff) {
+    if (t == 0) a.out[r] = amax;
+    return;
+  }
+
+  const SampRow q{x, V, bv, p.temperature == 1.0f ? 1.0f : __frcp_rn(p.temperature), p.wmin};
+  unsigned long long ac = 0, am = 0;
+  if (t == 0) s.nlist = 0;
+  __syncthreads();
+  for (int b0 = 0; b0 < V; b0 += kSampT) {
+    const int c = b0 + t;
+    const unsigned k = c < V ? samp_key(x[c], q.M, q.T, q.wmin) : 0u;
+    if (k) { ++ac; am += samp_w(k); }
+    const bool in = k >= kSampListKey;
+    const unsigned bal = __ballot_sync(0xffffffffu, in);
+    if (bal) {
+      const int lane = t & 31, lead = __ffs(bal) - 1;
+      int base = 0;
+      if (lane == lead) base = atomicAdd(&s.nlist, __popc(bal));
+      base = __shfl_sync(0xffffffffu, base, lead);
+      const int i = base + __popc(bal & ((1u << lane) - 1));
+      if (in && i < kSampListCap) s.list[i] = k;
+    }
+  }
+  const unsigned long long cnt_all = samp_sum(ac, s), mass_all = samp_sum(am, s);
+  SampList L{kSampListKey, kSampKeyEnd, min(s.nlist, kSampListCap), s.nlist > kSampListCap};
+  unsigned tau = 1;
+  unsigned long long W = mass_all, kept = 0;
+  if (p.top_k > 0 && cnt_all > (unsigned long long)p.top_k) {
+    tau = samp_select(s, q, false, (unsigned long long)p.top_k, 1u, &L, &kept, &flags);
+    W = samp_measure(s, q, L, true, tau);
+  }
+  if (p.p24 < (1u << 24)) {
+    const unsigned long long hi = __umul64hi(W, (unsigned long long)p.p24), lo = W * (unsigned long long)p.p24;
+    unsigned long long target = (hi << 40) | (lo >> 24);
+    target += (lo & 0xffffffull) != 0;
+    target = max(target, 1ull);
+    tau = samp_select(s, q, true, target, tau, &L, &kept, &flags);
+    W = kept;
+  }
+
+  const int r0 = a.call_row0[pi];
+  const int slot = a.call_slot[pi];
+  const int k_draft = (pi + 1 < a.nseg ? a.call_row0[pi + 1] : a.T) - r0 - 1;
+  const int j = c_row - r0;
+  const int pk = a.prop_k;
+  const int d = (j >= 0 && j < k_draft && j < pk) ? a.drafts[(size_t)slot * pk + j] : -1;
+
+  if (d < 0 || d >= V) {
+    const unsigned long long R = samp_uniform(W, p.seed, (unsigned)pos);
+    unsigned long long mine = 0;
+    for (int c = t; c < V; c += kSampT) {
+      const unsigned k = samp_key(x[c], q.M, q.T, q.wmin);
+      if (k >= tau && k) mine += samp_w(k);
+    }
+    unsigned long long total = 0;
+    const unsigned long long ex = samp_scan(mine, s, &total);
+    if (t == 0) s.tok = -1;
+    __syncthreads();
+    if (total == W && mine && R >= ex && R - ex < mine) {
+      unsigned long long acc = ex;
+      for (int c = t; c < V; c += kSampT) {
+        const unsigned k = samp_key(x[c], q.M, q.T, q.wmin);
+        if (k >= tau && k) {
+          const unsigned long long w = samp_w(k);
+          if (R - acc < w) { s.tok = c; break; }
+          acc += w;
+        }
+      }
+    }
+    __syncthreads();
+    if (t == 0) a.out[r] = s.tok >= 0 ? s.tok : amax;
+    return;
+  }
+
+  if (t < kLevTopK) {
+    const size_t pbase = ((size_t)slot * pk + (size_t)j) * kLevTopK + (size_t)t;
+    s_pid[t] = a.prop_ids[pbase];
+    const unsigned int qw = a.prop_w[pbase];
+    s_pq[t] = qw;
+    const SampU128 qs = u128_mul_u64_u32(W, qw);
+    s_qlo[t] = qs.lo;
+    s_qhi[t] = qs.hi;
+  }
+  __syncthreads();
+
+  if (t == 0) {
+    unsigned int q_d = 0u;
+    for (int m = 0; m < kLevTopK; ++m) {
+      if (s_pid[m] == d) { q_d = s_pq[m]; break; }
+    }
+    if (q_d == 0u) {
+      s_accept = -1;
+    } else {
+      const unsigned kd = samp_key(x[d], q.M, q.T, q.wmin);
+      const unsigned long long wd = (kd && kd >= tau) ? samp_w(kd) : 0ull;
+      const SampU128 p_d{wd * kLevQtot, 0ull};
+      const SampU128 q_ds = u128_mul_u64_u32(W, q_d);
+      if (!u128_lt(p_d, q_ds)) {
+        s_accept = 1;
+      } else if (wd == 0ull) {
+        s_accept = 0;
+      } else {
+        const SampU128 U = samp_uniform_u128(q_ds, p.seed, (unsigned)pos, kLevPurposeRej);
+        s_accept = u128_lt(U, p_d) ? 1 : 0;
+      }
+    }
+  }
+  __syncthreads();
+
+  if (s_accept == 1) {
+    if (t == 0) a.out[r] = d;
+    return;
+  }
+
+  auto res_weight = [&](int c) -> unsigned long long {
+    const unsigned k = samp_key(x[c], q.M, q.T, q.wmin);
+    if (!(k && k >= tau)) return 0ull;
+    const unsigned long long pc = samp_w(k) * kLevQtot;
+    if (s_accept == -1) return pc;
+#pragma unroll
+    for (int m = 0; m < kLevTopK; ++m) {
+      if (c == s_pid[m]) {
+        return (s_qhi[m] == 0ull && pc > s_qlo[m]) ? (pc - s_qlo[m]) : 0ull;
+      }
+    }
+    return pc;
+  };
+
+  SampU128 mine{0ull, 0ull};
+  for (int c = t; c < V; c += kSampT) {
+    const unsigned long long rw = res_weight(c);
+    if (rw) mine = u128_add(mine, SampU128{rw, 0ull});
+  }
+  SampU128 total{0ull, 0ull};
+  const SampU128 ex = samp_scan_u128(mine, s, &total);
+  if (t == 0) {
+    s.tok = -1;
+    if (total.hi != 0ull || total.lo != 0ull) {
+      const SampU128 R = samp_uniform_u128(total, p.seed, (unsigned)pos, kLevPurposeRes);
+      s_rlo = R.lo;
+      s_rhi = R.hi;
+    } else {
+      s_rlo = 0ull;
+      s_rhi = 0ull;
+    }
+  }
+  __syncthreads();
+  const SampU128 R{s_rlo, s_rhi};
+  const SampU128 ex_end = u128_add(ex, mine);
+  if ((mine.hi != 0ull || mine.lo != 0ull) && !u128_lt(R, ex) && u128_lt(R, ex_end)) {
+    SampU128 acc = ex;
+    for (int c = t; c < V; c += kSampT) {
+      const unsigned long long rw = res_weight(c);
+      if (rw) {
+        const SampU128 next = u128_add(acc, SampU128{rw, 0ull});
+        if (u128_lt(R, next)) { s.tok = c; break; }
+        acc = next;
+      }
+    }
+  }
+  __syncthreads();
+  if (t == 0) a.out[r] = s.tok >= 0 ? s.tok : amax;
+}
+
 }  // namespace
 }  // namespace ink
