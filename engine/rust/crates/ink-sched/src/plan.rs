@@ -45,6 +45,10 @@ pub struct Segment {
     pub sampling: SamplingParams,
     /// Where the segment's emitted tokens end.
     pub stop: Stop,
+    /// Whether a sampling [`SegKind::Prefill`] segment should snapshot the slot's rollback checkpoint and saved token
+    /// row. True for the initial prompt's final prefill chunk; false for mid-stream forced-token injections so the
+    /// clean pre-turn prompt checkpoint is preserved (`0081`).
+    pub take_checkpoint: bool,
     /// A segment that samples, of a constrained request: a handle to a boxed clone of the request's constraint in its
     /// current state, which the runtime turns into the sampling row's allow-mask. Such a segment has one row when it
     /// decodes. `None`: nothing is masked.
@@ -173,6 +177,10 @@ pub struct SegResult {
     pub logprobs: Vec<TokenLogprobs>,
     /// Host time spent computing this segment's allow-masks (all zeros for an unconstrained segment).
     pub masks: MaskStats,
+    /// Pure drafter-head tokens proposed on this decode round (`0` when not speculating or when verbatim lookup fired).
+    pub head_draft_proposed: u16,
+    /// Pure drafter-head tokens accepted on this decode round (used by adaptive reasoning effort; `0` when lookup fired).
+    pub head_draft_accepted: u16,
 }
 
 /// Why a sequence ended.

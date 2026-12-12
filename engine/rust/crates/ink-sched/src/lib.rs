@@ -19,6 +19,7 @@ mod plan;
 mod pool;
 mod runtime;
 mod scheduler;
+mod think;
 
 pub use config::{Config, PrefillOrder, PrefixReuse, WidthHook};
 pub use engine_backend::{EngineBackend, SpawnError};
@@ -30,3 +31,4 @@ pub use scheduler::{
     AddError, ConfigError, Counters, InvariantError, PromptLimits, Scheduler, pa_max_splits_cap,
     pa_partials_cap_fallback,
 };
+pub use think::{InterventionKind, ThinkIntervention, ThinkState, detect_think_loop, recent_diversity};

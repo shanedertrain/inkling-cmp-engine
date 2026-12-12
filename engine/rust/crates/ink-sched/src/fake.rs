@@ -152,11 +152,21 @@ impl ModelRuntime for FakeRuntime {
                 Vec::new()
             };
             let masks = self.mask_override.get(&g.seq).copied().unwrap_or_default();
+            let (head_draft_proposed, head_draft_accepted) = if g.kind == SegKind::Decode && g.width > 1 {
+                (
+                    u16::try_from(g.width - 1).unwrap_or(u16::MAX),
+                    u16::try_from(tokens.len().saturating_sub(1)).unwrap_or(u16::MAX),
+                )
+            } else {
+                (0, 0)
+            };
             out.push(SegResult {
                 seq: g.seq,
                 tokens,
                 logprobs,
                 masks,
+                head_draft_proposed,
+                head_draft_accepted,
             });
         }
         self.last_step_ms = self.step_cost_ms(plan);

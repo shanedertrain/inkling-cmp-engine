@@ -268,6 +268,15 @@ for G in $GPUS; do
   if [ "$KV_FP8" = "1" ]; then
     ARGS+=(--kv-fp8)
   fi
+  if [ "$AUTO_THINK_LANDING" = "1" ]; then
+    ARGS+=(--auto-think-landing --auto-answer-reserve "$AUTO_ANSWER_RESERVE")
+  fi
+  if [ "$ADAPTIVE_EFFORT" = "1" ]; then
+    ARGS+=(--adaptive-effort --adaptive-tiers "$ADAPTIVE_TIERS")
+  fi
+  if [ "$LOOP_GUARD" = "1" ]; then
+    ARGS+=(--loop-guard)
+  fi
   if [ -n "$EXTRA_ARGS" ]; then
     # shellcheck disable=SC2206
     ARGS+=($EXTRA_ARGS)

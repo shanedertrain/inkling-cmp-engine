@@ -5,12 +5,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ink_backend::{BackendMetrics, GenRequest, SLOW_CONSTRAINT, SamplingParams, TokenConstraint};
+use ink_backend::{BackendMetrics, GenRequest, SLOW_CONSTRAINT, SamplingParams, ThinkControl, TokenConstraint};
 
 use crate::config::{Config, PrefillOrder, PrefixReuse};
 use crate::plan::{Finish, RowMasks, SegKind, SegResult, Segment, SeqEvent, StepPlan, Stop};
 use crate::pool::PagePool;
 use crate::runtime::Drafting;
+use crate::think::{InterventionKind, ThinkState};
 
 /// Largest session cap: the model's maximum context.
 /// Must equal `ink_model::dims::MAX_SESSION_TOKENS`; pinned by test `ceiling_in_sched_and_model` (ink-server).
@@ -209,6 +210,11 @@ struct Seq {
     mask_total_micros: u64,
     /// The slowest single mask computation, in microseconds.
     mask_max_micros: u64,
+    /// Per-sequence thinking budget, two-stage warnings, loop guard, and adaptive reasoning state.
+    think: Option<ThinkState>,
+    /// Whether this sequence's post-decode KV is clean enough to adopt directly on a later turn (`0081`).
+    /// Cleared when forced warn/wrap/loop injection fired or the turn ended on length truncation.
+    keep_decoded: bool,
 }
 
 impl Seq {
@@ -640,6 +646,8 @@ impl Scheduler {
             mask_count: 0,
             mask_total_micros: 0,
             mask_max_micros: 0,
+            think: r.think.filter(ThinkControl::is_active).map(ThinkState::new),
+            keep_decoded: true,
         };
         self.seqs.insert(s.id, s);
         Ok(())
@@ -778,8 +786,10 @@ impl Scheduler {
             // a parked sequence that is a prefix of this prompt is taken over (moved); any other match shares pages
             // a parked sequence that is a prefix of the prompt is resumed whole, its reply's decode-row K/V included
             // (owner, 2026-11-24: not bit-equal to a cold prefill of those tokens, KL <= 1e-5 gated by ink-inv)
-            let adoptable =
-                q.st == St::Parked && m == q.num_computed && (!exact_only || (q.ring_valid && q.slot.is_some()));
+            let adoptable = q.st == St::Parked
+                && q.keep_decoded
+                && m == q.num_computed
+                && (!exact_only || (q.ring_valid && q.slot.is_some()));
             if adoptable && m > adopt.map_or(0, |a| a.1) {
                 adopt = Some((id, m));
             } else if !exact_only && m > share.map_or(0, |a| a.1) {
@@ -999,6 +1009,10 @@ impl Scheduler {
                 max_tokens: to_u32(s.max_new),
                 masked: s.min_masked.clone(),
             },
+            take_checkpoint: kind == SegKind::Prefill
+                && samples
+                && s.generated == 0
+                && s.think.as_ref().is_none_or(|t| !t.was_forced()),
             allowed: if samples {
                 s.constraint
                     .as_ref()
@@ -1275,6 +1289,11 @@ impl Scheduler {
             release_slot(&mut self.slot_owner, &mut s);
             return;
         }
+        if !s.keep_decoded && self.cfg.prefix_reuse == PrefixReuse::Shared {
+            // In Shared mode (external pages), drop poisoned forced/truncated decode tokens so later turns
+            // only share the clean pre-turn prompt prefix (`0081`).
+            s.num_computed = s.num_computed.min(s.prompt_len);
+        }
         s.tokens.truncate(s.num_computed);
         if self.cfg.trim_parked_pages {
             self.pool.release(&mut s.pages, ceil_div(s.num_computed, pg));
@@ -1282,12 +1301,19 @@ impl Scheduler {
         s.st = St::Parked;
         s.last_use_ms = now_ms;
         s.ring_valid = s.slot.is_some() && !s.reset_slot_pending;
-        // an older parked copy of the same session that is a prefix of this one is redundant
+        // an older parked copy of the same session that is a prefix of this one is redundant;
+        // compare against the clean usable prefix when `keep_decoded` is false so a poisoned/truncated turn
+        // never evicts a deeper clean sibling (`0081`)
+        let effective_len = if s.keep_decoded {
+            s.num_computed
+        } else {
+            s.checkpoint.unwrap_or(s.prompt_len).min(s.num_computed)
+        };
         let drop_ids: Vec<u64> = self
             .seqs
             .values()
             .filter(|q| q.st == St::Parked && !q.session.is_empty() && q.session == s.session && q.salt == s.salt)
-            .filter(|q| common_prefix(&q.tokens[..q.num_computed], &s.tokens) == q.num_computed)
+            .filter(|q| common_prefix(&q.tokens[..q.num_computed], &s.tokens[..effective_len]) == q.num_computed)
             .map(|q| q.id)
             .collect();
         self.seqs.insert(id, s);
@@ -1340,12 +1366,17 @@ impl Scheduler {
                         s.num_computed += n;
                         self.ctr.spec_draft += (width - 1) as u64;
                         self.ctr.spec_accepted += (n - 1) as u64;
+                        if let (Some(r), Some(th)) = (r, s.think.as_mut())
+                            && r.head_draft_proposed > 0
+                        {
+                            th.observe_draft_round(r.head_draft_proposed, r.head_draft_accepted);
+                        }
                     }
                 }
                 SegKind::Prefill => {
                     s.num_computed += width;
-                    if g.samples {
-                        // the runtime takes a checkpoint after a prefill segment that samples (`slot_rollback`)
+                    if g.samples && g.take_checkpoint {
+                        // the runtime takes a checkpoint after the prompt's final prefill segment (`slot_rollback`)
                         s.checkpoint = Some(s.num_computed);
                     }
                     toks.truncate(usize::from(g.samples));
@@ -1357,21 +1388,63 @@ impl Scheduler {
             if toks.is_empty() && mask_error.is_none() {
                 continue;
             }
-            let rejected = s.constraint.as_mut().and_then(|c| {
+            let mut rejected = s.constraint.as_mut().and_then(|c| {
                 toks.iter()
                     .find_map(|&t| c.advance(u32::try_from(t).unwrap_or(u32::MAX)).err())
             });
             s.tokens.extend_from_slice(&toks);
             s.generated += toks.len();
             self.ctr.generation_tokens += toks.len() as u64;
+            let mut cap = s.tokens.len() as u64 >= self.cfg.session_cap_tokens;
+            let mut stopped = toks.last().is_some_and(|&t| g.stop.stops_at(t, s.generated));
+            // In-stream thinking budget, two-stage wrap-up notes, loop guard, and adaptive promotion:
+            // appended tokens stay uncomputed (`num_computed < tokens.len() - 1`) so the next step feeds
+            // `[last_emitted, forced...]` in one prefill call without overwriting the pre-turn checkpoint.
+            if rejected.is_none()
+                && mask_error.is_none()
+                && !cap
+                && !stopped
+                && s.generated < s.max_new
+                && let Some(th) = s.think.as_mut()
+            {
+                let lps = r.map(|r| r.logprobs.as_slice()).unwrap_or(&[]);
+                if let Some(iv) = th.on_tokens(&s.tokens[s.prompt_len..], &toks, lps) {
+                    let room_new = s.max_new.saturating_sub(s.generated);
+                    let room_cap = (self.cfg.session_cap_tokens as usize).saturating_sub(s.tokens.len());
+                    let room = room_new.min(room_cap);
+                    let mut forced = iv.tokens;
+                    if forced.len() > room {
+                        if matches!(iv.kind, InterventionKind::BudgetClose | InterventionKind::LoopClose)
+                            && room >= 1
+                            && let Some(&close_end) = forced.last()
+                        {
+                            forced.truncate(room - 1);
+                            forced.push(close_end);
+                        } else {
+                            forced.truncate(room);
+                        }
+                    }
+                    if !forced.is_empty() {
+                        rejected = s.constraint.as_mut().and_then(|c| {
+                            forced
+                                .iter()
+                                .find_map(|&t| c.advance(u32::try_from(t).unwrap_or(u32::MAX)).err())
+                        });
+                        s.tokens.extend_from_slice(&forced);
+                        s.generated += forced.len();
+                        self.ctr.generation_tokens += forced.len() as u64;
+                        toks.extend_from_slice(&forced);
+                        cap = s.tokens.len() as u64 >= self.cfg.session_cap_tokens;
+                        stopped = toks.last().is_some_and(|&t| g.stop.stops_at(t, s.generated));
+                    }
+                }
+            }
             let num_cached_tokens = if s.first_event_sent {
                 None
             } else {
                 s.first_event_sent = true;
                 Some(to_u32(s.cached))
             };
-            let cap = s.tokens.len() as u64 >= self.cfg.session_cap_tokens;
-            let stopped = toks.last().is_some_and(|&t| g.stop.stops_at(t, s.generated));
             let finish = if let Some(e) = rejected {
                 Some(Finish::Error(format!("constrained decoding: {e}")))
             } else if let Some(e) = mask_error {
@@ -1383,6 +1456,13 @@ impl Scheduler {
             } else {
                 None
             };
+            if let Some(f) = &finish {
+                let has_decoded_kv = s.num_computed > s.prompt_len;
+                let ended_length =
+                    matches!(f, Finish::SessionCap) || (s.generated >= s.max_new && !stopped && !s.stop_ids.is_empty());
+                let forced = s.think.as_ref().is_some_and(ThinkState::was_forced);
+                s.keep_decoded = !has_decoded_kv || (!ended_length && !forced);
+            }
             events.push(SeqEvent {
                 seq: g.seq,
                 tokens: toks,

@@ -20,6 +20,7 @@ use crate::constrain::{JsonVocab, ReplyJson, response_format, strict_tools};
 use crate::error::ApiError;
 use crate::gen_params::{GenParams, int, parse_gen, present, truthy_field};
 use crate::stats::FrontendStats;
+use crate::think::{EncodedThink, RequestThinkOverrides, build_think_control};
 
 /// `json.dumps(value, ensure_ascii=False, separators=(",", ":"))`: how every body is written.
 pub(crate) fn dump(value: &Value) -> String {
@@ -131,6 +132,8 @@ pub struct Frontend {
     pub(crate) tables: Arc<ParserTables>,
     /// Every token's bytes for `response_format` JSON, indexed once.
     json: Arc<JsonVocab>,
+    /// Pre-encoded thinking-budget notes, close sequence, and adaptive backtracking cues.
+    encoded_think: EncodedThink,
     pub(crate) cfg: ServerConfig,
     pub(crate) backend: Arc<dyn Backend>,
     pub(crate) hooks: Hooks,
@@ -167,6 +170,7 @@ impl Frontend {
         ChatRenderer::new(&tok).map_err(FrontendError::Tokenizer)?;
         let ids = SpecialIds::from_tokenizer(&tok).map_err(FrontendError::Tokenizer)?;
         let json = Arc::new(JsonVocab::new(&tok, &ids));
+        let encoded_think = EncodedThink::from_tokenizer(&tok, &ids, &cfg.think);
         let specials = if cfg.model_dir.as_os_str().is_empty() {
             Vec::new()
         } else {
@@ -178,6 +182,7 @@ impl Frontend {
             tok,
             tables,
             json,
+            encoded_think,
             cfg,
             backend,
             hooks,
@@ -265,10 +270,42 @@ impl Frontend {
         if !body.is_object() {
             return Err(ApiError::bad_request("Request body must be a JSON object"));
         }
-        let params = ink_text::resolve_chat_params(&body)?;
+        let mut params = ink_text::resolve_chat_params(&body)?;
+        let req_effort = present(&body, "reasoning_effort").and_then(Value::as_str);
+        let kwargs_effort = body
+            .get("chat_template_kwargs")
+            .and_then(|k| k.get("reasoning_effort"))
+            .filter(|v| !v.is_null());
+        let adaptive_mode = req_effort == Some("auto")
+            || (req_effort.is_none() && kwargs_effort.is_none() && self.cfg.think.adaptive_effort);
+        if adaptive_mode {
+            // Render `"auto"` with the `max` effort template (`0.99`) so `"auto"` and `"max"`
+            // produce bit-exact identical prompts and preserve KV prefix cache across turns (`0079`).
+            params.reasoning_effort = self.cfg.think.adaptive_template_effort;
+        }
         let renderer = ChatRenderer::new(&self.tok).map_err(|e| ApiError::internal(e.to_string()))?;
         let prompt = renderer.render(&params)?;
         let mut opts = parse_gen(&body, prompt.len(), &self.cfg, true)?;
+        let opt_pos_u32 = |key: &str| -> Result<Option<u32>, ApiError> {
+            let Some(v) = present(&body, key) else {
+                return Ok(None);
+            };
+            let n = int(v, key)?;
+            if n < 0 {
+                return Err(ApiError::bad_param(format!("{key} must be >= 0"), key));
+            }
+            Ok((n > 0).then(|| u32::try_from(n).unwrap_or(u32::MAX)))
+        };
+        let think_overrides = RequestThinkOverrides {
+            thinking_budget: opt_pos_u32("thinking_budget")?,
+            adaptive_min_budget: opt_pos_u32("adaptive_min_budget")?,
+            thinking_warn_at: opt_pos_u32("thinking_warn_at")?,
+            thinking_warn2_at: opt_pos_u32("thinking_warn2_at")?,
+            adaptive_mode,
+            think_off: params.reasoning_effort == 0.0,
+        };
+        let max_new = u32::try_from(opts.stop.max_tokens).unwrap_or(u32::MAX);
+        opts.think = build_think_control(&self.cfg.think, &self.encoded_think, max_new, think_overrides);
         let content = response_format(&body, text)?;
         let tool = strict_tools(&body, text)?;
         if content.is_some() {
@@ -470,6 +507,7 @@ impl Frontend {
             sampling: opts.sampling.clone(),
             priority: opts.priority,
             constraint: opts.constraint.clone(),
+            think: opts.think.clone(),
         }
     }
 

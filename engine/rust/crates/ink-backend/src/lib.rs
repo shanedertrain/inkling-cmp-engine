@@ -7,12 +7,14 @@
 #![forbid(unsafe_code)]
 
 mod mock;
+mod think;
 
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use mock::{Ending, Generator, MockBackend, Script};
+pub use think::{AdaptiveThink, ThinkControl};
 
 /// Sampling controls of one request.
 #[derive(Debug, Clone, PartialEq)]
@@ -136,6 +138,8 @@ pub struct GenRequest {
     pub priority: i32,
     /// Restricts the output tokens (`response_format` JSON); `None`: unconstrained.
     pub constraint: Option<Box<dyn TokenConstraint>>,
+    /// Per-request thinking budget, two-stage soft landing, repetition loop guard, and optional adaptive effort ladder.
+    pub think: Option<ThinkControl>,
 }
 
 /// Logprobs of one generated position.

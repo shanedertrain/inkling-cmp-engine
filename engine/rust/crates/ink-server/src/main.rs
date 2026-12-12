@@ -35,7 +35,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
 use ink_api::http::{bind_loopback, router};
-use ink_api::{Frontend, Hooks, ServerConfig};
+use ink_api::{Frontend, Hooks, ServerConfig, ThinkConfig};
 use ink_backend::{Backend, MockBackend, Script};
 use ink_record::{Component, ComponentName, Identity, Source};
 use ink_rt_api::{
@@ -220,6 +220,43 @@ struct Cli {
     /// Write one JSON line per step and phase (scheduler, runtime) with host timings to this file.
     #[arg(long)]
     step_log: Option<PathBuf>,
+    /// Enable two-stage soft thinking-budget landing (`thinking_budget = max_tokens - min(reserve, max_tokens/4)`)
+    /// for chat requests that omit `thinking_budget` (also via `INK_AUTO_THINK_LANDING=1`).
+    #[arg(long)]
+    auto_think_landing: bool,
+    /// Minimum answer token headroom reserved by `--auto-think-landing` and `--adaptive-effort`
+    /// (also via `INK_AUTO_ANSWER_RESERVE`).
+    #[arg(long, default_value_t = 4096)]
+    auto_answer_reserve: u32,
+    /// Enable engine-native adaptive reasoning effort when `reasoning_effort` is omitted
+    /// (also via `INK_ADAPTIVE_EFFORT=1`; explicit `reasoning_effort="auto"` always activates).
+    #[arg(long)]
+    adaptive_effort: bool,
+    /// Comma-separated intermediate adaptive thinking tiers before the request ceiling
+    /// (also via `INK_ADAPTIVE_TIERS`).
+    #[arg(long, default_value = "1024,4096")]
+    adaptive_tiers: String,
+    /// DFlash2 head acceptance EMA threshold below which adaptive effort promotes a tier
+    /// (also via `INK_ADAPTIVE_CONF_THR`).
+    #[arg(long, default_value_t = 0.38)]
+    adaptive_conf_thr: f32,
+    /// Trailing 256-token backtracking cue count threshold for adaptive effort promotion (`0` disables;
+    /// also via `INK_ADAPTIVE_CUE_THR`).
+    #[arg(long, default_value_t = 2)]
+    adaptive_cue_thr: u16,
+    /// Detect repeating token cycles inside `<|content_thinking|>` and force a clean close
+    /// (also via `INK_LOOP_GUARD=1`).
+    #[arg(long)]
+    loop_guard: bool,
+    /// Stage-1 thinking check-in percentage of budget (`0` disables; also via `INK_THINK_WARN_PCT`).
+    #[arg(long, default_value_t = 60)]
+    think_warn_pct: u32,
+    /// Absolute token cap on stage-1 check-in offset (`0` disables; also via `INK_THINK_WARN_MAX`).
+    #[arg(long, default_value_t = 32_768)]
+    think_warn_max: u32,
+    /// Stage-2 final wrap-up percentage of budget (`0` disables; also via `INK_THINK_WARN2_PCT`).
+    #[arg(long, default_value_t = 85)]
+    think_warn2_pct: u32,
 }
 
 /// `--max-model-len`: the model's maximum context is the ceiling; 0 is not a limit.
@@ -594,6 +631,78 @@ fn engine_backend(cli: &Cli) -> Result<(EngineBackend, Source)> {
     Ok((backend, identity))
 }
 
+fn env_bool(key: &str) -> Option<bool> {
+    let v = std::env::var(key).ok()?;
+    match v.trim() {
+        "1" | "true" | "TRUE" | "yes" | "on" => Some(true),
+        "0" | "false" | "FALSE" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_tiers(spec: &str) -> Vec<u32> {
+    spec.split(',')
+        .filter_map(|p| p.trim().parse::<u32>().ok())
+        .filter(|&v| v > 0)
+        .collect()
+}
+
+/// Resolves server-wide thinking controls from CLI flags and `INK_*` environment variables.
+fn build_think_config(cli: &Cli) -> ThinkConfig {
+    let mut cfg = ThinkConfig {
+        auto_think_landing: env_bool("INK_AUTO_THINK_LANDING").unwrap_or(cli.auto_think_landing),
+        auto_answer_reserve: std::env::var("INK_AUTO_ANSWER_RESERVE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(cli.auto_answer_reserve),
+        adaptive_effort: env_bool("INK_ADAPTIVE_EFFORT").unwrap_or(cli.adaptive_effort),
+        adaptive_tiers: parse_tiers(
+            &std::env::var("INK_ADAPTIVE_TIERS").unwrap_or_else(|_| cli.adaptive_tiers.clone()),
+        ),
+        adaptive_conf_thr: std::env::var("INK_ADAPTIVE_CONF_THR")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|&v| v.is_finite() && v > 0.0 && v < 1.0)
+            .unwrap_or(cli.adaptive_conf_thr),
+        adaptive_cue_thr: std::env::var("INK_ADAPTIVE_CUE_THR")
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .unwrap_or(cli.adaptive_cue_thr),
+        loop_guard: env_bool("INK_LOOP_GUARD").unwrap_or(cli.loop_guard),
+        think_warn1_pct: std::env::var("INK_THINK_WARN_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(cli.think_warn_pct),
+        think_warn1_max: std::env::var("INK_THINK_WARN_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(cli.think_warn_max),
+        think_warn2_pct: std::env::var("INK_THINK_WARN2_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(cli.think_warn2_pct),
+        ..ThinkConfig::default()
+    };
+    if let Ok(v) = std::env::var("INK_ADAPTIVE_NLL_THR")
+        && let Ok(n) = v.trim().parse::<f32>()
+        && n.is_finite()
+        && n > 0.0
+    {
+        cfg.adaptive_nll_thr = n;
+    }
+    if let Ok(v) = std::env::var("INK_THINK_WARN") {
+        cfg.think_warn1_text = if v == "0" { String::new() } else { v };
+    }
+    if let Ok(v) = std::env::var("INK_THINK_WARN2") {
+        cfg.think_warn2_text = if v == "0" { String::new() } else { v };
+    }
+    if let Ok(v) = std::env::var("INK_THINK_WRAP") {
+        cfg.think_wrap_text = if v == "0" { String::new() } else { v };
+    }
+    cfg
+}
+
 /// The body of `/version`: the build line and the identity of the process (`ink-record`). `runtime` is the model
 /// runtime's identity; `None` without one (mock and fake back ends: the entry is then this build).
 fn version_body(kind: BackendKind, runtime: Option<Source>) -> Result<String> {
@@ -700,6 +809,22 @@ async fn main() -> Result<()> {
             (Arc::new(engine), Some(vocab), Some(identity), cap)
         }
     };
+    let think = build_think_config(&cli);
+    if think.auto_think_landing || think.adaptive_effort || think.loop_guard {
+        tracing::info!(
+            auto_think_landing = think.auto_think_landing,
+            auto_answer_reserve = think.auto_answer_reserve,
+            adaptive_effort = think.adaptive_effort,
+            adaptive_tiers = ?think.adaptive_tiers,
+            adaptive_conf_thr = think.adaptive_conf_thr,
+            adaptive_cue_thr = think.adaptive_cue_thr,
+            loop_guard = think.loop_guard,
+            think_warn1_pct = think.think_warn1_pct,
+            think_warn1_max = think.think_warn1_max,
+            think_warn2_pct = think.think_warn2_pct,
+            "inference-time thinking controls active"
+        );
+    }
     let cfg = ServerConfig {
         served_model_name: cli.served_model_name.clone(),
         model_dir: cli.model_dir.clone(),
@@ -707,6 +832,7 @@ async fn main() -> Result<()> {
         prompt_tokens_details: cli.enable_prompt_tokens_details,
         system_fingerprint: cli.system_fingerprint.clone(),
         vocab_size,
+        think,
         ..ServerConfig::default()
     };
     let fe = Frontend::new(tok, cfg, Arc::clone(&backend), Hooks::default())?;
@@ -887,6 +1013,45 @@ mod tests {
         assert_eq!(s.pool_tokens, 2528 * 1024);
         assert_eq!(s.session_cap_tokens, 1_048_576);
         assert_eq!(engine_max_session_tokens(&c, &s), 1_048_576);
+    }
+
+    #[test]
+    fn think_cli_flags_populate_think_config() {
+        let c = cli(&[]);
+        let d = super::build_think_config(&c);
+        assert!(!d.auto_think_landing);
+        assert!(!d.adaptive_effort);
+        assert!(!d.loop_guard);
+        assert_eq!(d.auto_answer_reserve, 4096);
+        assert_eq!(d.adaptive_tiers, vec![1024, 4096]);
+
+        let c = cli(&[
+            "--auto-think-landing",
+            "--auto-answer-reserve",
+            "2048",
+            "--adaptive-effort",
+            "--adaptive-tiers",
+            "512,2048,8192",
+            "--adaptive-conf-thr",
+            "0.42",
+            "--adaptive-cue-thr",
+            "3",
+            "--loop-guard",
+            "--think-warn-pct",
+            "55",
+            "--think-warn2-pct",
+            "80",
+        ]);
+        let t = super::build_think_config(&c);
+        assert!(t.auto_think_landing);
+        assert_eq!(t.auto_answer_reserve, 2048);
+        assert!(t.adaptive_effort);
+        assert_eq!(t.adaptive_tiers, vec![512, 2048, 8192]);
+        assert!((t.adaptive_conf_thr - 0.42).abs() < 1e-6);
+        assert_eq!(t.adaptive_cue_thr, 3);
+        assert!(t.loop_guard);
+        assert_eq!(t.think_warn1_pct, 55);
+        assert_eq!(t.think_warn2_pct, 80);
     }
 
     #[test]

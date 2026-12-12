@@ -10,6 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ink_parse::IdFactory;
 
+use crate::think::ThinkConfig;
+
 /// What the front end reports about itself and enforces on every request.
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -30,6 +32,8 @@ pub struct ServerConfig {
     /// The model's vocabulary size as the runtime reports it: `/v1/completions` refuses prompt token ids at or above
     /// it with HTTP 400 (vLLM `validate_token_ids`). `None`: no model behind the back end, ids are not checked.
     pub vocab_size: Option<u32>,
+    /// Thinking budget, soft landing, loop guard, and adaptive reasoning effort controls.
+    pub think: ThinkConfig,
 }
 
 impl Default for ServerConfig {
@@ -43,6 +47,7 @@ impl Default for ServerConfig {
             system_fingerprint: "ink-srv".to_owned(),
             eos_token_id: 200_006,
             vocab_size: None,
+            think: ThinkConfig::default(),
         }
     }
 }

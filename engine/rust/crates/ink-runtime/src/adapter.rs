@@ -495,6 +495,8 @@ impl RuntimeAdapter {
                     tokens: vec![token],
                     logprobs,
                     masks: mask_stats[i],
+                    head_draft_proposed: 0,
+                    head_draft_accepted: 0,
                 });
                 sampled = Some(token);
                 k += 1;
@@ -515,9 +517,10 @@ impl RuntimeAdapter {
         let kept: Vec<u32> = segs.iter().map(|g| g.width).collect();
         self.rt.commit(&kept).map_err(step_error)?;
         if self.caps.slot_rollback {
-            // the end of a prompt is where the next turn of the session can resume
+            // the end of a prompt is where the next turn of the session can resume; mid-stream forced-token
+            // injections pass `take_checkpoint = false` so the clean pre-turn prompt checkpoint is preserved
             for (i, g) in segs.iter().enumerate() {
-                if !(g.kind == SegKind::Prefill && g.samples) {
+                if !(g.kind == SegKind::Prefill && g.samples && g.take_checkpoint) {
                     continue;
                 }
                 let ck = self
@@ -606,6 +609,8 @@ impl RuntimeAdapter {
                 tokens: vec![token],
                 logprobs,
                 masks: mask_stats[i],
+                head_draft_proposed: 0,
+                head_draft_accepted: 0,
             });
             self.rt.commit(&[0]).map_err(step_error)?;
         }

@@ -27,8 +27,10 @@ pub mod http;
 mod logprobs;
 mod run;
 mod stats;
+pub mod think;
 
 pub use config::{Hooks, RequestMeta, ServerConfig};
 pub use error::{ApiError, ErrorKind};
 pub use frontend::{ChatPrepared, CompletionPrepared, Frontend, FrontendError, Prepared, Response};
 pub use stats::FrontendStats;
+pub use think::{AutoLanding, ThinkConfig, auto_think_landing, build_adaptive_tiers};

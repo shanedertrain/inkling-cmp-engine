@@ -707,6 +707,15 @@ impl Speculation {
                 self.dirty = true;
             }
             kept.push(u32::try_from(n).expect("at most 16 rows"));
+            let lookup_fired = self.lookup_len > 0 && self.lookup_start[g.slot] != usize::MAX;
+            let (head_draft_proposed, head_draft_accepted) = if lookup_fired {
+                (0, 0)
+            } else {
+                (
+                    u16::try_from(self.drafter_k).unwrap_or(u16::MAX),
+                    u16::try_from(n.saturating_sub(1)).unwrap_or(u16::MAX),
+                )
+            };
             out[i] = (
                 dev[s].rows,
                 SegResult {
@@ -714,6 +723,8 @@ impl Speculation {
                     tokens: emitted,
                     logprobs: Vec::new(),
                     masks: mask_stats[i],
+                    head_draft_proposed,
+                    head_draft_accepted,
                 },
             );
         }

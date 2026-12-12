@@ -21,6 +21,11 @@ _ENV_CPUS="${CPUS-}"
 _ENV_DFLASH2_DIR="${DFLASH2_DIR-}"
 _ENV_AUTO_TUNE="${AUTO_TUNE-}"
 _ENV_GEMM_ALGOS="${GEMM_ALGOS-}"
+_ENV_AUTO_THINK_LANDING="${AUTO_THINK_LANDING-}"
+_ENV_AUTO_ANSWER_RESERVE="${AUTO_ANSWER_RESERVE-}"
+_ENV_ADAPTIVE_EFFORT="${ADAPTIVE_EFFORT-}"
+_ENV_ADAPTIVE_TIERS="${ADAPTIVE_TIERS-}"
+_ENV_LOOP_GUARD="${LOOP_GUARD-}"
 _ENV_EXTRA_ARGS="${EXTRA_ARGS-}"
 _ENV_IMAGE="${IMAGE-}"
 _ENV_CUDA_IMAGE="${CUDA_IMAGE-}"
@@ -47,6 +52,11 @@ fi
 [ -n "$_ENV_DFLASH2_DIR" ] && DFLASH2_DIR="$_ENV_DFLASH2_DIR"
 [ -n "$_ENV_AUTO_TUNE" ]   && AUTO_TUNE="$_ENV_AUTO_TUNE"
 [ -n "$_ENV_GEMM_ALGOS" ]  && GEMM_ALGOS="$_ENV_GEMM_ALGOS"
+[ -n "$_ENV_AUTO_THINK_LANDING" ]  && AUTO_THINK_LANDING="$_ENV_AUTO_THINK_LANDING"
+[ -n "$_ENV_AUTO_ANSWER_RESERVE" ] && AUTO_ANSWER_RESERVE="$_ENV_AUTO_ANSWER_RESERVE"
+[ -n "$_ENV_ADAPTIVE_EFFORT" ]     && ADAPTIVE_EFFORT="$_ENV_ADAPTIVE_EFFORT"
+[ -n "$_ENV_ADAPTIVE_TIERS" ]      && ADAPTIVE_TIERS="$_ENV_ADAPTIVE_TIERS"
+[ -n "$_ENV_LOOP_GUARD" ]          && LOOP_GUARD="$_ENV_LOOP_GUARD"
 [ -n "$_ENV_EXTRA_ARGS" ]  && EXTRA_ARGS="$_ENV_EXTRA_ARGS"
 [ -n "$_ENV_IMAGE" ]       && IMAGE="$_ENV_IMAGE"
 [ -n "$_ENV_CUDA_IMAGE" ]  && CUDA_IMAGE="$_ENV_CUDA_IMAGE"
@@ -78,6 +88,16 @@ DFLASH2_DIR="${DFLASH2_DIR:-}"
 # AUTO_TUNE=auto uses hardware-keyed gemm-cache/gemm-algos-sm<SM>-<VRAM>g-m<CHUNK>.json (runs ink-tune once per unseen profile).
 AUTO_TUNE="${AUTO_TUNE:-auto}"
 GEMM_ALGOS="${GEMM_ALGOS:-}"
+# Optional inference-time thinking controls (ported from lotar/dunno-engine):
+#   AUTO_THINK_LANDING=1: reserve AUTO_ANSWER_RESERVE tokens for the final answer (thinking_budget = max_tokens - reserve)
+#   ADAPTIVE_EFFORT=1:    enable engine-native elastic reasoning effort when reasoning_effort is omitted
+#                         (explicit reasoning_effort="auto" always activates regardless of this toggle)
+#   LOOP_GUARD=1:         detect repeating cycles inside <think> and force a clean close
+AUTO_THINK_LANDING="${AUTO_THINK_LANDING:-0}"
+AUTO_ANSWER_RESERVE="${AUTO_ANSWER_RESERVE:-4096}"
+ADAPTIVE_EFFORT="${ADAPTIVE_EFFORT:-0}"
+ADAPTIVE_TIERS="${ADAPTIVE_TIERS:-1024,4096}"
+LOOP_GUARD="${LOOP_GUARD:-0}"
 EXTRA_ARGS="${EXTRA_ARGS:-}"
 
 IMAGE="${IMAGE:-inkling-cmp-engine:v1.4.0}"
