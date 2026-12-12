@@ -52,6 +52,8 @@ Serve Thinking Machines Lab's **[Inkling-2-Mini](https://huggingface.co/thinking
 
 <img src="docs/diagrams/bench-v15-photon-fitq.png" alt="Inkling-2-Mini on 1x CMP 170HX (180 W): FITQ v1.0.3 decode progression, Easy-54 coding throughput, and Target-Anchored PHOTON C=8 long-context scaling" width="100%" />
 
+<img src="docs/diagrams/bench-speed-concurrency.png" alt="Inkling-2-Mini on 1x CMP 170HX (180 W vs 250 W): Decode Speed and Per-User Interactivity vs Concurrency (c=1..16)" width="100%" />
+
 Solo-chassis verified measurements on FF-unlocked NVIDIA CMP 170HX (`180 W`, air-cooled, `<= 76 °C` HBM):
 
 - **`inkling-cmp-engine` (native NVFP4/MXFP8, lossless BF16 KV):** `Easy-54` reaches **`39.10 tasks/min`** (`53.7/54` avg in `82.3 s`), and `--drafter-arch photon` (`C=8`) cuts drafter global KV `8x` (`2.03 -> 0.254 GiB`), lifts `10x256K` **`+10.5%`** (`630.1` vs `570.2 tok/s`, `3.21x` faster draft), and unlocks **`12x256K`** (`546.1 tok/s`) where full-global OOMs (`0 / 9,600` greedy token diffs).
