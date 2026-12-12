@@ -212,69 +212,139 @@ def build_decode_chart():
 
 
 # =============================================================================
-# Chart 2: Cold Prefill Curve (4K..120K) + Hardware-Adaptive KV Cache Capacity
+# Chart 2: Cold Prefill Scaling (4K..1M, 140-250 W) + Adaptive KV Capacity
 # =============================================================================
 def build_prefill_kv_chart():
-    fig, (ax_pf, ax_kv) = plt.subplots(1, 2, figsize=(15.5, 5.6), dpi=200,
-                                       gridspec_kw={"width_ratios": [1.22, 1.0], "wspace": 0.24,
-                                                    "left": 0.06, "right": 0.975, "top": 0.82, "bottom": 0.14})
+    fig, (ax_pf, ax_kv) = plt.subplots(
+        1, 2, figsize=(16.6, 6.2), dpi=220,
+        gridspec_kw={"width_ratios": [1.34, 0.96], "wspace": 0.21,
+                     "left": 0.055, "right": 0.98, "top": 0.815, "bottom": 0.13},
+    )
 
     fig.suptitle(
-        "Cold Prefill Scaling (4K–120K) & Hardware-Adaptive Auto-Sized KV Capacity",
-        fontsize=15, fontweight="bold", color=TEXT, y=0.945,
+        "Cold Prefill Scaling (4K–1M Context, 140–250 W) & Hardware-Adaptive KV Capacity",
+        fontsize=14.6, fontweight="bold", color=TEXT, y=0.952,
     )
     fig.text(
-        0.5, 0.888,
-        "GPU 7 (124 SM, 80 GiB, chunk=8192, prof=0) vs 70-SM baselines · Auto-sized KV pages across 40–96 GiB CMP 170HX silicon outcomes",
-        ha="center", fontsize=10.2, color=MUTED,
+        0.5, 0.895,
+        "1x FF-unlocked CMP 170HX · Native NVFP4/MXFP8 (4K–120K) & Companion FITQ v1.0.3 (4K–1.00M, 100% needle recall) · Auto-sized KV (40–96 GiB)",
+        ha="center", fontsize=9.8, color=MUTED,
     )
 
-    # Left panel: Cold prefill curve
+    # Consistent palette with bench-speed-concurrency.py
+    c_eng_180 = "#3fb950"   # emerald green: inkling-cmp-engine 180 W
+    c_eng_140 = "#58a6ff"   # cool blue: inkling-cmp-engine 140 W
+    c_fitq_180 = "#f0b429"  # amber gold: FITQ v1.0.3 180 W (full 4K-1M curve)
+    c_fitq_250 = "#c084fc"  # bright violet: FITQ v1.0.3 250 W community ref
+    c_bf16_1m = "#38bdf8"   # sky cyan: FITQ 1M bf16 KV point
+
+    # ---------------- Left panel: Cold Prefill Curve (4K -> 1M, log2 axis) ----------------
     style_ax(ax_pf)
-    ctxs = ["4096", "8192", "16384", "32768", "65536", "122880"]
-    ctx_labels = ["4K", "8K", "16K", "32K", "64K", "120K"]
-    x = np.arange(len(ctxs))
+    ax_pf.grid(True, axis="x", alpha=0.35, zorder=0)
 
-    pf_cfgb = [5745, 5480, 5277, 4880, 4187, 3307]
-    pf_v10  = [7621, 7302, 7048, 6646, 5976, 5056]
-    pf_140  = [data["prefill_g7"]["140w"][c]["tok_per_s"] for c in ctxs]
-    pf_180  = [data["prefill_g7"]["180w"][c]["tok_per_s"] for c in ctxs]
-    ttft_180 = [data["prefill_g7"]["180w"][c]["seconds"] for c in ctxs]
-
-    ax_pf.plot(x, [v/1000 for v in pf_cfgb], color=C_CONFIGB, ls="--", marker="o", lw=1.9, ms=5.5,
-               label="vLLM Config B (70 SM, 140 W)")
-    ax_pf.plot(x, [v/1000 for v in pf_v10], color=C_V10_70, ls="-.", marker="s", lw=2.0, ms=5.5,
-               label="Engine v1.0 (70 SM, 140 W)")
-    ax_pf.plot(x, [v/1000 for v in pf_140], color=C_FF_140, ls="-", marker="^", lw=2.5, ms=6.8,
-               label="v1.4.0 (124 SM 80G, 140 W)")
-    ax_pf.plot(x, [v/1000 for v in pf_180], color=C_FF_180, ls="-", marker="D", lw=2.9, ms=7.2,
-               label="v1.4.0 (124 SM 80G, 180 W · +40–44%)")
-
-    for xi, (y140, y180, t180, yb) in enumerate(zip(pf_140, pf_180, ttft_180, pf_cfgb)):
-        ax_pf.annotate(f"{y180/1000:.2f}K\n({t180:.2f}s)" if t180 < 10 else f"{y180/1000:.2f}K\n({t180:.1f}s)",
-                       (xi, y180/1000), xytext=(0, 9), textcoords="offset points",
-                       ha="center", fontsize=8.3, fontweight="bold", color=C_FF_180)
-        ax_pf.annotate(f"{y140/1000:.2f}K", (xi, y140/1000), xytext=(0, 8),
-                       textcoords="offset points", ha="center", fontsize=8.1, fontweight="bold", color=C_FF_140)
-
-    # Callout box for 4x45K long-ctx decode + 120K speedup
+    # Shaded extended-context band (>256K to 1M)
+    ax_pf.axvspan(np.log2(262144), np.log2(1150000), color="#f0b429", alpha=0.055, zorder=0)
+    ax_pf.axvline(np.log2(262144), color=BORDER, ls=":", lw=1.0, zorder=1)
     ax_pf.text(
-        0.025, 0.045,
-        "4×45K spec-decode (GPU 7):  140 W = 785 rows/s (40.8 ms)  →  180 W = 1,114 rows/s (28.3 ms, +42.0%, 58 °C)\n"
-        "120K cold prefill @ 180 W:  7,657 tok/s (16.05 s TTFT)  =  2.32× faster than vLLM Config B",
-        transform=ax_pf.transAxes, fontsize=8.3, color=TEXT,
-        bbox=dict(boxstyle="round,pad=0.38", fc="#0d1117", ec=BORDER, lw=1.0),
+        np.log2(600000), 15.65, "1M Extended Context\n(FITQ · 100% needle recall)",
+        ha="center", va="top", fontsize=8.0, color="#f0b429", fontweight="bold",
+        bbox=dict(boxstyle="round,pad=0.28", fc="#0d1117", ec="#f0b429", lw=0.75, alpha=0.92),
     )
 
-    ax_pf.set_ylim(0, 16.4)
-    ax_pf.set_xticks(x)
-    ax_pf.set_xticklabels(ctx_labels, fontsize=9.8)
-    ax_pf.set_xlabel("Cold Prompt Context Length (tokens)", fontsize=10)
-    ax_pf.set_ylabel("Prefill Throughput (K tok/s)", fontsize=10)
-    ax_pf.set_title("Cold Prompt Prefill (1 Card, 0 Prefix Cache Hits)", fontsize=11.5, fontweight="bold", pad=10)
-    ax_pf.legend(loc="upper right", frameon=True, facecolor="#0d1117", edgecolor=BORDER, fontsize=8.3)
+    # Engine v1.4.0 (GPU 7, 124 SM 80 GiB, NVFP4/MXFP8) & vLLM Config B (70 SM 140 W)
+    ctxs_eng = [4096, 8192, 16384, 32768, 65536, 122880]
+    x_eng = np.log2(ctxs_eng)
+    pf_cfgb = [5745, 5480, 5277, 4880, 4187, 3307]
+    pf_140 = [data["prefill_g7"]["140w"][str(c)]["tok_per_s"] for c in ctxs_eng]
+    pf_180 = [data["prefill_g7"]["180w"][str(c)]["tok_per_s"] for c in ctxs_eng]
+    ttft_180 = [data["prefill_g7"]["180w"][str(c)]["seconds"] for c in ctxs_eng]
 
-    # Right panel: Auto-sized KV cache capacity by VRAM tier (40 / 48 / 64 / 80 / 96 GiB)
+    # FITQ v1.0.3 (GPU 3, 122 SM 80 GiB, int8 KV, 180 W — 4K..1.00M verified)
+    ctxs_f180 = [4096, 10114, 32768, 40157, 80137, 160098, 250350, 523771, 999563]
+    pf_f180   = [8590,  8393,  8163,  7891,  6788,   5208,   4081,   2476,   1432]
+    x_f180 = np.log2(ctxs_f180)
+
+    # FITQ v1.0.3 (GPU 3, 122 SM 80 GiB, int8 KV, 250 W community ref — 4K, 32K, 524K)
+    ctxs_f250 = [4096, 32768, 523771]
+    pf_f250   = [10984, 10501, 2957]
+    x_f250 = np.log2(ctxs_f250)
+
+    # Plot curves
+    ax_pf.plot(x_eng, [v / 1000 for v in pf_cfgb], color=C_CONFIGB, ls=":", marker="x", lw=1.7, ms=5.5,
+               label="vLLM Config B (70 SM, 140 W)", zorder=3)
+    ax_pf.plot(x_eng, [v / 1000 for v in pf_140], color=c_eng_140, ls="-.", marker="^", lw=2.0, ms=5.8,
+               label="inkling-cmp-engine (124 SM 80G, 140 W)", zorder=4)
+    ax_pf.plot(x_f180, [v / 1000 for v in pf_f180], color=c_fitq_180, ls="-", marker="o", lw=2.4, ms=6.0,
+               label="FITQ v1.0.3 int8 KV (80G, 180 W · 4K–1M)", zorder=5)
+    ax_pf.plot(x_f250, [v / 1000 for v in pf_f250], color=c_fitq_250, ls="--", marker="s", lw=2.2, ms=6.2,
+               label="FITQ v1.0.3 int8 KV (80G, 250 W · 4K/32K/524K)", zorder=6)
+    ax_pf.plot(x_eng, [v / 1000 for v in pf_180], color=c_eng_180, ls="-", marker="D", lw=2.8, ms=6.6,
+               label="inkling-cmp-engine NVFP4 (124 SM 80G, 180 W)", zorder=7)
+
+    # Single verified 1.00M bf16 KV point (GPU 7, 180 W: 1,769 tok/s, 565s)
+    ax_pf.scatter([np.log2(1000234)], [1.769], color=c_bf16_1m, marker="*", s=110,
+                  edgecolors="#0d1117", linewidths=0.7, zorder=8,
+                  label="FITQ v1.0.3 bf16 KV 1.00M (180 W: 1.77K, 565s)")
+
+    # Key annotations on Engine 180 W (top emerald curve)
+    eng_ann = [
+        (0, (4, 9), "left"),     # 4K
+        (1, (0, 9), "center"),   # 8K
+        (2, (0, 9), "center"),   # 16K
+        (3, (-8, -24), "right"), # 32K (tuck below-left to clear violet 10.50K)
+        (4, (6, 8), "left"),     # 64K
+        (5, (8, 5), "left"),     # 120K
+    ]
+    for idx, off, ha in eng_ann:
+        y = pf_180[idx] / 1000.0
+        t = ttft_180[idx]
+        lbl = f"{y:.2f}K\n({t:.2f}s)" if t < 10 else f"{y:.2f}K\n({t:.1f}s)"
+        ax_pf.annotate(lbl, (x_eng[idx], y), xytext=off, textcoords="offset points",
+                       ha=ha, fontsize=7.8, fontweight="bold", color=c_eng_180)
+
+    # Key annotations on FITQ 250 W (violet: 4K, 32K, 524K)
+    ax_pf.annotate("10.98K (250W)", (x_f250[0], pf_f250[0] / 1000.0), xytext=(8, -13),
+                   textcoords="offset points", ha="left", fontsize=7.6, fontweight="bold", color=c_fitq_250)
+    ax_pf.annotate("10.50K (250W)\n(3.12s)", (x_f250[1], pf_f250[1] / 1000.0), xytext=(6, 10),
+                   textcoords="offset points", ha="left", fontsize=7.6, fontweight="bold", color=c_fitq_250)
+    ax_pf.annotate("2.96K (250W)\n177s (+19.5%)", (x_f250[2], pf_f250[2] / 1000.0), xytext=(6, 10),
+                   textcoords="offset points", ha="left", fontsize=7.7, fontweight="bold", color=c_fitq_250)
+
+    # Key annotations on FITQ 180 W long-context tail (160K, 250K, 524K, 1.00M)
+    ax_pf.annotate("5.21K\n(30.7s)", (np.log2(160098), 5.208), xytext=(-4, -22),
+                   textcoords="offset points", ha="center", fontsize=7.6, fontweight="bold", color=c_fitq_180)
+    ax_pf.annotate("4.08K\n(61.3s)", (np.log2(250350), 4.081), xytext=(-4, -22),
+                   textcoords="offset points", ha="center", fontsize=7.6, fontweight="bold", color=c_fitq_180)
+    ax_pf.annotate("2.48K\n(212s)", (np.log2(523771), 2.476), xytext=(-4, -23),
+                   textcoords="offset points", ha="center", fontsize=7.7, fontweight="bold", color=c_fitq_180)
+    ax_pf.annotate("1.43K\n(698s)", (np.log2(999563), 1.432), xytext=(0, -24),
+                   textcoords="offset points", ha="center", fontsize=7.8, fontweight="bold", color=c_fitq_180)
+    ax_pf.annotate("1.77K\nbf16", (np.log2(1000234), 1.769), xytext=(-8, 8),
+                   textcoords="offset points", ha="right", fontsize=7.4, fontweight="bold", color=c_bf16_1m)
+
+    # Bottom-left callout box in open space (under Config B 4K..64K)
+    ax_pf.text(
+        0.02, 0.035,
+        "Warm Prefix Cache (FITQ):  40K 5.09s → 70 ms (73×) · 524K 212s → 1.72s @180W / 1.55s @250W (123×)\n"
+        "Decode AT 524K–1M:  524K 127.0 (180W) → 170.6 tok/s (250W, +34%) · 1.00M 91–104 tok/s (180W)\n"
+        "Peak 250 W 128-SM (64G): 11.27K (4K) / 11.02K (32K) · Engine 120K 180W: 7.66K (2.32× Config B)",
+        transform=ax_pf.transAxes, fontsize=7.65, color=TEXT, linespacing=1.35,
+        bbox=dict(boxstyle="round,pad=0.38", fc="#0d1117", ec=BORDER, lw=0.95),
+    )
+
+    tick_vals = [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]
+    tick_lbls = ["4K", "8K", "16K", "32K", "64K", "128K", "256K", "512K", "1M"]
+    ax_pf.set_xticks(np.log2(tick_vals))
+    ax_pf.set_xticklabels(tick_lbls, fontsize=9.2)
+    ax_pf.set_xlim(np.log2(3400), np.log2(1380000))
+    ax_pf.set_ylim(0, 16.5)
+    ax_pf.set_xlabel("Cold Prompt Context Length (tokens, log2 scale)", fontsize=9.8)
+    ax_pf.set_ylabel("Cold Prefill Throughput (K tok/s)", fontsize=9.8)
+    ax_pf.set_title("Cold Prompt Prefill: 4K → 1.00M Context (1 Card, 0 Prefix Hits)", fontsize=11.2, fontweight="bold", pad=10)
+    ax_pf.legend(loc="upper right", bbox_to_anchor=(0.725, 0.985), frameon=True,
+                 facecolor="#0d1117", edgecolor=BORDER, fontsize=7.55, labelspacing=0.34)
+
+    # ---------------- Right panel: Auto-sized KV cache capacity (40..96 GiB) ----------------
     style_ax(ax_kv)
     tiers = [40, 48, 64, 80, 96]
     bf16_pages = [288, 512, 960, 1408, 1856]
@@ -284,37 +354,41 @@ def build_prefill_kv_chart():
 
     tx = np.arange(len(tiers))
     bw = 0.36
-    b_bf = ax_kv.bar(tx - bw/2 - 0.02, bf16_mtok, width=bw, color=C_FF_140, alpha=0.92,
+    b_bf = ax_kv.bar(tx - bw / 2 - 0.02, bf16_mtok, width=bw, color=c_eng_180, alpha=0.92,
                      label="Default Lossless BF16 KV (~2.3 GiB headroom)")
-    b_fp = ax_kv.bar(tx + bw/2 + 0.02, fp8_mtok, width=bw, color=C_64G, alpha=0.92,
+    b_fp = ax_kv.bar(tx + bw / 2 + 0.02, fp8_mtok, width=bw, color=C_64G, alpha=0.92,
                      label="Opt-in --kv-fp8 (E4M3 global KV)")
 
     for rect, p, m in zip(b_bf, bf16_pages, bf16_mtok):
-        ax_kv.text(rect.get_x() + rect.get_width()/2, m + 0.06, f"{m:.2f}M\n({p}p)",
-                   ha="center", va="bottom", fontsize=7.6, fontweight="bold", color=C_FF_140)
+        ax_kv.text(rect.get_x() + rect.get_width() / 2, m + 0.06, f"{m:.2f}M\n({p}p)",
+                   ha="center", va="bottom", fontsize=7.5, fontweight="bold", color=c_eng_180)
     for rect, p, m in zip(b_fp, fp8_pages, fp8_mtok):
-        ax_kv.text(rect.get_x() + rect.get_width()/2, m + 0.06, f"{m:.2f}M\n({p}p)",
-                   ha="center", va="bottom", fontsize=7.6, fontweight="bold", color=C_64G)
+        ax_kv.text(rect.get_x() + rect.get_width() / 2, m + 0.06, f"{m:.2f}M\n({p}p)",
+                   ha="center", va="bottom", fontsize=7.5, fontweight="bold", color=C_64G)
 
     ax_kv.text(
-        0.03, 0.68,
-        "8-card cluster auto-sized total (6× 80G + 2× 64G):\n"
-        "• BF16 lossless:  10,368 pages  =  10.62M cached tokens\n"
-        "• --kv-fp8 mode:  18,624 pages  =  19.07M cached tokens",
-        transform=ax_kv.transAxes, fontsize=8.4, color=TEXT,
-        bbox=dict(boxstyle="round,pad=0.4", fc="#0d1117", ec=C_FF_140, lw=0.9),
+        0.028, 0.535,
+        "8-Card Cluster (6× 80G + 2× 64G, PAGES=auto):\n"
+        "• BF16 lossless:  10,368p = 10.62M cached tok\n"
+        "• --kv-fp8 mode:  18,624p = 19.07M cached tok\n\n"
+        "Long-Context & Drafter KV Milestones (1 Card):\n"
+        "• PHOTON C=8:  8× smaller drafter KV (12×256K)\n"
+        "• FITQ int8 KV:  1×1M (64G) · 2×1M (80G)\n"
+        "  (16.75 GiB / 1M stream · 100% needle recall)",
+        transform=ax_kv.transAxes, fontsize=7.65, color=TEXT, linespacing=1.28,
+        bbox=dict(boxstyle="round,pad=0.38", fc="#0d1117", ec=c_eng_180, lw=0.85),
     )
 
-    ax_kv.set_ylim(0, 4.3)
+    ax_kv.set_ylim(0, 4.35)
     ax_kv.set_xticks(tx)
-    ax_kv.set_xticklabels([f"{t} GiB" for t in tiers], fontsize=9.8)
-    ax_kv.set_xlabel("Unlocked CMP 170HX VRAM Tier (ECC On, DFlash2, SLOTS=8)", fontsize=10)
-    ax_kv.set_ylabel("Auto-Sized KV Pool (Million Tokens / Card)", fontsize=10)
-    ax_kv.set_title("Hardware-Adaptive KV Pool Sizing (PAGES=auto)", fontsize=11.5, fontweight="bold", pad=10)
-    ax_kv.legend(loc="upper left", frameon=True, facecolor="#0d1117", edgecolor=BORDER, fontsize=8.4)
+    ax_kv.set_xticklabels([f"{t} GiB" for t in tiers], fontsize=9.4)
+    ax_kv.set_xlabel("Unlocked CMP 170HX VRAM Tier (ECC On, DFlash2, SLOTS=8)", fontsize=9.6)
+    ax_kv.set_ylabel("Auto-Sized KV Pool (Million Tokens / Card)", fontsize=9.6)
+    ax_kv.set_title("Hardware-Adaptive KV Pool & 1M / PHOTON Capacity", fontsize=11.2, fontweight="bold", pad=10)
+    ax_kv.legend(loc="upper left", frameon=True, facecolor="#0d1117", edgecolor=BORDER, fontsize=8.0)
 
     for ext in ("png", "svg"):
-        fig.savefig(OUT_DIR / f"bench-prefill-kv.{ext}", dpi=200, facecolor=BG)
+        fig.savefig(OUT_DIR / f"bench-prefill-kv.{ext}", dpi=220, facecolor=BG)
     plt.close(fig)
 
 
