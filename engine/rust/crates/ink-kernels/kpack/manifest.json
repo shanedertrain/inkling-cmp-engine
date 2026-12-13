@@ -1,6 +1,6 @@
 {
  "format": "ink-kpack-manifest/1",
- "kpack_id": "3dd5f29fb653d051f9d4f591d6142a74028a75c3ea15a5d44475fe527f409392",
+ "kpack_id": "2cb910766417c7ad1111080bfe662829abb9daa90d63e2bc6b67659793425696",
  "nvcc": "Cuda compilation tools, release 13.3, V13.3.73",
  "flags": "-O3 -lineinfo -Xptxas -warn-spills -O3 -DNDEBUG -std=c++20 -gencode arch=compute_80,code=sm_80",
  "layout_sha256": "bf392981ee5276e4a1f83193c555146459f30e9713d02cc654a07430a013ef46",
@@ -11,7 +11,7 @@
   },
   {
    "path": "build/kpack/keep_engine.inc",
-   "sha256": "6d45ea71b209940de5902be7c4dbd84bec41a8e33ad1ba725c14d9325dd8d476"
+   "sha256": "e5e6d0f29406b7dc91b3da7434e9f652d12ce2722b1e8218b45dbb87ee06b4cf"
   },
   {
    "path": "engine/kernels/common/common.hpp",
@@ -59,11 +59,11 @@
   },
   {
    "path": "engine/kernels/glue/glue.cuh",
-   "sha256": "f20d067244c42d70b71f74971dfc52acfeac8163b165a55ad299d50222477e85"
+   "sha256": "86335b3a9964e177c0bb073cebaeb34fd3bd7ca331ced1367ceee1f279c56451"
   },
   {
    "path": "engine/kernels/glue/moe_dev.cuh",
-   "sha256": "35d7900e367dd08481bfaa82a31572975e6543dfea4f0e13ad10bf0ba960c92d"
+   "sha256": "556244c9590a08ad3afb7eee29285c79902026c0df99e53ef9ab414080347ea5"
   },
   {
    "path": "engine/kernels/glue/nsa_paged_kernels.cuh",
@@ -71,7 +71,7 @@
   },
   {
    "path": "engine/kernels/glue/prefill_glue.cuh",
-   "sha256": "080c5bd339eed75d123d40df8ce28b67f3b0e956847137cfd277f5a83d6ab3d3"
+   "sha256": "cfee0fba53adec7036576be8e48a31d302418edb2f051854ed7768768e3ad63f"
   },
   {
    "path": "engine/kernels/glue/target_photon_kernels.cuh",
@@ -83,7 +83,7 @@
   },
   {
    "path": "engine/kernels/pack/keys.toml",
-   "sha256": "b50cca1984d8ae738d3c9898f1c4766a4e163777aa6167b4f21588935c75aee7"
+   "sha256": "4e1b73df17fdf2df1c4cc0dcf9df264d618b209a3828d542190de7f4c4546a91"
   },
   {
    "path": "engine/kernels/pack/layout_emit.cpp",
@@ -107,7 +107,7 @@
   },
   {
    "path": "engine/kernels/prefill_moe/prefill_moe.cuh",
-   "sha256": "53946f2a18be0c2a2a533458f8233c52b908a755acd351f697efa62365afcc8b"
+   "sha256": "b9a5da54ac053353e1b839b95f5554318c9b30bec9d8b904b5c4984ba996e6e6"
   },
   {
    "path": "engine/kernels/sample/sample.hpp",
@@ -122,9 +122,9 @@
   {
    "tu": "engine",
    "file": "pack_engine.cubin",
-   "bytes": 33597600,
-   "sha256": "3520d410f5ca79128728f0f897a9a628951246ca825da262b37593ba436cc023",
-   "keys": 225
+   "bytes": 34647712,
+   "sha256": "fa818ae6db94c46887869f887c46b308045f2295786851a1111d7b77fb635238",
+   "keys": 235
   },
   {
    "tu": "drafter",

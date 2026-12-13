@@ -382,6 +382,12 @@ impl Engine {
         if config.max_chunk == 0 || config.max_chunk > config.t_max {
             return Err(RuntimeError::request("max_chunk"));
         }
+        if config.moe_topk != 8 && config.moe_topk != 16 {
+            return Err(RuntimeError::request(format!(
+                "moe_topk must be 8 or 16, got {}",
+                config.moe_topk
+            )));
+        }
         let pins_text = fs::read_to_string(&config.gemm_algos).map_err(|e| {
             RuntimeError::request(format!(
                 "pin file {}: {e} (the Rust engine needs pinned algorithms; ink-tune writes them)",
@@ -543,6 +549,7 @@ impl Engine {
             max_chunk: config.max_chunk as usize,
             logit_rows_max: config.logit_rows_max as usize,
             kv_fp8: config.kv_fp8,
+            moe_topk: config.moe_topk as usize,
             tph: tph_plan,
             nsa: nsa_plan,
         };
@@ -560,9 +567,10 @@ impl Engine {
         let arena_bytes = mem.arena_bytes_capped(max_session_tokens);
         let mut arena = Arena::new(&ctx, &st, arena_bytes).rt()?;
         eprintln!(
-            "[engine] arena {:.2} GiB (global_kv={})",
+            "[engine] arena {:.2} GiB (global_kv={}, moe_topk={})",
             arena_bytes as f64 / 1_073_741_824.0,
-            if mem.kv_fp8 { "e4m3" } else { "bf16" }
+            if mem.kv_fp8 { "e4m3" } else { "bf16" },
+            mem.moe_topk,
         );
         let w = Weights::load(&mut arena, &st, &config.model_dir, config.load_threads as usize).rt()?;
         let a = Activations::alloc_with_cap(&mut arena, &mem, max_session_tokens).rt()?;

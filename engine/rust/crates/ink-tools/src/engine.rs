@@ -42,6 +42,9 @@ pub struct EngineArgs {
     /// Store global-layer K/V cache in FP8 E4M3 (lossy; halves global KV VRAM and bandwidth; SWA rings stay bf16).
     #[arg(long)]
     pub kv_fp8: bool,
+    /// MoE routed experts per token (`8` or `16`; default `8`).
+    #[arg(long, default_value_t = 8)]
+    pub moe_topk: u32,
     /// Opt-in Frozen-Backbone Target-PHOTON KV sidecar (`.tpkv`).
     #[arg(long)]
     pub target_photon: Option<PathBuf>,
@@ -112,6 +115,9 @@ impl EngineArgs {
     /// As [`EngineArgs::open`].
     pub fn open_with_ctx(&self, pages: u32, max_chunk: u32, max_session_tokens: u32) -> Result<Box<dyn Runtime>> {
         let (glue, graphs) = (self.glue_mode()?, self.graph_mode()?);
+        if self.moe_topk != 8 && self.moe_topk != 16 {
+            bail!("--moe-topk must be 8 or 16, got {}", self.moe_topk);
+        }
         let logit_rows_max = (self.slots * 16).max(128);
         let t_max = if self.slots > 8 {
             max_chunk.max(logit_rows_max) + logit_rows_max
@@ -165,6 +171,7 @@ impl EngineArgs {
             graphs,
             graph_mem: self.graph_mem_mib << 20,
             kv_fp8: self.kv_fp8,
+            moe_topk: self.moe_topk,
             max_session_tokens,
             target_photon,
             nsa_kv,
@@ -181,7 +188,7 @@ impl EngineArgs {
         serde_json::json!({"runtime": "Rust", "model": self.model, "gemm_algos": self.gemm_algos,
             "slots": self.slots, "pages": pages, "max_chunk": max_chunk,
             "tune_m": self.tune_m, "glue": self.glue, "graphs": self.graphs, "graph_mem_mib": self.graph_mem_mib,
-            "kv_fp8": self.kv_fp8})
+            "kv_fp8": self.kv_fp8, "moe_topk": self.moe_topk})
     }
 }
 

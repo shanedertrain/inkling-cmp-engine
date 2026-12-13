@@ -66,6 +66,8 @@ pub struct EngineConfig {
     pub graph_mem: u64,
     /// Store global-layer K/V cache in FP8 E4M3 (lossy; halves global KV VRAM and bandwidth; SWA rings stay bf16).
     pub kv_fp8: bool,
+    /// MoE routed experts per token (`8` or `16`; default `8`).
+    pub moe_topk: u32,
     /// The configured maximum session length (the effective `--max-model-len` / session cap): the page-table stride
     /// and every page-table, decode-partials and prefill-attention cap of the built plan grow with it, never with
     /// the compile-time ceiling. 0 takes the default (262,144).
@@ -163,6 +165,7 @@ impl Default for EngineConfig {
             graphs: Graphs::On,
             graph_mem: DEFAULT_GRAPH_MEM,
             kv_fp8: false,
+            moe_topk: 8,
             max_session_tokens: 262_144,
             target_photon: None,
             nsa_kv: None,

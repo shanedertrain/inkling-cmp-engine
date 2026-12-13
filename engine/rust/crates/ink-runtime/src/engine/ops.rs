@@ -11,7 +11,7 @@
 use bytemuck::{Pod, Zeroable};
 use ink_cuda::{Bf16, CudaError, DevBuf, DevPtr, LaunchCfg, Result, Stream};
 use ink_kernels::*;
-use ink_model::dims::{DREL, EPS, GATE_RANK, H, HD, KD, KVH, NEXP, NH, NVISITS, QD, REL_EXT, TOPK, VOCAB, VOCAB_PAD};
+use ink_model::dims::{DREL, EPS, GATE_RANK, H, HD, KD, KVH, NEXP, NH, NVISITS, QD, REL_EXT, VOCAB, VOCAB_PAD};
 
 /// `glue::SLD`: conv-state row stride.
 pub const SLD: usize = 6656;
@@ -3104,10 +3104,12 @@ impl Dev<'_> {
 
     // ------------------------------------------------------------------------------------------------ router, experts
 
-    /// Reference `glue::router_kernel<<<T, NEXP>>>(xm, router, bias, ridx, rw)`.
+    /// Reference `glue::router_kernel<TOPK><<<T, NEXP>>>(xm, router, bias, ridx, rw)`.
+    #[expect(clippy::too_many_arguments, reason = "the kernel's parameters")]
     pub fn router_ref(
         &self,
         t: usize,
+        topk: usize,
         x: &DevBuf<Bf16>,
         wr: &DevBuf<Bf16>,
         bias: &DevBuf<f32>,
@@ -3116,29 +3118,47 @@ impl Dev<'_> {
     ) -> Result<()> {
         need(x, t * H, "router x")?;
         need(wr, NEXP * H, "router w")?;
-        need(idx, t * TOPK, "ridx")?;
-        need(wts, t * TOPK, "rw")?;
-        // SAFETY: block t reads row t of x and the router, writes TOPK entries of row t (checked).
+        need(idx, t * topk, "ridx")?;
+        need(wts, t * topk, "rw")?;
+        // SAFETY: block t reads row t of x and the router, writes topk entries of row t (checked).
         unsafe {
-            self.k.glue_router_kernel(
-                self.st,
-                cfg([t, 1, 1], NEXP, 0),
-                GlueRouterKernelArgs {
-                    x: b(x),
-                    wr: b(wr),
-                    bias: b(bias),
-                    idx: b(idx),
-                    wts: b(wts),
-                },
-            )
+            match topk {
+                8 => self.k.glue_router_kernel_8(
+                    self.st,
+                    cfg([t, 1, 1], NEXP, 0),
+                    GlueRouterKernel8Args {
+                        x: b(x),
+                        wr: b(wr),
+                        bias: b(bias),
+                        idx: b(idx),
+                        wts: b(wts),
+                    },
+                ),
+                16 => self.k.glue_router_kernel_16(
+                    self.st,
+                    cfg([t, 1, 1], NEXP, 0),
+                    GlueRouterKernel16Args {
+                        x: b(x),
+                        wr: b(wr),
+                        bias: b(bias),
+                        idx: b(idx),
+                        wts: b(wts),
+                    },
+                ),
+                _ => Err(CudaError::Bounds {
+                    what: "router_ref topk",
+                    detail: format!("expected 8 or 16, got {topk}"),
+                }),
+            }
         }
     }
 
-    /// `pglue::router_decode_kernel<MT><<<(8, 9, 1), 256>>>`: fused 3-K-group decode router GEMM + top-8 (m <= 64).
+    /// `pglue::router_decode_kernel<MT, TOPK><<<(8, 9, 1), 256>>>`: fused 3-K-group decode router GEMM + top-K (m <= 128).
     #[expect(clippy::too_many_arguments, reason = "the kernel's parameters")]
     pub fn router_decode(
         &self,
         m: usize,
+        topk: usize,
         x: &DevBuf<Bf16>,
         wr: &DevBuf<Bf16>,
         bias: &DevBuf<f32>,
@@ -3158,28 +3178,48 @@ impl Dev<'_> {
         need(bias, NEXP, "router_decode bias")?;
         need(rlog, 9 * m * NEXP, "router_decode rlog")?;
         need(cnt, 1, "router_decode cnt")?;
-        need(idx, m * TOPK, "router_decode idx")?;
-        need(wts, m * TOPK, "router_decode wts")?;
+        need(idx, m * topk, "router_decode idx")?;
+        need(wts, m * topk, "router_decode wts")?;
         let c = cfg([8, 9, 1], 256, 0);
         // SAFETY: 72 CTAs compute 9 K-slices into rlog [9][m][128]. For m <= 8 the last CTA runs 8-warp route_select
-        // (1 row/warp) in the same launch; for 9 <= m <= 64, bit-identical router_gemm_dec + route_select9<<<m, 32>>>
+        // (1 row/warp) in the same launch; for 9 <= m <= 128, bit-identical router_gemm_dec + route_select9<<<m, 32>>>
         // parallelizes route_select across all m SMs (all extents checked above).
         unsafe {
             if m <= 8 {
-                self.k.pglue_router_decode_kernel_1(
-                    self.st,
-                    c,
-                    PglueRouterDecodeKernel1Args {
-                        x: b(x),
-                        wr: b(wr),
-                        bias: b(bias),
-                        rlog: b(rlog),
-                        cnt: b(cnt),
-                        M: i(m),
-                        idx: b(idx),
-                        wts: b(wts),
-                    },
-                )
+                match topk {
+                    8 => self.k.pglue_router_decode_kernel_1_8(
+                        self.st,
+                        c,
+                        PglueRouterDecodeKernel18Args {
+                            x: b(x),
+                            wr: b(wr),
+                            bias: b(bias),
+                            rlog: b(rlog),
+                            cnt: b(cnt),
+                            M: i(m),
+                            idx: b(idx),
+                            wts: b(wts),
+                        },
+                    ),
+                    16 => self.k.pglue_router_decode_kernel_1_16(
+                        self.st,
+                        c,
+                        PglueRouterDecodeKernel116Args {
+                            x: b(x),
+                            wr: b(wr),
+                            bias: b(bias),
+                            rlog: b(rlog),
+                            cnt: b(cnt),
+                            M: i(m),
+                            idx: b(idx),
+                            wts: b(wts),
+                        },
+                    ),
+                    _ => Err(CudaError::Bounds {
+                        what: "router_decode topk",
+                        detail: format!("expected 8 or 16, got {topk}"),
+                    }),
+                }
             } else {
                 if m <= 16 {
                     self.k.pglue_router_gemm_dec_kernel_1(
@@ -3226,25 +3266,44 @@ impl Dev<'_> {
                         },
                     )?;
                 }
-                self.k.pglue_route_select9_kernel(
-                    self.st,
-                    cfg([m, 1, 1], 32, 0),
-                    PglueRouteSelect9KernelArgs {
-                        rlog: b(rlog),
-                        M: i(m),
-                        bias: b(bias),
-                        idx: b(idx),
-                        wts: b(wts),
-                    },
-                )
+                match topk {
+                    8 => self.k.pglue_route_select9_kernel_8(
+                        self.st,
+                        cfg([m, 1, 1], 32, 0),
+                        PglueRouteSelect9Kernel8Args {
+                            rlog: b(rlog),
+                            M: i(m),
+                            bias: b(bias),
+                            idx: b(idx),
+                            wts: b(wts),
+                        },
+                    ),
+                    16 => self.k.pglue_route_select9_kernel_16(
+                        self.st,
+                        cfg([m, 1, 1], 32, 0),
+                        PglueRouteSelect9Kernel16Args {
+                            rlog: b(rlog),
+                            M: i(m),
+                            bias: b(bias),
+                            idx: b(idx),
+                            wts: b(wts),
+                        },
+                    ),
+                    _ => Err(CudaError::Bounds {
+                        what: "route_select9 topk",
+                        detail: format!("expected 8 or 16, got {topk}"),
+                    }),
+                }
             }
         }
     }
 
-    /// `glue::route_select_kernel<<<T, 32>>>` (or 4-warp `pglue::route_select_rows_kernel<<<ceil(T/4), 128>>>` for `t > 64`).
+    /// `glue::route_select_kernel<TOPK><<<T, 32>>>` (or 4-warp `pglue::route_select_rows_kernel<TOPK><<<ceil(T/4), 128>>>` for `t > 128`).
+    #[expect(clippy::too_many_arguments, reason = "the kernel's parameters")]
     pub fn route_select(
         &self,
         t: usize,
+        topk: usize,
         g: &DevBuf<f32>,
         bias: &DevBuf<f32>,
         idx: &DevBuf<i32>,
@@ -3252,41 +3311,75 @@ impl Dev<'_> {
     ) -> Result<()> {
         need(g, 3 * t * NEXP, "router logits")?;
         need(bias, NEXP, "router bias")?;
-        need(idx, t * TOPK, "ridx")?;
-        need(wts, t * TOPK, "rw")?;
-        // SAFETY: sums the three K-group logits of row t ([3][T][128]), writes TOPK entries (checked).
+        need(idx, t * topk, "ridx")?;
+        need(wts, t * topk, "rw")?;
+        // SAFETY: sums the three K-group logits of row t ([3][T][128]), writes topk entries (checked).
         unsafe {
             if t > 128 {
-                self.k.pglue_route_select_rows_kernel(
-                    self.st,
-                    cfg([t.div_ceil(4), 1, 1], 128, 0),
-                    PglueRouteSelectRowsKernelArgs {
-                        g: b(g),
-                        T: i(t),
-                        bias: b(bias),
-                        idx: b(idx),
-                        wts: b(wts),
-                    },
-                )
+                match topk {
+                    8 => self.k.pglue_route_select_rows_kernel_8(
+                        self.st,
+                        cfg([t.div_ceil(4), 1, 1], 128, 0),
+                        PglueRouteSelectRowsKernel8Args {
+                            g: b(g),
+                            T: i(t),
+                            bias: b(bias),
+                            idx: b(idx),
+                            wts: b(wts),
+                        },
+                    ),
+                    16 => self.k.pglue_route_select_rows_kernel_16(
+                        self.st,
+                        cfg([t.div_ceil(4), 1, 1], 128, 0),
+                        PglueRouteSelectRowsKernel16Args {
+                            g: b(g),
+                            T: i(t),
+                            bias: b(bias),
+                            idx: b(idx),
+                            wts: b(wts),
+                        },
+                    ),
+                    _ => Err(CudaError::Bounds {
+                        what: "route_select topk",
+                        detail: format!("expected 8 or 16, got {topk}"),
+                    }),
+                }
             } else {
-                self.k.glue_route_select_kernel(
-                    self.st,
-                    cfg([t, 1, 1], 32, 0),
-                    GlueRouteSelectKernelArgs {
-                        g: b(g),
-                        T: i(t),
-                        bias: b(bias),
-                        idx: b(idx),
-                        wts: b(wts),
-                    },
-                )
+                match topk {
+                    8 => self.k.glue_route_select_kernel_8(
+                        self.st,
+                        cfg([t, 1, 1], 32, 0),
+                        GlueRouteSelectKernel8Args {
+                            g: b(g),
+                            T: i(t),
+                            bias: b(bias),
+                            idx: b(idx),
+                            wts: b(wts),
+                        },
+                    ),
+                    16 => self.k.glue_route_select_kernel_16(
+                        self.st,
+                        cfg([t, 1, 1], 32, 0),
+                        GlueRouteSelectKernel16Args {
+                            g: b(g),
+                            T: i(t),
+                            bias: b(bias),
+                            idx: b(idx),
+                            wts: b(wts),
+                        },
+                    ),
+                    _ => Err(CudaError::Bounds {
+                        what: "route_select topk",
+                        detail: format!("expected 8 or 16, got {topk}"),
+                    }),
+                }
             }
         }
     }
 
-    /// The routing build of `pmoe_rows`: fast `__match_any_sync` 512-row parallel build for `n > 64`, else `moedev::moe_build_dec_kernel`.
-    pub fn moe_build(&self, n: usize, r: &MoeBuild<'_>) -> Result<()> {
-        let rg = n * TOPK;
+    /// The routing build of `pmoe_rows`: fast `__match_any_sync` 512-row parallel build for `n > 64`, else `moedev::moe_build_dec_kernel<TOPK>`.
+    pub fn moe_build(&self, n: usize, topk: usize, r: &MoeBuild<'_>) -> Result<()> {
+        let rg = n * topk;
         need(r.idx, rg, "ridx")?;
         need(r.wts, rg, "rw")?;
         for (x, what) in [(r.a13, "arow13"), (r.a2, "arow2"), (r.orow, "orow")] {
@@ -3328,49 +3421,97 @@ impl Dev<'_> {
                         n_items: b(r.n_items),
                     },
                 )?;
-                self.k.pglue_moe_scatter_fast_kernel(
-                    self.st,
-                    cfg([nb, 1, 1], 256, 0),
-                    PglueMoeScatterFastKernelArgs {
-                        idx: b(r.idx),
-                        wts: b(r.wts),
-                        R: i(rg),
-                        baseb: b(r.baseb),
-                        a13: b(r.a13),
-                        a2: b(r.a2),
-                        orow: b(r.orow),
-                        gamma: b(r.gamma),
-                    },
-                )
+                match topk {
+                    8 => self.k.pglue_moe_scatter_fast_kernel_8(
+                        self.st,
+                        cfg([nb, 1, 1], 256, 0),
+                        PglueMoeScatterFastKernel8Args {
+                            idx: b(r.idx),
+                            wts: b(r.wts),
+                            R: i(rg),
+                            baseb: b(r.baseb),
+                            a13: b(r.a13),
+                            a2: b(r.a2),
+                            orow: b(r.orow),
+                            gamma: b(r.gamma),
+                        },
+                    ),
+                    16 => self.k.pglue_moe_scatter_fast_kernel_16(
+                        self.st,
+                        cfg([nb, 1, 1], 256, 0),
+                        PglueMoeScatterFastKernel16Args {
+                            idx: b(r.idx),
+                            wts: b(r.wts),
+                            R: i(rg),
+                            baseb: b(r.baseb),
+                            a13: b(r.a13),
+                            a2: b(r.a2),
+                            orow: b(r.orow),
+                            gamma: b(r.gamma),
+                        },
+                    ),
+                    _ => Err(CudaError::Bounds {
+                        what: "moe_build topk",
+                        detail: format!("expected 8 or 16, got {topk}"),
+                    }),
+                }
             }
         } else {
-            // SAFETY: one block (512 threads) sorts Rg <= 512 routed rows by expert, writes Rg positions and at most
-            // dec_items_bound(Rg) decode items (FT_DEC=18, BN_DEC=16) and their count (checked).
+            // SAFETY: one block (512 threads) sorts Rg <= 64 * topk routed rows by expert, writes Rg positions and at
+            // most dec_items_bound(Rg) decode items (FT_DEC=18, BN_DEC=16) and their count (checked).
             unsafe {
-                self.k.moedev_moe_build_dec_kernel(
-                    self.st,
-                    cfg([1, 1, 1], 512, 0),
-                    MoedevMoeBuildDecKernelArgs {
-                        idx: b(r.idx),
-                        wts: b(r.wts),
-                        R: i(rg),
-                        a13: b(r.a13),
-                        a2: b(r.a2),
-                        orow: b(r.orow),
-                        gamma: b(r.gamma),
-                        items: b(r.items),
-                        n_items: b(r.n_items),
-                    },
-                )
+                match topk {
+                    8 => self.k.moedev_moe_build_dec_kernel_8(
+                        self.st,
+                        cfg([1, 1, 1], 512, 0),
+                        MoedevMoeBuildDecKernel8Args {
+                            idx: b(r.idx),
+                            wts: b(r.wts),
+                            R: i(rg),
+                            a13: b(r.a13),
+                            a2: b(r.a2),
+                            orow: b(r.orow),
+                            gamma: b(r.gamma),
+                            items: b(r.items),
+                            n_items: b(r.n_items),
+                        },
+                    ),
+                    16 => self.k.moedev_moe_build_dec_kernel_16(
+                        self.st,
+                        cfg([1, 1, 1], 512, 0),
+                        MoedevMoeBuildDecKernel16Args {
+                            idx: b(r.idx),
+                            wts: b(r.wts),
+                            R: i(rg),
+                            a13: b(r.a13),
+                            a2: b(r.a2),
+                            orow: b(r.orow),
+                            gamma: b(r.gamma),
+                            items: b(r.items),
+                            n_items: b(r.n_items),
+                        },
+                    ),
+                    _ => Err(CudaError::Bounds {
+                        what: "moe_build topk",
+                        detail: format!("expected 8 or 16, got {topk}"),
+                    }),
+                }
             }
         }
     }
 
-    /// `moe_launch_dev<FMT, MODE>`: for decode calls (`rg <= 64 * TOPK`) launches `pmoe::moe_gemm_dec<FMT, MODE, 5, 4>`
+    /// `moe_launch_dev<FMT, MODE>`: for decode calls (`rg <= 64 * topk`) launches `pmoe::moe_gemm_dec<FMT, MODE, 5, 4>`
     /// (BN_DEC=16, 4 warps, NT in {1, 2}); for prefill launches `pmoe::moe_gemm2<FMT, MODE, 3, 8>` (FMT=3 NVFP4_N1S1
     /// 1-byte scales, or FMT=1 MXFP8).
-    pub fn moe_gemm(&self, nvfp4: bool, rg: usize, p13: &pmoe::Params, p2: &pmoe::Params) -> Result<()> {
-        if rg <= 64 * TOPK {
+    pub fn moe_gemm(
+        &self,
+        nvfp4: bool,
+        rg: usize,
+        topk: usize,
+        p13: &pmoe::Params,
+        p2: &pmoe::Params,
+    ) -> Result<()> {
+        if rg <= 64 * topk {
             let grid = ink_model::plan::moe_dec_items_bound(rg);
             let smem = if nvfp4 { MOE_DEC_SMEM_N1S1 } else { MOE_DEC_SMEM_MXFP8 };
             let c = LaunchCfg {
@@ -3400,7 +3541,7 @@ impl Dev<'_> {
             // SAFETY: the pmoe::Params contract (prefill_moe.cuh): CTA x < *n_items_dev (written by the routing build,
             // <= items_bound(Rg) = grid) reads its item, the expert's repacked weights / scales / factor of this layer,
             // A rows a_row[p] for its sorted positions p < Rg, and writes h [Rg][I] (w13, sorted) or y rows out_row[p]
-            // (w2) inside mh / my (t_max x TOPK rows); CTAs at or past the count exit before reading an item.
+            // (w2) inside mh / my (t_max x topk rows); CTAs at or past the count exit before reading an item.
             unsafe {
                 if nvfp4 {
                     self.k.pmoe_moe_gemm2_3_0_3_8_0(self.st, c, p13)?;
@@ -3413,12 +3554,13 @@ impl Dev<'_> {
         }
     }
 
-    /// Track 3A-6: fused `moe_combine` + MLP conv + residual (`pglue::moe_combine_conv_kernel<<<(3, ceil(T/64)), 96>>>`).
+    /// Track 3A-6: fused `moe_combine` + MLP conv + residual (`pglue::moe_combine_conv_kernel<TOPK><<<(6, ceil(T/32)), 96>>>`).
     /// Bit-identical to `moe_combine` + `conv_rows<1>`, writing `mx` only for segment tail rows needed by `conv_commit`.
     #[expect(clippy::too_many_arguments, reason = "the kernel's parameters")]
     pub fn moe_combine_conv(
         &self,
         t: usize,
+        topk: usize,
         my: &DevBuf<Bf16>,
         w: &DevBuf<f32>,
         state: &DevBuf<Bf16>,
@@ -3428,52 +3570,91 @@ impl Dev<'_> {
         mx: &DevBuf<Bf16>,
         out: &DevBuf<Bf16>,
     ) -> Result<()> {
-        need(my, t * TOPK * H, "moe_combine_conv my")?;
+        need(my, t * topk * H, "moe_combine_conv my")?;
         need(w, H * 4, "moe_combine_conv w")?;
         need(partial, t * H, "moe_combine_conv partial")?;
         need(mx, t * H, "moe_combine_conv mx")?;
         need(out, t * H, "moe_combine_conv out")?;
+        let launch_cfg = cfg(
+            [H / 4 / CONV_THREADS, t.div_ceil(COMBINE_CONV_ROWS), 1],
+            CONV_THREADS,
+            0,
+        );
         // SAFETY: thread = 4 channels x 32 rows (< T); combines my in slot order, runs static_conv + partial -> out,
         // writes conv_commit tail rows into mx (all extents checked).
         unsafe {
-            self.k.pglue_moe_combine_conv_kernel(
-                self.st,
-                cfg(
-                    [H / 4 / CONV_THREADS, t.div_ceil(COMBINE_CONV_ROWS), 1],
-                    CONV_THREADS,
-                    0,
+            match topk {
+                8 => self.k.pglue_moe_combine_conv_kernel_8(
+                    self.st,
+                    launch_cfg,
+                    PglueMoeCombineConvKernel8Args {
+                        my: b(my),
+                        w: b(w),
+                        state: b(state),
+                        st_slot_stride: (NVISITS * 3 * SLD) as i64,
+                        R: r,
+                        seg_len: b(seg_len),
+                        T: i(t),
+                        partial32: b(partial),
+                        mx: b(mx),
+                        out: b(out),
+                    },
                 ),
-                PglueMoeCombineConvKernelArgs {
-                    my: b(my),
-                    w: b(w),
-                    state: b(state),
-                    st_slot_stride: (NVISITS * 3 * SLD) as i64,
-                    R: r,
-                    seg_len: b(seg_len),
-                    T: i(t),
-                    partial32: b(partial),
-                    mx: b(mx),
-                    out: b(out),
-                },
-            )
+                16 => self.k.pglue_moe_combine_conv_kernel_16(
+                    self.st,
+                    launch_cfg,
+                    PglueMoeCombineConvKernel16Args {
+                        my: b(my),
+                        w: b(w),
+                        state: b(state),
+                        st_slot_stride: (NVISITS * 3 * SLD) as i64,
+                        R: r,
+                        seg_len: b(seg_len),
+                        T: i(t),
+                        partial32: b(partial),
+                        mx: b(mx),
+                        out: b(out),
+                    },
+                ),
+                _ => Err(CudaError::Bounds {
+                    what: "moe_combine_conv topk",
+                    detail: format!("expected 8 or 16, got {topk}"),
+                }),
+            }
         }
     }
 
-    /// `pmoe::moe_combine<<<ceil(T H / 8 / 256), 256>>>(my, out, T)`.
-    pub fn moe_combine(&self, t: usize, y: &DevBuf<Bf16>, out: &DevBuf<Bf16>) -> Result<()> {
-        need(y, t * TOPK * H, "moe y")?;
+    /// `pmoe::moe_combine<TOPK><<<ceil(T H / 8 / 256), 256>>>(my, out, T)`.
+    pub fn moe_combine(&self, t: usize, topk: usize, y: &DevBuf<Bf16>, out: &DevBuf<Bf16>) -> Result<()> {
+        need(y, t * topk * H, "moe y")?;
         need(out, t * H, "moe out")?;
-        // SAFETY: thread k < T x H / 8 sums the TOPK expert rows of token k / (H / 8) into out (checked).
+        let launch_cfg = cfg([(t * (H / 8)).div_ceil(256), 1, 1], 256, 0);
+        // SAFETY: thread k < T x H / 8 sums the topk expert rows of token k / (H / 8) into out (checked).
         unsafe {
-            self.k.pmoe_moe_combine(
-                self.st,
-                cfg([(t * (H / 8)).div_ceil(256), 1, 1], 256, 0),
-                PmoeMoeCombineArgs {
-                    y: b(y),
-                    out: b(out),
-                    tokens: i(t),
-                },
-            )
+            match topk {
+                8 => self.k.pmoe_moe_combine_8(
+                    self.st,
+                    launch_cfg,
+                    PmoeMoeCombine8Args {
+                        y: b(y),
+                        out: b(out),
+                        tokens: i(t),
+                    },
+                ),
+                16 => self.k.pmoe_moe_combine_16(
+                    self.st,
+                    launch_cfg,
+                    PmoeMoeCombine16Args {
+                        y: b(y),
+                        out: b(out),
+                        tokens: i(t),
+                    },
+                ),
+                _ => Err(CudaError::Bounds {
+                    what: "moe_combine topk",
+                    detail: format!("expected 8 or 16, got {topk}"),
+                }),
+            }
         }
     }
 }

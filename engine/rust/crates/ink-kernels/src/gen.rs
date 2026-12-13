@@ -8,7 +8,7 @@ use ink_cuda::{Bf16, DevPtr, KernelArgs, LaunchCfg, Result, Stream};
 use crate::{CubinInfo, F16, KernelInfo, Kernels, Ptr, push_ptr};
 
 /// Id of the kernel pack this file was generated from (`manifest.json` `kpack_id`).
-pub const KPACK_ID: &str = "3dd5f29fb653d051f9d4f591d6142a74028a75c3ea15a5d44475fe527f409392";
+pub const KPACK_ID: &str = "2cb910766417c7ad1111080bfe662829abb9daa90d63e2bc6b67659793425696";
 
 /// FNV-1a 64 of the generator's sources (`xtask/src/kernels/`), checked by `check_fresh.py`: a gen.rs written
 /// by another generator version is stale even when the pack is not.
@@ -19,9 +19,9 @@ pub const CUBINS: [CubinInfo; 2] = [
     CubinInfo {
         tu: "engine",
         file: "pack_engine.cubin",
-        bytes: 33597600,
-        sha256: "3520d410f5ca79128728f0f897a9a628951246ca825da262b37593ba436cc023",
-        fnv1a64: 0x87dab061025946e8,
+        bytes: 34647712,
+        sha256: "fa818ae6db94c46887869f887c46b308045f2295786851a1111d7b77fb635238",
+        fnv1a64: 0x1644d9651095d7c8,
     },
     CubinInfo {
         tu: "drafter",
@@ -225,10 +225,14 @@ pub enum KernelId {
     GlueRmsnormKernelBf16,
     /// `void glue::rmsnorm_kernel<float>(float const*, int, float const*, __nv_bfloat16*, int, float)`
     GlueRmsnormKernelFloat,
-    /// `glue::route_select_kernel(float const*, int, float const*, int*, float*)`
-    GlueRouteSelectKernel,
-    /// `glue::router_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, float const*, int*, float*)`
-    GlueRouterKernel,
+    /// `void glue::route_select_kernel<8>(float const*, int, float const*, int*, float*)`
+    GlueRouteSelectKernel8,
+    /// `void glue::route_select_kernel<16>(float const*, int, float const*, int*, float*)`
+    GlueRouteSelectKernel16,
+    /// `void glue::router_kernel<8>(__nv_bfloat16 const*, __nv_bfloat16 const*, float const*, int*, float*)`
+    GlueRouterKernel8,
+    /// `void glue::router_kernel<16>(__nv_bfloat16 const*, __nv_bfloat16 const*, float const*, int*, float*)`
+    GlueRouterKernel16,
     /// `glue::softcap_kernel(float*, int, int, int)`
     GlueSoftcapKernel,
     /// `ink::(anonymous namespace)::accept_kernel(int const*, int const*, int, int, int const*, int const*, int const*, int*, int*, int*, int*, int*, int*, int const*, int)`
@@ -261,10 +265,14 @@ pub enum KernelId {
     InkVerifyWidthPackKKernel,
     /// `ink::(anonymous namespace)::verify_width_pack_kernel(float const*, int const*, float, int, int*)`
     InkVerifyWidthPackKernel,
-    /// `moedev::moe_build_dec_kernel(int const*, float const*, int, int*, int*, int*, float*, pmoe::Item*, int*)`
-    MoedevMoeBuildDecKernel,
-    /// `moedev::moe_build_kernel(int const*, float const*, int, int*, int*, int*, float*, pmoe::Item*, int*)`
-    MoedevMoeBuildKernel,
+    /// `void moedev::moe_build_dec_kernel<8>(int const*, float const*, int, int*, int*, int*, float*, pmoe::Item*, int*)`
+    MoedevMoeBuildDecKernel8,
+    /// `void moedev::moe_build_dec_kernel<16>(int const*, float const*, int, int*, int*, int*, float*, pmoe::Item*, int*)`
+    MoedevMoeBuildDecKernel16,
+    /// `void moedev::moe_build_kernel<8>(int const*, float const*, int, int*, int*, int*, float*, pmoe::Item*, int*)`
+    MoedevMoeBuildKernel8,
+    /// `void moedev::moe_build_kernel<16>(int const*, float const*, int, int*, int*, int*, float*, pmoe::Item*, int*)`
+    MoedevMoeBuildKernel16,
     /// `void pfa::prefill_attn_far_kernel<4, 2, 1, 1, 2>(pfa::Params)`
     PfaPrefillAttnFarKernel42112,
     /// `void pfa::prefill_attn_fp8_far_kernel<4, 2, 2>(pfa::Params)`
@@ -343,8 +351,10 @@ pub enum KernelId {
     PglueMgTailTcVmsgKernel,
     /// `pglue::mg_tc_weights_kernel(float const*, float const*, __nv_bfloat16*)`
     PglueMgTcWeightsKernel,
-    /// `pglue::moe_combine_conv_kernel(__nv_bfloat16 const*, float const*, __nv_bfloat16 const*, long long, glue::Rows, int const*, int, float const*, __nv_bfloat16*, __nv_bfloat16*)`
-    PglueMoeCombineConvKernel,
+    /// `void pglue::moe_combine_conv_kernel<8>(__nv_bfloat16 const*, float const*, __nv_bfloat16 const*, long long, glue::Rows, int const*, int, float const*, __nv_bfloat16*, __nv_bfloat16*)`
+    PglueMoeCombineConvKernel8,
+    /// `void pglue::moe_combine_conv_kernel<16>(__nv_bfloat16 const*, float const*, __nv_bfloat16 const*, long long, glue::Rows, int const*, int, float const*, __nv_bfloat16*, __nv_bfloat16*)`
+    PglueMoeCombineConvKernel16,
     /// `pglue::moe_count_fast_kernel(int const*, int, int*)`
     PglueMoeCountFastKernel,
     /// `pglue::moe_count_kernel(int const*, int, int*)`
@@ -353,8 +363,10 @@ pub enum KernelId {
     PglueMoePlanFastKernel,
     /// `pglue::moe_plan_kernel(int const*, int, int*, pmoe::Item*, int*)`
     PglueMoePlanKernel,
-    /// `pglue::moe_scatter_fast_kernel(int const*, float const*, int, int const*, int*, int*, int*, float*)`
-    PglueMoeScatterFastKernel,
+    /// `void pglue::moe_scatter_fast_kernel<8>(int const*, float const*, int, int const*, int*, int*, int*, float*)`
+    PglueMoeScatterFastKernel8,
+    /// `void pglue::moe_scatter_fast_kernel<16>(int const*, float const*, int, int const*, int*, int*, int*, float*)`
+    PglueMoeScatterFastKernel16,
     /// `pglue::moe_scatter_kernel(int const*, float const*, int, int const*, int*, int*, int*, float*)`
     PglueMoeScatterKernel,
     /// `pglue::norm_rows_kernel(glue::NormG, int, int, float, int)`
@@ -375,12 +387,18 @@ pub enum KernelId {
     PglueRelProjTKernel,
     /// `pglue::relk_direct_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int, __nv_bfloat16*, __nv_bfloat16*)`
     PglueRelkDirectKernel,
-    /// `pglue::route_select9_kernel(float const*, int, float const*, int*, float*)`
-    PglueRouteSelect9Kernel,
-    /// `pglue::route_select_rows_kernel(float const*, int, float const*, int*, float*)`
-    PglueRouteSelectRowsKernel,
-    /// `void pglue::router_decode_kernel<1>(__nv_bfloat16 const*, __nv_bfloat16 const*, float const*, float*, int*, int, int*, float*)`
-    PglueRouterDecodeKernel1,
+    /// `void pglue::route_select9_kernel<8>(float const*, int, float const*, int*, float*)`
+    PglueRouteSelect9Kernel8,
+    /// `void pglue::route_select9_kernel<16>(float const*, int, float const*, int*, float*)`
+    PglueRouteSelect9Kernel16,
+    /// `void pglue::route_select_rows_kernel<8>(float const*, int, float const*, int*, float*)`
+    PglueRouteSelectRowsKernel8,
+    /// `void pglue::route_select_rows_kernel<16>(float const*, int, float const*, int*, float*)`
+    PglueRouteSelectRowsKernel16,
+    /// `void pglue::router_decode_kernel<1, 8>(__nv_bfloat16 const*, __nv_bfloat16 const*, float const*, float*, int*, int, int*, float*)`
+    PglueRouterDecodeKernel18,
+    /// `void pglue::router_decode_kernel<1, 16>(__nv_bfloat16 const*, __nv_bfloat16 const*, float const*, float*, int*, int, int*, float*)`
+    PglueRouterDecodeKernel116,
     /// `void pglue::router_gemm_dec_kernel<1>(__nv_bfloat16 const*, __nv_bfloat16 const*, float*, int)`
     PglueRouterGemmDecKernel1,
     /// `void pglue::router_gemm_dec_kernel<2>(__nv_bfloat16 const*, __nv_bfloat16 const*, float*, int)`
@@ -391,8 +409,10 @@ pub enum KernelId {
     PglueRouterGemmDecKernel8,
     /// `pglue::swa_ring_copy_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16*, __nv_bfloat16*, int, int)`
     PglueSwaRingCopyKernel,
-    /// `pmoe::moe_combine(__nv_bfloat16 const*, __nv_bfloat16*, int)`
-    PmoeMoeCombine,
+    /// `void pmoe::moe_combine<8>(__nv_bfloat16 const*, __nv_bfloat16*, int)`
+    PmoeMoeCombine8,
+    /// `void pmoe::moe_combine<16>(__nv_bfloat16 const*, __nv_bfloat16*, int)`
+    PmoeMoeCombine16,
     /// `void pmoe::moe_gemm2<1, 0, 3, 8, 0>(pmoe::Params)`
     PmoeMoeGemm210380,
     /// `void pmoe::moe_gemm2<1, 2, 3, 8, 0>(pmoe::Params)`
@@ -938,7 +958,7 @@ pub enum KernelId {
 }
 
 /// Kernel table, in [`KernelId`] order.
-pub static KERNELS: [KernelInfo; 450] = [
+pub static KERNELS: [KernelInfo; 460] = [
     KernelInfo {
         key: "da_combine_kernel",
         tu: 0,
@@ -1878,17 +1898,39 @@ pub static KERNELS: [KernelInfo; 450] = [
         coop: false,
     },
     KernelInfo {
-        key: "glue_route_select_kernel",
+        key: "glue_route_select_kernel_8",
         tu: 0,
-        symbol: "_ZN4glue19route_select_kernelEPKfiS1_PiPf",
+        symbol: "_ZN4glue19route_select_kernelILi8EEEvPKfiS2_PiPf",
         params: &["float const*", "int", "float const*", "int*", "float*"],
         param_bytes: 40,
         coop: false,
     },
     KernelInfo {
-        key: "glue_router_kernel",
+        key: "glue_route_select_kernel_16",
         tu: 0,
-        symbol: "_ZN4glue13router_kernelEPK13__nv_bfloat16S2_PKfPiPf",
+        symbol: "_ZN4glue19route_select_kernelILi16EEEvPKfiS2_PiPf",
+        params: &["float const*", "int", "float const*", "int*", "float*"],
+        param_bytes: 40,
+        coop: false,
+    },
+    KernelInfo {
+        key: "glue_router_kernel_8",
+        tu: 0,
+        symbol: "_ZN4glue13router_kernelILi8EEEvPK13__nv_bfloat16S3_PKfPiPf",
+        params: &[
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "float const*",
+            "int*",
+            "float*",
+        ],
+        param_bytes: 40,
+        coop: false,
+    },
+    KernelInfo {
+        key: "glue_router_kernel_16",
+        tu: 0,
+        symbol: "_ZN4glue13router_kernelILi16EEEvPK13__nv_bfloat16S3_PKfPiPf",
         params: &[
             "__nv_bfloat16 const*",
             "__nv_bfloat16 const*",
@@ -2071,9 +2113,9 @@ pub static KERNELS: [KernelInfo; 450] = [
         coop: false,
     },
     KernelInfo {
-        key: "moedev_moe_build_dec_kernel",
+        key: "moedev_moe_build_dec_kernel_8",
         tu: 0,
-        symbol: "_ZN6moedev20moe_build_dec_kernelEPKiPKfiPiS4_S4_PfPN4pmoe4ItemES4_",
+        symbol: "_ZN6moedev20moe_build_dec_kernelILi8EEEvPKiPKfiPiS5_S5_PfPN4pmoe4ItemES5_",
         params: &[
             "int const*",
             "float const*",
@@ -2089,9 +2131,45 @@ pub static KERNELS: [KernelInfo; 450] = [
         coop: false,
     },
     KernelInfo {
-        key: "moedev_moe_build_kernel",
+        key: "moedev_moe_build_dec_kernel_16",
         tu: 0,
-        symbol: "_ZN6moedev16moe_build_kernelEPKiPKfiPiS4_S4_PfPN4pmoe4ItemES4_",
+        symbol: "_ZN6moedev20moe_build_dec_kernelILi16EEEvPKiPKfiPiS5_S5_PfPN4pmoe4ItemES5_",
+        params: &[
+            "int const*",
+            "float const*",
+            "int",
+            "int*",
+            "int*",
+            "int*",
+            "float*",
+            "pmoe::Item*",
+            "int*",
+        ],
+        param_bytes: 72,
+        coop: false,
+    },
+    KernelInfo {
+        key: "moedev_moe_build_kernel_8",
+        tu: 0,
+        symbol: "_ZN6moedev16moe_build_kernelILi8EEEvPKiPKfiPiS5_S5_PfPN4pmoe4ItemES5_",
+        params: &[
+            "int const*",
+            "float const*",
+            "int",
+            "int*",
+            "int*",
+            "int*",
+            "float*",
+            "pmoe::Item*",
+            "int*",
+        ],
+        param_bytes: 72,
+        coop: false,
+    },
+    KernelInfo {
+        key: "moedev_moe_build_kernel_16",
+        tu: 0,
+        symbol: "_ZN6moedev16moe_build_kernelILi16EEEvPKiPKfiPiS5_S5_PfPN4pmoe4ItemES5_",
         params: &[
             "int const*",
             "float const*",
@@ -2589,9 +2667,28 @@ pub static KERNELS: [KernelInfo; 450] = [
         coop: false,
     },
     KernelInfo {
-        key: "pglue_moe_combine_conv_kernel",
+        key: "pglue_moe_combine_conv_kernel_8",
         tu: 0,
-        symbol: "_ZN5pglue23moe_combine_conv_kernelEPK13__nv_bfloat16PKfS2_xN4glue4RowsEPKiiS4_PS0_S9_",
+        symbol: "_ZN5pglue23moe_combine_conv_kernelILi8EEEvPK13__nv_bfloat16PKfS3_xN4glue4RowsEPKiiS5_PS1_SA_",
+        params: &[
+            "__nv_bfloat16 const*",
+            "float const*",
+            "__nv_bfloat16 const*",
+            "long long",
+            "glue::Rows",
+            "int const*",
+            "int",
+            "float const*",
+            "__nv_bfloat16*",
+            "__nv_bfloat16*",
+        ],
+        param_bytes: 104,
+        coop: false,
+    },
+    KernelInfo {
+        key: "pglue_moe_combine_conv_kernel_16",
+        tu: 0,
+        symbol: "_ZN5pglue23moe_combine_conv_kernelILi16EEEvPK13__nv_bfloat16PKfS3_xN4glue4RowsEPKiiS5_PS1_SA_",
         params: &[
             "__nv_bfloat16 const*",
             "float const*",
@@ -2640,9 +2737,26 @@ pub static KERNELS: [KernelInfo; 450] = [
         coop: false,
     },
     KernelInfo {
-        key: "pglue_moe_scatter_fast_kernel",
+        key: "pglue_moe_scatter_fast_kernel_8",
         tu: 0,
-        symbol: "_ZN5pglue23moe_scatter_fast_kernelEPKiPKfiS1_PiS4_S4_Pf",
+        symbol: "_ZN5pglue23moe_scatter_fast_kernelILi8EEEvPKiPKfiS2_PiS5_S5_Pf",
+        params: &[
+            "int const*",
+            "float const*",
+            "int",
+            "int const*",
+            "int*",
+            "int*",
+            "int*",
+            "float*",
+        ],
+        param_bytes: 64,
+        coop: false,
+    },
+    KernelInfo {
+        key: "pglue_moe_scatter_fast_kernel_16",
+        tu: 0,
+        symbol: "_ZN5pglue23moe_scatter_fast_kernelILi16EEEvPKiPKfiS2_PiS5_S5_Pf",
         params: &[
             "int const*",
             "float const*",
@@ -2860,25 +2974,58 @@ pub static KERNELS: [KernelInfo; 450] = [
         coop: false,
     },
     KernelInfo {
-        key: "pglue_route_select9_kernel",
+        key: "pglue_route_select9_kernel_8",
         tu: 0,
-        symbol: "_ZN5pglue20route_select9_kernelEPKfiS1_PiPf",
+        symbol: "_ZN5pglue20route_select9_kernelILi8EEEvPKfiS2_PiPf",
         params: &["float const*", "int", "float const*", "int*", "float*"],
         param_bytes: 40,
         coop: false,
     },
     KernelInfo {
-        key: "pglue_route_select_rows_kernel",
+        key: "pglue_route_select9_kernel_16",
         tu: 0,
-        symbol: "_ZN5pglue24route_select_rows_kernelEPKfiS1_PiPf",
+        symbol: "_ZN5pglue20route_select9_kernelILi16EEEvPKfiS2_PiPf",
         params: &["float const*", "int", "float const*", "int*", "float*"],
         param_bytes: 40,
         coop: false,
     },
     KernelInfo {
-        key: "pglue_router_decode_kernel_1",
+        key: "pglue_route_select_rows_kernel_8",
         tu: 0,
-        symbol: "_ZN5pglue20router_decode_kernelILi1EEEvPK13__nv_bfloat16S3_PKfPfPiiS7_S6_",
+        symbol: "_ZN5pglue24route_select_rows_kernelILi8EEEvPKfiS2_PiPf",
+        params: &["float const*", "int", "float const*", "int*", "float*"],
+        param_bytes: 40,
+        coop: false,
+    },
+    KernelInfo {
+        key: "pglue_route_select_rows_kernel_16",
+        tu: 0,
+        symbol: "_ZN5pglue24route_select_rows_kernelILi16EEEvPKfiS2_PiPf",
+        params: &["float const*", "int", "float const*", "int*", "float*"],
+        param_bytes: 40,
+        coop: false,
+    },
+    KernelInfo {
+        key: "pglue_router_decode_kernel_1_8",
+        tu: 0,
+        symbol: "_ZN5pglue20router_decode_kernelILi1ELi8EEEvPK13__nv_bfloat16S3_PKfPfPiiS7_S6_",
+        params: &[
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "float const*",
+            "float*",
+            "int*",
+            "int",
+            "int*",
+            "float*",
+        ],
+        param_bytes: 64,
+        coop: false,
+    },
+    KernelInfo {
+        key: "pglue_router_decode_kernel_1_16",
+        tu: 0,
+        symbol: "_ZN5pglue20router_decode_kernelILi1ELi16EEEvPK13__nv_bfloat16S3_PKfPfPiiS7_S6_",
         params: &[
             "__nv_bfloat16 const*",
             "__nv_bfloat16 const*",
@@ -2940,9 +3087,17 @@ pub static KERNELS: [KernelInfo; 450] = [
         coop: false,
     },
     KernelInfo {
-        key: "pmoe_moe_combine",
+        key: "pmoe_moe_combine_8",
         tu: 0,
-        symbol: "_ZN4pmoe11moe_combineEPK13__nv_bfloat16PS0_i",
+        symbol: "_ZN4pmoe11moe_combineILi8EEEvPK13__nv_bfloat16PS1_i",
+        params: &["__nv_bfloat16 const*", "__nv_bfloat16*", "int"],
+        param_bytes: 20,
+        coop: false,
+    },
+    KernelInfo {
+        key: "pmoe_moe_combine_16",
+        tu: 0,
+        symbol: "_ZN4pmoe11moe_combineILi16EEEvPK13__nv_bfloat16PS1_i",
         params: &["__nv_bfloat16 const*", "__nv_bfloat16*", "int"],
         param_bytes: 20,
         coop: false,
@@ -9734,8 +9889,8 @@ pub struct GlueRmsnormKernelFloatArgs<'a> {
     pub eps: f32,
 }
 
-/// Arguments of [`Kernels::glue_route_select_kernel`] by C++ parameter name (`glue::route_select_kernel(float const*, int, float const*, int*, float*)`).
-pub struct GlueRouteSelectKernelArgs<'a> {
+/// Arguments of [`Kernels::glue_route_select_kernel_8`] by C++ parameter name (`void glue::route_select_kernel<8>(float const*, int, float const*, int*, float*)`).
+pub struct GlueRouteSelectKernel8Args<'a> {
     /// `float const*`
     pub g: Ptr<'a, f32>,
     /// `int`
@@ -9748,8 +9903,36 @@ pub struct GlueRouteSelectKernelArgs<'a> {
     pub wts: Ptr<'a, f32>,
 }
 
-/// Arguments of [`Kernels::glue_router_kernel`] by C++ parameter name (`glue::router_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, float const*, int*, float*)`).
-pub struct GlueRouterKernelArgs<'a> {
+/// Arguments of [`Kernels::glue_route_select_kernel_16`] by C++ parameter name (`void glue::route_select_kernel<16>(float const*, int, float const*, int*, float*)`).
+pub struct GlueRouteSelectKernel16Args<'a> {
+    /// `float const*`
+    pub g: Ptr<'a, f32>,
+    /// `int`
+    pub T: i32,
+    /// `float const*`
+    pub bias: Ptr<'a, f32>,
+    /// `int*`
+    pub idx: Ptr<'a, i32>,
+    /// `float*`
+    pub wts: Ptr<'a, f32>,
+}
+
+/// Arguments of [`Kernels::glue_router_kernel_8`] by C++ parameter name (`void glue::router_kernel<8>(__nv_bfloat16 const*, __nv_bfloat16 const*, float const*, int*, float*)`).
+pub struct GlueRouterKernel8Args<'a> {
+    /// `__nv_bfloat16 const*`
+    pub x: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub wr: Ptr<'a, Bf16>,
+    /// `float const*`
+    pub bias: Ptr<'a, f32>,
+    /// `int*`
+    pub idx: Ptr<'a, i32>,
+    /// `float*`
+    pub wts: Ptr<'a, f32>,
+}
+
+/// Arguments of [`Kernels::glue_router_kernel_16`] by C++ parameter name (`void glue::router_kernel<16>(__nv_bfloat16 const*, __nv_bfloat16 const*, float const*, int*, float*)`).
+pub struct GlueRouterKernel16Args<'a> {
     /// `__nv_bfloat16 const*`
     pub x: Ptr<'a, Bf16>,
     /// `__nv_bfloat16 const*`
@@ -9978,8 +10161,8 @@ pub struct InkVerifyWidthPackKernelArgs<'a> {
     pub out: Ptr<'a, i32>,
 }
 
-/// Arguments of [`Kernels::moedev_moe_build_dec_kernel`] by C++ parameter name (`moedev::moe_build_dec_kernel(int const*, float const*, int, int*, int*, int*, float*, pmoe::Item*, int*)`).
-pub struct MoedevMoeBuildDecKernelArgs<'a> {
+/// Arguments of [`Kernels::moedev_moe_build_dec_kernel_8`] by C++ parameter name (`void moedev::moe_build_dec_kernel<8>(int const*, float const*, int, int*, int*, int*, float*, pmoe::Item*, int*)`).
+pub struct MoedevMoeBuildDecKernel8Args<'a> {
     /// `int const*`
     pub idx: Ptr<'a, i32>,
     /// `float const*`
@@ -10000,8 +10183,52 @@ pub struct MoedevMoeBuildDecKernelArgs<'a> {
     pub n_items: Ptr<'a, i32>,
 }
 
-/// Arguments of [`Kernels::moedev_moe_build_kernel`] by C++ parameter name (`moedev::moe_build_kernel(int const*, float const*, int, int*, int*, int*, float*, pmoe::Item*, int*)`).
-pub struct MoedevMoeBuildKernelArgs<'a> {
+/// Arguments of [`Kernels::moedev_moe_build_dec_kernel_16`] by C++ parameter name (`void moedev::moe_build_dec_kernel<16>(int const*, float const*, int, int*, int*, int*, float*, pmoe::Item*, int*)`).
+pub struct MoedevMoeBuildDecKernel16Args<'a> {
+    /// `int const*`
+    pub idx: Ptr<'a, i32>,
+    /// `float const*`
+    pub wts: Ptr<'a, f32>,
+    /// `int`
+    pub R: i32,
+    /// `int*`
+    pub a13: Ptr<'a, i32>,
+    /// `int*`
+    pub a2: Ptr<'a, i32>,
+    /// `int*`
+    pub orow: Ptr<'a, i32>,
+    /// `float*`
+    pub gamma: Ptr<'a, f32>,
+    /// `pmoe::Item*`
+    pub items: Ptr<'a, pmoe::Item>,
+    /// `int*`
+    pub n_items: Ptr<'a, i32>,
+}
+
+/// Arguments of [`Kernels::moedev_moe_build_kernel_8`] by C++ parameter name (`void moedev::moe_build_kernel<8>(int const*, float const*, int, int*, int*, int*, float*, pmoe::Item*, int*)`).
+pub struct MoedevMoeBuildKernel8Args<'a> {
+    /// `int const*`
+    pub idx: Ptr<'a, i32>,
+    /// `float const*`
+    pub wts: Ptr<'a, f32>,
+    /// `int`
+    pub R: i32,
+    /// `int*`
+    pub a13: Ptr<'a, i32>,
+    /// `int*`
+    pub a2: Ptr<'a, i32>,
+    /// `int*`
+    pub orow: Ptr<'a, i32>,
+    /// `float*`
+    pub gamma: Ptr<'a, f32>,
+    /// `pmoe::Item*`
+    pub items: Ptr<'a, pmoe::Item>,
+    /// `int*`
+    pub n_items: Ptr<'a, i32>,
+}
+
+/// Arguments of [`Kernels::moedev_moe_build_kernel_16`] by C++ parameter name (`void moedev::moe_build_kernel<16>(int const*, float const*, int, int*, int*, int*, float*, pmoe::Item*, int*)`).
+pub struct MoedevMoeBuildKernel16Args<'a> {
     /// `int const*`
     pub idx: Ptr<'a, i32>,
     /// `float const*`
@@ -10684,8 +10911,32 @@ pub struct PglueMgTcWeightsKernelArgs<'a> {
     pub W: Ptr<'a, Bf16>,
 }
 
-/// Arguments of [`Kernels::pglue_moe_combine_conv_kernel`] by C++ parameter name (`pglue::moe_combine_conv_kernel(__nv_bfloat16 const*, float const*, __nv_bfloat16 const*, long long, glue::Rows, int const*, int, float const*, __nv_bfloat16*, __nv_bfloat16*)`).
-pub struct PglueMoeCombineConvKernelArgs<'a> {
+/// Arguments of [`Kernels::pglue_moe_combine_conv_kernel_8`] by C++ parameter name (`void pglue::moe_combine_conv_kernel<8>(__nv_bfloat16 const*, float const*, __nv_bfloat16 const*, long long, glue::Rows, int const*, int, float const*, __nv_bfloat16*, __nv_bfloat16*)`).
+pub struct PglueMoeCombineConvKernel8Args<'a> {
+    /// `__nv_bfloat16 const*`
+    pub my: Ptr<'a, Bf16>,
+    /// `float const*`
+    pub w: Ptr<'a, f32>,
+    /// `__nv_bfloat16 const*`
+    pub state: Ptr<'a, Bf16>,
+    /// `long long`
+    pub st_slot_stride: i64,
+    /// `glue::Rows`
+    pub R: glue::Rows,
+    /// `int const*`
+    pub seg_len: Ptr<'a, i32>,
+    /// `int`
+    pub T: i32,
+    /// `float const*`
+    pub partial32: Ptr<'a, f32>,
+    /// `__nv_bfloat16*`
+    pub mx: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16*`
+    pub out: Ptr<'a, Bf16>,
+}
+
+/// Arguments of [`Kernels::pglue_moe_combine_conv_kernel_16`] by C++ parameter name (`void pglue::moe_combine_conv_kernel<16>(__nv_bfloat16 const*, float const*, __nv_bfloat16 const*, long long, glue::Rows, int const*, int, float const*, __nv_bfloat16*, __nv_bfloat16*)`).
+pub struct PglueMoeCombineConvKernel16Args<'a> {
     /// `__nv_bfloat16 const*`
     pub my: Ptr<'a, Bf16>,
     /// `float const*`
@@ -10756,8 +11007,28 @@ pub struct PglueMoePlanKernelArgs<'a> {
     pub n_items: Ptr<'a, i32>,
 }
 
-/// Arguments of [`Kernels::pglue_moe_scatter_fast_kernel`] by C++ parameter name (`pglue::moe_scatter_fast_kernel(int const*, float const*, int, int const*, int*, int*, int*, float*)`).
-pub struct PglueMoeScatterFastKernelArgs<'a> {
+/// Arguments of [`Kernels::pglue_moe_scatter_fast_kernel_8`] by C++ parameter name (`void pglue::moe_scatter_fast_kernel<8>(int const*, float const*, int, int const*, int*, int*, int*, float*)`).
+pub struct PglueMoeScatterFastKernel8Args<'a> {
+    /// `int const*`
+    pub idx: Ptr<'a, i32>,
+    /// `float const*`
+    pub wts: Ptr<'a, f32>,
+    /// `int`
+    pub R: i32,
+    /// `int const*`
+    pub baseb: Ptr<'a, i32>,
+    /// `int*`
+    pub a13: Ptr<'a, i32>,
+    /// `int*`
+    pub a2: Ptr<'a, i32>,
+    /// `int*`
+    pub orow: Ptr<'a, i32>,
+    /// `float*`
+    pub gamma: Ptr<'a, f32>,
+}
+
+/// Arguments of [`Kernels::pglue_moe_scatter_fast_kernel_16`] by C++ parameter name (`void pglue::moe_scatter_fast_kernel<16>(int const*, float const*, int, int const*, int*, int*, int*, float*)`).
+pub struct PglueMoeScatterFastKernel16Args<'a> {
     /// `int const*`
     pub idx: Ptr<'a, i32>,
     /// `float const*`
@@ -11070,8 +11341,8 @@ pub struct PglueRelkDirectKernelArgs<'a> {
     pub rel_logits: Ptr<'a, Bf16>,
 }
 
-/// Arguments of [`Kernels::pglue_route_select9_kernel`] by C++ parameter name (`pglue::route_select9_kernel(float const*, int, float const*, int*, float*)`).
-pub struct PglueRouteSelect9KernelArgs<'a> {
+/// Arguments of [`Kernels::pglue_route_select9_kernel_8`] by C++ parameter name (`void pglue::route_select9_kernel<8>(float const*, int, float const*, int*, float*)`).
+pub struct PglueRouteSelect9Kernel8Args<'a> {
     /// `float const*`
     pub rlog: Ptr<'a, f32>,
     /// `int`
@@ -11084,8 +11355,22 @@ pub struct PglueRouteSelect9KernelArgs<'a> {
     pub wts: Ptr<'a, f32>,
 }
 
-/// Arguments of [`Kernels::pglue_route_select_rows_kernel`] by C++ parameter name (`pglue::route_select_rows_kernel(float const*, int, float const*, int*, float*)`).
-pub struct PglueRouteSelectRowsKernelArgs<'a> {
+/// Arguments of [`Kernels::pglue_route_select9_kernel_16`] by C++ parameter name (`void pglue::route_select9_kernel<16>(float const*, int, float const*, int*, float*)`).
+pub struct PglueRouteSelect9Kernel16Args<'a> {
+    /// `float const*`
+    pub rlog: Ptr<'a, f32>,
+    /// `int`
+    pub M: i32,
+    /// `float const*`
+    pub bias: Ptr<'a, f32>,
+    /// `int*`
+    pub idx: Ptr<'a, i32>,
+    /// `float*`
+    pub wts: Ptr<'a, f32>,
+}
+
+/// Arguments of [`Kernels::pglue_route_select_rows_kernel_8`] by C++ parameter name (`void pglue::route_select_rows_kernel<8>(float const*, int, float const*, int*, float*)`).
+pub struct PglueRouteSelectRowsKernel8Args<'a> {
     /// `float const*`
     pub g: Ptr<'a, f32>,
     /// `int`
@@ -11098,8 +11383,42 @@ pub struct PglueRouteSelectRowsKernelArgs<'a> {
     pub wts: Ptr<'a, f32>,
 }
 
-/// Arguments of [`Kernels::pglue_router_decode_kernel_1`] by C++ parameter name (`void pglue::router_decode_kernel<1>(__nv_bfloat16 const*, __nv_bfloat16 const*, float const*, float*, int*, int, int*, float*)`).
-pub struct PglueRouterDecodeKernel1Args<'a> {
+/// Arguments of [`Kernels::pglue_route_select_rows_kernel_16`] by C++ parameter name (`void pglue::route_select_rows_kernel<16>(float const*, int, float const*, int*, float*)`).
+pub struct PglueRouteSelectRowsKernel16Args<'a> {
+    /// `float const*`
+    pub g: Ptr<'a, f32>,
+    /// `int`
+    pub T: i32,
+    /// `float const*`
+    pub bias: Ptr<'a, f32>,
+    /// `int*`
+    pub idx: Ptr<'a, i32>,
+    /// `float*`
+    pub wts: Ptr<'a, f32>,
+}
+
+/// Arguments of [`Kernels::pglue_router_decode_kernel_1_8`] by C++ parameter name (`void pglue::router_decode_kernel<1, 8>(__nv_bfloat16 const*, __nv_bfloat16 const*, float const*, float*, int*, int, int*, float*)`).
+pub struct PglueRouterDecodeKernel18Args<'a> {
+    /// `__nv_bfloat16 const*`
+    pub x: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub wr: Ptr<'a, Bf16>,
+    /// `float const*`
+    pub bias: Ptr<'a, f32>,
+    /// `float*`
+    pub rlog: Ptr<'a, f32>,
+    /// `int*`
+    pub cnt: Ptr<'a, i32>,
+    /// `int`
+    pub M: i32,
+    /// `int*`
+    pub idx: Ptr<'a, i32>,
+    /// `float*`
+    pub wts: Ptr<'a, f32>,
+}
+
+/// Arguments of [`Kernels::pglue_router_decode_kernel_1_16`] by C++ parameter name (`void pglue::router_decode_kernel<1, 16>(__nv_bfloat16 const*, __nv_bfloat16 const*, float const*, float*, int*, int, int*, float*)`).
+pub struct PglueRouterDecodeKernel116Args<'a> {
     /// `__nv_bfloat16 const*`
     pub x: Ptr<'a, Bf16>,
     /// `__nv_bfloat16 const*`
@@ -11182,8 +11501,18 @@ pub struct PglueSwaRingCopyKernelArgs<'a> {
     pub ntok: i32,
 }
 
-/// Arguments of [`Kernels::pmoe_moe_combine`] by C++ parameter name (`pmoe::moe_combine(__nv_bfloat16 const*, __nv_bfloat16*, int)`).
-pub struct PmoeMoeCombineArgs<'a> {
+/// Arguments of [`Kernels::pmoe_moe_combine_8`] by C++ parameter name (`void pmoe::moe_combine<8>(__nv_bfloat16 const*, __nv_bfloat16*, int)`).
+pub struct PmoeMoeCombine8Args<'a> {
+    /// `__nv_bfloat16 const*`
+    pub y: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16*`
+    pub out: Ptr<'a, Bf16>,
+    /// `int`
+    pub tokens: i32,
+}
+
+/// Arguments of [`Kernels::pmoe_moe_combine_16`] by C++ parameter name (`void pmoe::moe_combine<16>(__nv_bfloat16 const*, __nv_bfloat16*, int)`).
+pub struct PmoeMoeCombine16Args<'a> {
     /// `__nv_bfloat16 const*`
     pub y: Ptr<'a, Bf16>,
     /// `__nv_bfloat16*`
@@ -15023,7 +15352,7 @@ impl Kernels {
         unsafe { stream.launch(self.function(KernelId::GlueRmsnormKernelFloat), cfg, &mut args) }
     }
 
-    /// `glue::route_select_kernel(float const*, int, float const*, int*, float*)` in `pack_engine.cubin`.
+    /// `void glue::route_select_kernel<8>(float const*, int, float const*, int*, float*)` in `pack_engine.cubin`.
     ///
     /// # Safety
     ///
@@ -15032,11 +15361,11 @@ impl Kernels {
     /// # Errors
     ///
     /// The driver error of the launch.
-    pub unsafe fn glue_route_select_kernel(
+    pub unsafe fn glue_route_select_kernel_8(
         &self,
         stream: &Stream,
         cfg: LaunchCfg,
-        a: GlueRouteSelectKernelArgs<'_>,
+        a: GlueRouteSelectKernel8Args<'_>,
     ) -> Result<()> {
         let mut args = KernelArgs::new();
         push_ptr(&mut args, a.g);
@@ -15047,10 +15376,10 @@ impl Kernels {
         // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
         // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
         // the kernel's memory contract is the caller's (# Safety).
-        unsafe { stream.launch(self.function(KernelId::GlueRouteSelectKernel), cfg, &mut args) }
+        unsafe { stream.launch(self.function(KernelId::GlueRouteSelectKernel8), cfg, &mut args) }
     }
 
-    /// `glue::router_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, float const*, int*, float*)` in `pack_engine.cubin`.
+    /// `void glue::route_select_kernel<16>(float const*, int, float const*, int*, float*)` in `pack_engine.cubin`.
     ///
     /// # Safety
     ///
@@ -15059,11 +15388,38 @@ impl Kernels {
     /// # Errors
     ///
     /// The driver error of the launch.
-    pub unsafe fn glue_router_kernel(
+    pub unsafe fn glue_route_select_kernel_16(
         &self,
         stream: &Stream,
         cfg: LaunchCfg,
-        a: GlueRouterKernelArgs<'_>,
+        a: GlueRouteSelectKernel16Args<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.g);
+        args.value(&a.T);
+        push_ptr(&mut args, a.bias);
+        push_ptr(&mut args, a.idx);
+        push_ptr(&mut args, a.wts);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::GlueRouteSelectKernel16), cfg, &mut args) }
+    }
+
+    /// `void glue::router_kernel<8>(__nv_bfloat16 const*, __nv_bfloat16 const*, float const*, int*, float*)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn glue_router_kernel_8(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: GlueRouterKernel8Args<'_>,
     ) -> Result<()> {
         let mut args = KernelArgs::new();
         push_ptr(&mut args, a.x);
@@ -15074,7 +15430,34 @@ impl Kernels {
         // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
         // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
         // the kernel's memory contract is the caller's (# Safety).
-        unsafe { stream.launch(self.function(KernelId::GlueRouterKernel), cfg, &mut args) }
+        unsafe { stream.launch(self.function(KernelId::GlueRouterKernel8), cfg, &mut args) }
+    }
+
+    /// `void glue::router_kernel<16>(__nv_bfloat16 const*, __nv_bfloat16 const*, float const*, int*, float*)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn glue_router_kernel_16(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: GlueRouterKernel16Args<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.x);
+        push_ptr(&mut args, a.wr);
+        push_ptr(&mut args, a.bias);
+        push_ptr(&mut args, a.idx);
+        push_ptr(&mut args, a.wts);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::GlueRouterKernel16), cfg, &mut args) }
     }
 
     /// `glue::softcap_kernel(float*, int, int, int)` in `pack_engine.cubin`.
@@ -15504,7 +15887,7 @@ impl Kernels {
         unsafe { stream.launch(self.function(KernelId::InkVerifyWidthPackKernel), cfg, &mut args) }
     }
 
-    /// `moedev::moe_build_dec_kernel(int const*, float const*, int, int*, int*, int*, float*, pmoe::Item*, int*)` in `pack_engine.cubin`.
+    /// `void moedev::moe_build_dec_kernel<8>(int const*, float const*, int, int*, int*, int*, float*, pmoe::Item*, int*)` in `pack_engine.cubin`.
     ///
     /// # Safety
     ///
@@ -15513,11 +15896,11 @@ impl Kernels {
     /// # Errors
     ///
     /// The driver error of the launch.
-    pub unsafe fn moedev_moe_build_dec_kernel(
+    pub unsafe fn moedev_moe_build_dec_kernel_8(
         &self,
         stream: &Stream,
         cfg: LaunchCfg,
-        a: MoedevMoeBuildDecKernelArgs<'_>,
+        a: MoedevMoeBuildDecKernel8Args<'_>,
     ) -> Result<()> {
         let mut args = KernelArgs::new();
         push_ptr(&mut args, a.idx);
@@ -15532,10 +15915,10 @@ impl Kernels {
         // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
         // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
         // the kernel's memory contract is the caller's (# Safety).
-        unsafe { stream.launch(self.function(KernelId::MoedevMoeBuildDecKernel), cfg, &mut args) }
+        unsafe { stream.launch(self.function(KernelId::MoedevMoeBuildDecKernel8), cfg, &mut args) }
     }
 
-    /// `moedev::moe_build_kernel(int const*, float const*, int, int*, int*, int*, float*, pmoe::Item*, int*)` in `pack_engine.cubin`.
+    /// `void moedev::moe_build_dec_kernel<16>(int const*, float const*, int, int*, int*, int*, float*, pmoe::Item*, int*)` in `pack_engine.cubin`.
     ///
     /// # Safety
     ///
@@ -15544,11 +15927,11 @@ impl Kernels {
     /// # Errors
     ///
     /// The driver error of the launch.
-    pub unsafe fn moedev_moe_build_kernel(
+    pub unsafe fn moedev_moe_build_dec_kernel_16(
         &self,
         stream: &Stream,
         cfg: LaunchCfg,
-        a: MoedevMoeBuildKernelArgs<'_>,
+        a: MoedevMoeBuildDecKernel16Args<'_>,
     ) -> Result<()> {
         let mut args = KernelArgs::new();
         push_ptr(&mut args, a.idx);
@@ -15563,7 +15946,69 @@ impl Kernels {
         // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
         // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
         // the kernel's memory contract is the caller's (# Safety).
-        unsafe { stream.launch(self.function(KernelId::MoedevMoeBuildKernel), cfg, &mut args) }
+        unsafe { stream.launch(self.function(KernelId::MoedevMoeBuildDecKernel16), cfg, &mut args) }
+    }
+
+    /// `void moedev::moe_build_kernel<8>(int const*, float const*, int, int*, int*, int*, float*, pmoe::Item*, int*)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn moedev_moe_build_kernel_8(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: MoedevMoeBuildKernel8Args<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.idx);
+        push_ptr(&mut args, a.wts);
+        args.value(&a.R);
+        push_ptr(&mut args, a.a13);
+        push_ptr(&mut args, a.a2);
+        push_ptr(&mut args, a.orow);
+        push_ptr(&mut args, a.gamma);
+        push_ptr(&mut args, a.items);
+        push_ptr(&mut args, a.n_items);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::MoedevMoeBuildKernel8), cfg, &mut args) }
+    }
+
+    /// `void moedev::moe_build_kernel<16>(int const*, float const*, int, int*, int*, int*, float*, pmoe::Item*, int*)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn moedev_moe_build_kernel_16(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: MoedevMoeBuildKernel16Args<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.idx);
+        push_ptr(&mut args, a.wts);
+        args.value(&a.R);
+        push_ptr(&mut args, a.a13);
+        push_ptr(&mut args, a.a2);
+        push_ptr(&mut args, a.orow);
+        push_ptr(&mut args, a.gamma);
+        push_ptr(&mut args, a.items);
+        push_ptr(&mut args, a.n_items);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::MoedevMoeBuildKernel16), cfg, &mut args) }
     }
 
     /// `void pfa::prefill_attn_far_kernel<4, 2, 1, 1, 2>(pfa::Params)` in `pack_engine.cubin`.
@@ -16695,7 +17140,7 @@ impl Kernels {
         unsafe { stream.launch(self.function(KernelId::PglueMgTcWeightsKernel), cfg, &mut args) }
     }
 
-    /// `pglue::moe_combine_conv_kernel(__nv_bfloat16 const*, float const*, __nv_bfloat16 const*, long long, glue::Rows, int const*, int, float const*, __nv_bfloat16*, __nv_bfloat16*)` in `pack_engine.cubin`.
+    /// `void pglue::moe_combine_conv_kernel<8>(__nv_bfloat16 const*, float const*, __nv_bfloat16 const*, long long, glue::Rows, int const*, int, float const*, __nv_bfloat16*, __nv_bfloat16*)` in `pack_engine.cubin`.
     ///
     /// # Safety
     ///
@@ -16704,11 +17149,11 @@ impl Kernels {
     /// # Errors
     ///
     /// The driver error of the launch.
-    pub unsafe fn pglue_moe_combine_conv_kernel(
+    pub unsafe fn pglue_moe_combine_conv_kernel_8(
         &self,
         stream: &Stream,
         cfg: LaunchCfg,
-        a: PglueMoeCombineConvKernelArgs<'_>,
+        a: PglueMoeCombineConvKernel8Args<'_>,
     ) -> Result<()> {
         let mut args = KernelArgs::new();
         push_ptr(&mut args, a.my);
@@ -16724,7 +17169,39 @@ impl Kernels {
         // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
         // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
         // the kernel's memory contract is the caller's (# Safety).
-        unsafe { stream.launch(self.function(KernelId::PglueMoeCombineConvKernel), cfg, &mut args) }
+        unsafe { stream.launch(self.function(KernelId::PglueMoeCombineConvKernel8), cfg, &mut args) }
+    }
+
+    /// `void pglue::moe_combine_conv_kernel<16>(__nv_bfloat16 const*, float const*, __nv_bfloat16 const*, long long, glue::Rows, int const*, int, float const*, __nv_bfloat16*, __nv_bfloat16*)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn pglue_moe_combine_conv_kernel_16(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: PglueMoeCombineConvKernel16Args<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.my);
+        push_ptr(&mut args, a.w);
+        push_ptr(&mut args, a.state);
+        args.value(&a.st_slot_stride);
+        args.value(&a.R);
+        push_ptr(&mut args, a.seg_len);
+        args.value(&a.T);
+        push_ptr(&mut args, a.partial32);
+        push_ptr(&mut args, a.mx);
+        push_ptr(&mut args, a.out);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::PglueMoeCombineConvKernel16), cfg, &mut args) }
     }
 
     /// `pglue::moe_count_fast_kernel(int const*, int, int*)` in `pack_engine.cubin`.
@@ -16831,7 +17308,7 @@ impl Kernels {
         unsafe { stream.launch(self.function(KernelId::PglueMoePlanKernel), cfg, &mut args) }
     }
 
-    /// `pglue::moe_scatter_fast_kernel(int const*, float const*, int, int const*, int*, int*, int*, float*)` in `pack_engine.cubin`.
+    /// `void pglue::moe_scatter_fast_kernel<8>(int const*, float const*, int, int const*, int*, int*, int*, float*)` in `pack_engine.cubin`.
     ///
     /// # Safety
     ///
@@ -16840,11 +17317,11 @@ impl Kernels {
     /// # Errors
     ///
     /// The driver error of the launch.
-    pub unsafe fn pglue_moe_scatter_fast_kernel(
+    pub unsafe fn pglue_moe_scatter_fast_kernel_8(
         &self,
         stream: &Stream,
         cfg: LaunchCfg,
-        a: PglueMoeScatterFastKernelArgs<'_>,
+        a: PglueMoeScatterFastKernel8Args<'_>,
     ) -> Result<()> {
         let mut args = KernelArgs::new();
         push_ptr(&mut args, a.idx);
@@ -16858,7 +17335,37 @@ impl Kernels {
         // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
         // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
         // the kernel's memory contract is the caller's (# Safety).
-        unsafe { stream.launch(self.function(KernelId::PglueMoeScatterFastKernel), cfg, &mut args) }
+        unsafe { stream.launch(self.function(KernelId::PglueMoeScatterFastKernel8), cfg, &mut args) }
+    }
+
+    /// `void pglue::moe_scatter_fast_kernel<16>(int const*, float const*, int, int const*, int*, int*, int*, float*)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn pglue_moe_scatter_fast_kernel_16(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: PglueMoeScatterFastKernel16Args<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.idx);
+        push_ptr(&mut args, a.wts);
+        args.value(&a.R);
+        push_ptr(&mut args, a.baseb);
+        push_ptr(&mut args, a.a13);
+        push_ptr(&mut args, a.a2);
+        push_ptr(&mut args, a.orow);
+        push_ptr(&mut args, a.gamma);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::PglueMoeScatterFastKernel16), cfg, &mut args) }
     }
 
     /// `pglue::moe_scatter_kernel(int const*, float const*, int, int const*, int*, int*, int*, float*)` in `pack_engine.cubin`.
@@ -17208,7 +17715,7 @@ impl Kernels {
         unsafe { stream.launch(self.function(KernelId::PglueRelkDirectKernel), cfg, &mut args) }
     }
 
-    /// `pglue::route_select9_kernel(float const*, int, float const*, int*, float*)` in `pack_engine.cubin`.
+    /// `void pglue::route_select9_kernel<8>(float const*, int, float const*, int*, float*)` in `pack_engine.cubin`.
     ///
     /// # Safety
     ///
@@ -17217,11 +17724,11 @@ impl Kernels {
     /// # Errors
     ///
     /// The driver error of the launch.
-    pub unsafe fn pglue_route_select9_kernel(
+    pub unsafe fn pglue_route_select9_kernel_8(
         &self,
         stream: &Stream,
         cfg: LaunchCfg,
-        a: PglueRouteSelect9KernelArgs<'_>,
+        a: PglueRouteSelect9Kernel8Args<'_>,
     ) -> Result<()> {
         let mut args = KernelArgs::new();
         push_ptr(&mut args, a.rlog);
@@ -17232,10 +17739,10 @@ impl Kernels {
         // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
         // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
         // the kernel's memory contract is the caller's (# Safety).
-        unsafe { stream.launch(self.function(KernelId::PglueRouteSelect9Kernel), cfg, &mut args) }
+        unsafe { stream.launch(self.function(KernelId::PglueRouteSelect9Kernel8), cfg, &mut args) }
     }
 
-    /// `pglue::route_select_rows_kernel(float const*, int, float const*, int*, float*)` in `pack_engine.cubin`.
+    /// `void pglue::route_select9_kernel<16>(float const*, int, float const*, int*, float*)` in `pack_engine.cubin`.
     ///
     /// # Safety
     ///
@@ -17244,11 +17751,38 @@ impl Kernels {
     /// # Errors
     ///
     /// The driver error of the launch.
-    pub unsafe fn pglue_route_select_rows_kernel(
+    pub unsafe fn pglue_route_select9_kernel_16(
         &self,
         stream: &Stream,
         cfg: LaunchCfg,
-        a: PglueRouteSelectRowsKernelArgs<'_>,
+        a: PglueRouteSelect9Kernel16Args<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.rlog);
+        args.value(&a.M);
+        push_ptr(&mut args, a.bias);
+        push_ptr(&mut args, a.idx);
+        push_ptr(&mut args, a.wts);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::PglueRouteSelect9Kernel16), cfg, &mut args) }
+    }
+
+    /// `void pglue::route_select_rows_kernel<8>(float const*, int, float const*, int*, float*)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn pglue_route_select_rows_kernel_8(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: PglueRouteSelectRowsKernel8Args<'_>,
     ) -> Result<()> {
         let mut args = KernelArgs::new();
         push_ptr(&mut args, a.g);
@@ -17259,10 +17793,10 @@ impl Kernels {
         // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
         // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
         // the kernel's memory contract is the caller's (# Safety).
-        unsafe { stream.launch(self.function(KernelId::PglueRouteSelectRowsKernel), cfg, &mut args) }
+        unsafe { stream.launch(self.function(KernelId::PglueRouteSelectRowsKernel8), cfg, &mut args) }
     }
 
-    /// `void pglue::router_decode_kernel<1>(__nv_bfloat16 const*, __nv_bfloat16 const*, float const*, float*, int*, int, int*, float*)` in `pack_engine.cubin`.
+    /// `void pglue::route_select_rows_kernel<16>(float const*, int, float const*, int*, float*)` in `pack_engine.cubin`.
     ///
     /// # Safety
     ///
@@ -17271,11 +17805,38 @@ impl Kernels {
     /// # Errors
     ///
     /// The driver error of the launch.
-    pub unsafe fn pglue_router_decode_kernel_1(
+    pub unsafe fn pglue_route_select_rows_kernel_16(
         &self,
         stream: &Stream,
         cfg: LaunchCfg,
-        a: PglueRouterDecodeKernel1Args<'_>,
+        a: PglueRouteSelectRowsKernel16Args<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.g);
+        args.value(&a.T);
+        push_ptr(&mut args, a.bias);
+        push_ptr(&mut args, a.idx);
+        push_ptr(&mut args, a.wts);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::PglueRouteSelectRowsKernel16), cfg, &mut args) }
+    }
+
+    /// `void pglue::router_decode_kernel<1, 8>(__nv_bfloat16 const*, __nv_bfloat16 const*, float const*, float*, int*, int, int*, float*)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn pglue_router_decode_kernel_1_8(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: PglueRouterDecodeKernel18Args<'_>,
     ) -> Result<()> {
         let mut args = KernelArgs::new();
         push_ptr(&mut args, a.x);
@@ -17289,7 +17850,37 @@ impl Kernels {
         // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
         // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
         // the kernel's memory contract is the caller's (# Safety).
-        unsafe { stream.launch(self.function(KernelId::PglueRouterDecodeKernel1), cfg, &mut args) }
+        unsafe { stream.launch(self.function(KernelId::PglueRouterDecodeKernel18), cfg, &mut args) }
+    }
+
+    /// `void pglue::router_decode_kernel<1, 16>(__nv_bfloat16 const*, __nv_bfloat16 const*, float const*, float*, int*, int, int*, float*)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn pglue_router_decode_kernel_1_16(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: PglueRouterDecodeKernel116Args<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.x);
+        push_ptr(&mut args, a.wr);
+        push_ptr(&mut args, a.bias);
+        push_ptr(&mut args, a.rlog);
+        push_ptr(&mut args, a.cnt);
+        args.value(&a.M);
+        push_ptr(&mut args, a.idx);
+        push_ptr(&mut args, a.wts);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::PglueRouterDecodeKernel116), cfg, &mut args) }
     }
 
     /// `void pglue::router_gemm_dec_kernel<1>(__nv_bfloat16 const*, __nv_bfloat16 const*, float*, int)` in `pack_engine.cubin`.
@@ -17424,7 +18015,7 @@ impl Kernels {
         unsafe { stream.launch(self.function(KernelId::PglueSwaRingCopyKernel), cfg, &mut args) }
     }
 
-    /// `pmoe::moe_combine(__nv_bfloat16 const*, __nv_bfloat16*, int)` in `pack_engine.cubin`.
+    /// `void pmoe::moe_combine<8>(__nv_bfloat16 const*, __nv_bfloat16*, int)` in `pack_engine.cubin`.
     ///
     /// # Safety
     ///
@@ -17433,7 +18024,7 @@ impl Kernels {
     /// # Errors
     ///
     /// The driver error of the launch.
-    pub unsafe fn pmoe_moe_combine(&self, stream: &Stream, cfg: LaunchCfg, a: PmoeMoeCombineArgs<'_>) -> Result<()> {
+    pub unsafe fn pmoe_moe_combine_8(&self, stream: &Stream, cfg: LaunchCfg, a: PmoeMoeCombine8Args<'_>) -> Result<()> {
         let mut args = KernelArgs::new();
         push_ptr(&mut args, a.y);
         push_ptr(&mut args, a.out);
@@ -17441,7 +18032,32 @@ impl Kernels {
         // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
         // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
         // the kernel's memory contract is the caller's (# Safety).
-        unsafe { stream.launch(self.function(KernelId::PmoeMoeCombine), cfg, &mut args) }
+        unsafe { stream.launch(self.function(KernelId::PmoeMoeCombine8), cfg, &mut args) }
+    }
+
+    /// `void pmoe::moe_combine<16>(__nv_bfloat16 const*, __nv_bfloat16*, int)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn pmoe_moe_combine_16(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: PmoeMoeCombine16Args<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.y);
+        push_ptr(&mut args, a.out);
+        args.value(&a.tokens);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::PmoeMoeCombine16), cfg, &mut args) }
     }
 
     /// `void pmoe::moe_gemm2<1, 0, 3, 8, 0>(pmoe::Params)` in `pack_engine.cubin`.

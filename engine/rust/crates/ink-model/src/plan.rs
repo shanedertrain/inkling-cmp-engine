@@ -161,6 +161,8 @@ pub struct MemConfig {
     pub logit_rows_max: usize,
     /// Store global-layer K/V cache in FP8 E4M3 (1 byte/elem instead of 2; SWA rings stay bf16).
     pub kv_fp8: bool,
+    /// MoE routed experts per token (`8` or `16`; default `8`).
+    pub moe_topk: usize,
     /// Opt-in Frozen-Backbone Target-PHOTON KV compression plan (`None` = disabled).
     pub tph: Option<TargetPhotonPlan>,
     /// Opt-in 3-branch NSA Paged-KV plan (`None` = disabled; mutually exclusive with `tph`).
@@ -176,6 +178,7 @@ impl Default for MemConfig {
             max_chunk: 2048,
             logit_rows_max: 128,
             kv_fp8: false,
+            moe_topk: TOPK,
             tph: None,
             nsa: None,
         }
@@ -607,15 +610,22 @@ impl<A: Alloc> Activations<A> {
         let gate = ar.take::<Bf16>(t * QD, "gate")?;
         let attn = ar.take::<Bf16>(t * QD, "attn")?;
         let partial = ar.take::<f32>(t * H, "partial")?;
-        let ridx = ar.take::<i32>(t * TOPK, "ridx")?;
-        let rw = ar.take::<f32>(t * TOPK, "rw")?;
-        let m_arow13 = ar.take::<i32>(t * TOPK, "arow13")?;
-        let m_arow2 = ar.take::<i32>(t * TOPK, "arow2")?;
-        let m_orow = ar.take::<i32>(t * TOPK, "orow")?;
-        let m_gamma = ar.take::<f32>(t * TOPK, "gamma")?;
-        let m_items_cap = moe_items_bound(t * TOPK).max(moe_dec_items_bound(64 * TOPK));
+        let topk = c.moe_topk;
+        if topk != 8 && topk != 16 {
+            return Err(CudaError::Bounds {
+                what: "moe_topk",
+                detail: format!("expected 8 or 16, got {topk}"),
+            });
+        }
+        let ridx = ar.take::<i32>(t * topk, "ridx")?;
+        let rw = ar.take::<f32>(t * topk, "rw")?;
+        let m_arow13 = ar.take::<i32>(t * topk, "arow13")?;
+        let m_arow2 = ar.take::<i32>(t * topk, "arow2")?;
+        let m_orow = ar.take::<i32>(t * topk, "orow")?;
+        let m_gamma = ar.take::<f32>(t * topk, "gamma")?;
+        let m_items_cap = moe_items_bound(t * topk).max(moe_dec_items_bound(64 * topk));
         let m_nitems = ar.take::<i32>(4, "moe n_items")?;
-        let build_blocks = (t * TOPK).div_ceil(MOE_BUILD_ROWS);
+        let build_blocks = (t * topk).div_ceil(MOE_BUILD_ROWS);
         let m_cntb = ar.take::<i32>(build_blocks * NEXP, "moe cntb")?;
         let m_baseb = ar.take::<i32>(build_blocks * NEXP, "moe baseb")?;
         let m_items13 = ar.take::<u8>(m_items_cap * INT4_BYTES, "items13")?;
@@ -683,8 +693,8 @@ impl<A: Alloc> Activations<A> {
         let rlog_elems = (3 * t * NEXP).max(9 * 128 * NEXP);
         let mut ov_d = Overlay::new();
         let off_rlog = ov_d.alloc::<f32>(rlog_elems);
-        let off_mh = ov_d.alloc::<Bf16>(t * TOPK * INTER);
-        let off_my = ov_d.alloc::<Bf16>(t * TOPK * H);
+        let off_mh = ov_d.alloc::<Bf16>(t * topk * INTER);
+        let off_my = ov_d.alloc::<Bf16>(t * topk * H);
         let off_mx_work = ov_d.alloc::<Bf16>(t * H);
 
         let scratch_bytes = ov_a
@@ -724,8 +734,8 @@ impl<A: Alloc> Activations<A> {
         let pa_ws = ar.sub::<f32>(&scratch_pool, off_pa_ws, pa_ws_floats)?;
 
         let rlog = ar.sub::<f32>(&scratch_pool, off_rlog, rlog_elems)?;
-        let mh = ar.sub::<Bf16>(&scratch_pool, off_mh, t * TOPK * INTER)?;
-        let my = ar.sub::<Bf16>(&scratch_pool, off_my, t * TOPK * H)?;
+        let mh = ar.sub::<Bf16>(&scratch_pool, off_mh, t * topk * INTER)?;
+        let my = ar.sub::<Bf16>(&scratch_pool, off_my, t * topk * H)?;
         let mx_work = ar.sub::<Bf16>(&scratch_pool, off_mx_work, t * H)?;
 
         let tph = if let Some(tp) = c.tph {
@@ -1152,6 +1162,7 @@ mod tests {
             max_chunk: 4096,
             logit_rows_max: 256,
             kv_fp8: false,
+            moe_topk: TOPK,
             tph: None,
             nsa: Some(np),
         };
@@ -1173,5 +1184,20 @@ mod tests {
             "expected 16x1M NSA arena < 68 GiB, got {:.2} GiB",
             cap as f64 / GIB as f64
         );
+    }
+
+    #[test]
+    fn moe_topk_16_sizes_buffers_and_rejects_invalid() {
+        let c8 = MemConfig::default();
+        assert_eq!(c8.moe_topk, 8);
+        let c16 = MemConfig { moe_topk: 16, ..c8 };
+        assert!(c16.arena_bytes() > c8.arena_bytes());
+        let mut p16 = ArenaPlan::new(c16.arena_bytes());
+        let a16 = Activations::alloc(&mut p16, &c16).expect("moe_topk=16 alloc");
+        assert!(a16.mx_work >= a16.my + c16.t_max * 16 * H * 2);
+
+        let bad = MemConfig { moe_topk: 12, ..c8 };
+        let mut pbad = ArenaPlan::new(usize::MAX);
+        assert!(Activations::alloc(&mut pbad, &bad).is_err());
     }
 }

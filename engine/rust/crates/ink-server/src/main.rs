@@ -204,6 +204,9 @@ struct Cli {
     /// Engine back end: store global-layer K/V cache in FP8 E4M3 (lossy; halves global KV VRAM and bandwidth; SWA rings stay bf16).
     #[arg(long)]
     kv_fp8: bool,
+    /// Engine back end: MoE routed experts per token (`8` or `16`; default `8`).
+    #[arg(long, default_value_t = 8)]
+    moe_topk: u32,
     /// Engine back end: Frozen-Backbone Target-PHOTON KV sidecar (`.tpkv`, `6.13 MiB`; also via `INK_TARGET_PHOTON`).
     #[arg(long)]
     target_photon: Option<PathBuf>,
@@ -594,6 +597,9 @@ fn engine_backend(cli: &Cli) -> Result<(EngineBackend, Source)> {
     } else {
         None
     };
+    if cli.moe_topk != 8 && cli.moe_topk != 16 {
+        anyhow::bail!("--moe-topk must be 8 or 16, got {}", cli.moe_topk);
+    }
     let config = EngineConfig {
         model_dir: cli.model_dir.clone(),
         gemm_algos,
@@ -605,6 +611,7 @@ fn engine_backend(cli: &Cli) -> Result<(EngineBackend, Source)> {
         graphs: Graphs::On,
         graph_mem: cli.graph_mem_mib << 20,
         kv_fp8: cli.kv_fp8,
+        moe_topk: cli.moe_topk,
         max_session_tokens,
         target_photon,
         nsa_kv,

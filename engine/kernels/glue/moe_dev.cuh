@@ -46,26 +46,33 @@ __device__ __forceinline__ void scan128(const int* in, int* out) {
 // reads idx/wts ONCE into registers, uses hardware __match_any_sync per 32-row chunk for exact ascending
 // per-expert ranks, overlaps scan128 (warp 0) with descending expert rank-sort (warps 4..7), and scatters
 // all R entries in parallel. Bit-identical outputs to the original 1024-thread kernel.
+template <int K = pmoe::TOPK>
 __global__ void __launch_bounds__(256) moe_build_kernel(const int* __restrict__ idx, const float* __restrict__ wts,
                                                         int R, int* __restrict__ a13, int* __restrict__ a2,
                                                         int* __restrict__ orow, float* __restrict__ gamma,
                                                         pmoe::Item* __restrict__ items, int* __restrict__ n_items) {
-  static_assert(pmoe::E == 128 && pmoe::TOPK == 8 && pmoe::BN == 128, "moe_build assumptions");
-  __shared__ uint16_t wcnt[16][pmoe::E];
+  static_assert(pmoe::E == 128 && (K == 8 || K == 16) && pmoe::BN == 128, "moe_build assumptions");
+  constexpr int MAX_W = (K == 16) ? 32 : 16;
+  constexpr int PASSES = MAX_W / 8;
+  constexpr int SHIFT = (K == 16) ? 4 : 3;
+  __shared__ uint16_t wcnt[MAX_W][pmoe::E];
   __shared__ int cnt[pmoe::E], eoff[pmoe::E + 1], order[pmoe::E], ioff[pmoe::E + 1], tiles[pmoe::E];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-  const int nw = (R + 31) >> 5;  // 1..16 (R <= 512)
+  const int nw = (R + 31) >> 5;  // 1..16 (K=8, R <= 512) or 1..32 (K=16, R <= 1024)
 
   // Zero only the nw active rows of wcnt (32-bit stores: 64 uint32 per chunk)
   uint32_t* wcnt32 = reinterpret_cast<uint32_t*>(wcnt);
   for (int i = tid; i < nw * (pmoe::E / 2); i += 256) wcnt32[i] = 0u;
   __syncthreads();
 
-  int e_reg[2] = {-1, -1};
-  float w_reg[2] = {0.f, 0.f};
-  int rnk_reg[2] = {0, 0};
+  int e_reg[PASSES];
+  float w_reg[PASSES];
+  int rnk_reg[PASSES];
 #pragma unroll
-  for (int pass = 0; pass < 2; ++pass) {
+  for (int pass = 0; pass < PASSES; ++pass) {
+    e_reg[pass] = -1;
+    w_reg[pass] = 0.f;
+    rnk_reg[pass] = 0;
     const int w = warp + pass * 8;
     if (w < nw) {
       const int r = (w << 5) + lane;
@@ -115,13 +122,13 @@ __global__ void __launch_bounds__(256) moe_build_kernel(const int* __restrict__ 
 
   // Parallel scatter of all R rows in exact ascending order per expert
 #pragma unroll
-  for (int pass = 0; pass < 2; ++pass) {
+  for (int pass = 0; pass < PASSES; ++pass) {
     const int e = e_reg[pass];
     if (e >= 0) {
       const int w = warp + pass * 8;
       const int r = (w << 5) + lane;
       const int p = eoff[e] + static_cast<int>(wcnt[w][e]) + rnk_reg[pass];
-      a13[p] = r >> 3;
+      a13[p] = r >> SHIFT;
       a2[p] = p;
       orow[p] = r;
       gamma[p] = w_reg[pass];
@@ -146,37 +153,50 @@ __global__ void __launch_bounds__(256) moe_build_kernel(const int* __restrict__ 
 // per 32-row chunk (zero atomicAdd, zero shared idx/wts buffer), overlapped scan128 + 2-thread-per-expert
 // rank sort, parallel scatter, and 4-thread-per-expert FT_DEC=18 x BN_DEC=16 item emission.
 // Bit-identical outputs to the previous moe_build_dec_kernel.
+template <int K = pmoe::TOPK>
 __global__ void __launch_bounds__(512) moe_build_dec_kernel(const int* __restrict__ idx, const float* __restrict__ wts,
                                                             int R, int* __restrict__ a13, int* __restrict__ a2,
                                                             int* __restrict__ orow, float* __restrict__ gamma,
                                                             pmoe::Item* __restrict__ items, int* __restrict__ n_items) {
-  static_assert(pmoe::E == 128 && pmoe::TOPK == 8 && pmoe::BN_DEC == 16, "moe_build_dec assumptions");
-  __shared__ uint16_t wcnt[16][pmoe::E];
+  static_assert(pmoe::E == 128 && (K == 8 || K == 16) && pmoe::BN_DEC == 16, "moe_build_dec assumptions");
+  constexpr int MAX_R = 64 * K;
+  constexpr int MAX_W = (K == 16) ? 32 : 16;
+  constexpr int PASSES = MAX_W / 16;
+  constexpr int SHIFT = (K == 16) ? 4 : 3;
+  __shared__ uint16_t wcnt[MAX_W][pmoe::E];
   __shared__ int cnt[pmoe::E], eoff[pmoe::E + 1], order[pmoe::E], ioff[pmoe::E + 1], tiles[pmoe::E];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-  if (R > 512) __trap();
-  const int nw = (R + 31) >> 5;  // 0..16
+  if (R > MAX_R) __trap();
+  const int nw = (R + 31) >> 5;  // 0..16 (K=8) or 0..32 (K=16)
 
   uint32_t* wcnt32 = reinterpret_cast<uint32_t*>(wcnt);
   for (int i = tid; i < nw * (pmoe::E / 2); i += 512) wcnt32[i] = 0u;
   __syncthreads();
 
-  int e_reg = -1;
-  float w_reg = 0.f;
-  int rnk_reg = 0;
-  if (warp < nw) {
-    const bool ok = tid < R;
-    const int e = ok ? idx[tid] : -1;
-    if (ok) {
-      e_reg = e;
-      w_reg = wts[tid];
-    }
-    const unsigned active = __ballot_sync(0xffffffffu, ok);
-    if (ok) {
-      const unsigned m = __match_any_sync(active, e);
-      const unsigned lower = m & ((1u << lane) - 1u);
-      rnk_reg = __popc(lower);
-      if (lower == 0u) wcnt[warp][e] = static_cast<uint16_t>(__popc(m));
+  int e_reg[PASSES];
+  float w_reg[PASSES];
+  int rnk_reg[PASSES];
+#pragma unroll
+  for (int pass = 0; pass < PASSES; ++pass) {
+    e_reg[pass] = -1;
+    w_reg[pass] = 0.f;
+    rnk_reg[pass] = 0;
+    const int w = warp + pass * 16;
+    if (w < nw) {
+      const int r = (w << 5) + lane;
+      const bool ok = r < R;
+      const int e = ok ? idx[r] : -1;
+      if (ok) {
+        e_reg[pass] = e;
+        w_reg[pass] = wts[r];
+      }
+      const unsigned active = __ballot_sync(0xffffffffu, ok);
+      if (ok) {
+        const unsigned m = __match_any_sync(active, e);
+        const unsigned lower = m & ((1u << lane) - 1u);
+        rnk_reg[pass] = __popc(lower);
+        if (lower == 0u) wcnt[w][e] = static_cast<uint16_t>(__popc(m));
+      }
     }
   }
   __syncthreads();
@@ -213,12 +233,18 @@ __global__ void __launch_bounds__(512) moe_build_dec_kernel(const int* __restric
   __syncthreads();
 
   // Parallel scatter of all R rows in exact ascending order per expert
-  if (e_reg >= 0) {
-    const int p = eoff[e_reg] + static_cast<int>(wcnt[warp][e_reg]) + rnk_reg;
-    a13[p] = tid >> 3;
-    a2[p] = p;
-    orow[p] = tid;
-    gamma[p] = w_reg;
+#pragma unroll
+  for (int pass = 0; pass < PASSES; ++pass) {
+    const int e = e_reg[pass];
+    if (e >= 0) {
+      const int w = warp + pass * 16;
+      const int r = (w << 5) + lane;
+      const int p = eoff[e] + static_cast<int>(wcnt[w][e]) + rnk_reg[pass];
+      a13[p] = r >> SHIFT;
+      a2[p] = p;
+      orow[p] = r;
+      gamma[p] = w_reg[pass];
+    }
   }
   if (tid < pmoe::E) tiles[tid] = FT_DEC * ((cnt[order[tid]] + pmoe::BN_DEC - 1) >> 4);
   __syncthreads();

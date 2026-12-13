@@ -1099,7 +1099,9 @@ __global__ void __launch_bounds__(256, 1) moe_gemm3(Params p) {
 
 // ------------------------------------------------------------------------------------------------ combine
 // out[t, :] = bf16(0 + y[8t] + ... + y[8t + 7]) in slot order (config B _combine_kernel).
+template <int K = TOPK>
 __global__ void moe_combine(const __nv_bfloat16* __restrict__ y, __nv_bfloat16* __restrict__ out, int tokens) {
+  static_assert(K == 8 || K == 16, "moe_combine supports K in {8, 16}");
   int idx = blockIdx.x * blockDim.x + threadIdx.x;       // one thread per 8 columns of one token
   int per = H / 8;
   if (idx >= tokens * per) return;
@@ -1108,8 +1110,8 @@ __global__ void moe_combine(const __nv_bfloat16* __restrict__ y, __nv_bfloat16* 
 #pragma unroll
   for (int j = 0; j < 8; ++j) acc[j] = 0.f;
 #pragma unroll
-  for (int s = 0; s < TOPK; ++s) {
-    uint4 v = *reinterpret_cast<const uint4*>(y + ((size_t)t * TOPK + s) * H + c * 8);
+  for (int s = 0; s < K; ++s) {
+    uint4 v = *reinterpret_cast<const uint4*>(y + ((size_t)t * K + s) * H + c * 8);
     const __nv_bfloat16* hv = reinterpret_cast<const __nv_bfloat16*>(&v);
 #pragma unroll
     for (int j = 0; j < 8; ++j) acc[j] = __fadd_rn(acc[j], __bfloat162float(hv[j]));

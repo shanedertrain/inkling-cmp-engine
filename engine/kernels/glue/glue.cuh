@@ -507,7 +507,9 @@ __global__ void kv_write_fp8_kernel(const bf16* k, const bf16* v, uint8_t* kpool
 // logits[t, e] = (dot over k 0..1023) + (1024..2047) + (2048..2303) in fp32; keys = 1 / (1 + exp(-l)) + bias;
 // top-8 by key (stable, ties to the lower expert); lp = min(l, 0) - log1p(exp(-|l|)); w = exp(lp - (max +
 // log(sum8))) * 8 with sum8 = ((e0 + e2) + (e1 + e3)) + ((e4 + e6) + (e5 + e7)). Block = 128 threads (one expert).
+template <int K = TOPK>
 __global__ void router_kernel(const bf16* x, const bf16* wr, const float* bias, int* idx, float* wts) {
+  static_assert(K == 8 || K == 16, "router_kernel supports K in {8, 16}");
   __shared__ float xs[H];
   __shared__ float lg[NEXP], key[NEXP];
   const int t = blockIdx.x, e = threadIdx.x;
@@ -524,9 +526,9 @@ __global__ void router_kernel(const bf16* x, const bf16* wr, const float* bias, 
   key[e] = __fadd_rn(__fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-tot))), bias[e]);
   __syncthreads();
   if (e == 0) {
-    int sel[TOPK];
+    int sel[K];
     unsigned long long used0 = 0, used1 = 0;
-    for (int j = 0; j < TOPK; ++j) {
+    for (int j = 0; j < K; ++j) {
       int best = -1;
       float bk = 0.f;
       for (int x2 = 0; x2 < NEXP; ++x2) {
@@ -537,20 +539,26 @@ __global__ void router_kernel(const bf16* x, const bf16* wr, const float* bias, 
       sel[j] = best;
       if (best < 64) used0 |= 1ull << best; else used1 |= 1ull << (best - 64);
     }
-    float lp[TOPK], mx = -INFINITY;
-    for (int j = 0; j < TOPK; ++j) {
+    float lp[K], mx = -INFINITY;
+    for (int j = 0; j < K; ++j) {
       const float l = lg[sel[j]];
       lp[j] = __fadd_rn(fminf(l, 0.f), -log1pf(expf(-fabsf(l))));
       mx = fmaxf(mx, lp[j]);
     }
-    float ex[TOPK];
-    for (int j = 0; j < TOPK; ++j) ex[j] = expf(__fadd_rn(lp[j], -mx));
-    const float s8 = __fadd_rn(__fadd_rn(__fadd_rn(ex[0], ex[2]), __fadd_rn(ex[1], ex[3])),
-                               __fadd_rn(__fadd_rn(ex[4], ex[6]), __fadd_rn(ex[5], ex[7])));
-    const float base = __fadd_rn(mx, logf(s8));
-    for (int j = 0; j < TOPK; ++j) {
-      idx[t * TOPK + j] = sel[j];
-      wts[t * TOPK + j] = __fmul_rn(expf(__fadd_rn(lp[j], -base)), 8.0f);
+    float ex[K];
+    for (int j = 0; j < K; ++j) ex[j] = expf(__fadd_rn(lp[j], -mx));
+    const float s_lo = __fadd_rn(__fadd_rn(__fadd_rn(ex[0], ex[2]), __fadd_rn(ex[1], ex[3])),
+                                 __fadd_rn(__fadd_rn(ex[4], ex[6]), __fadd_rn(ex[5], ex[7])));
+    float sk = s_lo;
+    if constexpr (K == 16) {
+      const float s_hi = __fadd_rn(__fadd_rn(__fadd_rn(ex[8], ex[10]), __fadd_rn(ex[9], ex[11])),
+                                   __fadd_rn(__fadd_rn(ex[12], ex[14]), __fadd_rn(ex[13], ex[15])));
+      sk = __fadd_rn(s_lo, s_hi);
+    }
+    const float base = __fadd_rn(mx, logf(sk));
+    for (int j = 0; j < K; ++j) {
+      idx[(size_t)t * K + j] = sel[j];
+      wts[(size_t)t * K + j] = __fmul_rn(expf(__fadd_rn(lp[j], -base)), 8.0f);
     }
   }
 }
@@ -602,7 +610,9 @@ __global__ void attn_conv_partial_kernel(const bf16* x, const float* w, const bf
 // router v3 selection: logits = (g0 + g1) + g2 of three fp32 GEMM outputs (K groups 0-1023, 1024-2047, 2048-2303,
 // config B's group order); one warp per row: lane l holds experts l, l + 32, l + 64, l + 96; 8 rounds of a warp argmax
 // on (key desc, expert asc) = the stable descending sort's first 8; weights as router_kernel.
+template <int K = TOPK>
 __global__ void route_select_kernel(const float* g, int T, const float* bias, int* idx, float* wts) {
+  static_assert(K == 8 || K == 16, "route_select_kernel supports K in {8, 16}");
   const int t = blockIdx.x, lane = threadIdx.x;
   float lgv[4], key[4];
 #pragma unroll
@@ -614,9 +624,9 @@ __global__ void route_select_kernel(const float* g, int T, const float* bias, in
     key[i] = __fadd_rn(__fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-l))), bias[e]);
   }
   unsigned used = 0;
-  int sel[TOPK];
-  float sl[TOPK];
-  for (int j = 0; j < TOPK; ++j) {
+  int sel[K];
+  float sl[K];
+  for (int j = 0; j < K; ++j) {
     float bk = -INFINITY;
     int be = 1 << 30;
     float bl = 0.f;
@@ -635,19 +645,25 @@ __global__ void route_select_kernel(const float* g, int T, const float* bias, in
     if ((be & 31) == lane) used |= 1u << (be >> 5);
   }
   if (lane == 0) {
-    float lp[TOPK], mx = -INFINITY;
-    for (int j = 0; j < TOPK; ++j) {
+    float lp[K], mx = -INFINITY;
+    for (int j = 0; j < K; ++j) {
       lp[j] = __fadd_rn(fminf(sl[j], 0.f), -log1pf(expf(-fabsf(sl[j]))));
       mx = fmaxf(mx, lp[j]);
     }
-    float ex[TOPK];
-    for (int j = 0; j < TOPK; ++j) ex[j] = expf(__fadd_rn(lp[j], -mx));
-    const float s8 = __fadd_rn(__fadd_rn(__fadd_rn(ex[0], ex[2]), __fadd_rn(ex[1], ex[3])),
-                               __fadd_rn(__fadd_rn(ex[4], ex[6]), __fadd_rn(ex[5], ex[7])));
-    const float base = __fadd_rn(mx, logf(s8));
-    for (int j = 0; j < TOPK; ++j) {
-      idx[t * TOPK + j] = sel[j];
-      wts[t * TOPK + j] = __fmul_rn(expf(__fadd_rn(lp[j], -base)), 8.0f);
+    float ex[K];
+    for (int j = 0; j < K; ++j) ex[j] = expf(__fadd_rn(lp[j], -mx));
+    const float s_lo = __fadd_rn(__fadd_rn(__fadd_rn(ex[0], ex[2]), __fadd_rn(ex[1], ex[3])),
+                                 __fadd_rn(__fadd_rn(ex[4], ex[6]), __fadd_rn(ex[5], ex[7])));
+    float sk = s_lo;
+    if constexpr (K == 16) {
+      const float s_hi = __fadd_rn(__fadd_rn(__fadd_rn(ex[8], ex[10]), __fadd_rn(ex[9], ex[11])),
+                                   __fadd_rn(__fadd_rn(ex[12], ex[14]), __fadd_rn(ex[13], ex[15])));
+      sk = __fadd_rn(s_lo, s_hi);
+    }
+    const float base = __fadd_rn(mx, logf(sk));
+    for (int j = 0; j < K; ++j) {
+      idx[(size_t)t * K + j] = sel[j];
+      wts[(size_t)t * K + j] = __fmul_rn(expf(__fadd_rn(lp[j], -base)), 8.0f);
     }
   }
 }

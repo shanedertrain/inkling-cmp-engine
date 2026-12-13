@@ -120,6 +120,7 @@ fn main() -> Result<()> {
         max_chunk: a.max_chunk,
         logit_rows_max: a.logit_rows,
         kv_fp8: false,
+        moe_topk: ink_model::dims::TOPK,
         tph: None,
         nsa: None,
     };

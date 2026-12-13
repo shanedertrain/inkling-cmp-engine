@@ -10,7 +10,7 @@ use ink_cuda::{Bf16, Capture, Context, DevBuf, Event, GemmElem, GemmShape, LtGem
 use ink_kernels::{da, nsa, pfa, pmoe, tph};
 use ink_model::dims::{
     BLOCK, DREL, GATE_RANK, H, HD, INTER, KD, KVH, LOOP_END, LOOP_START, NH, NLAYERS, NVISITS, PASSES, QD, REL_EXT,
-    TOPK, VOCAB_PAD, Visit,
+    VOCAB_PAD, Visit,
 };
 use ink_model::nsa_kv::NsaKvSpec;
 use ink_model::plan::{FULL_VISITS, FUSED_ROWS, PAGE_ELEMS, RING_VISITS};
@@ -1403,11 +1403,12 @@ impl Fwd<'_> {
     fn moe(&mut self, v: usize, l: &LayerW, mx: &DevBuf<Bf16>, combine_here: bool) -> Res<()> {
         let t = self.t();
         let a = self.a;
+        let topk = self.mem.moe_topk;
         let ridx = a.ridx.clone();
         let rw = a.rw.clone();
         if self.reference {
             self.dev
-                .router_ref(t, &a.xm, &l.router, &l.router_bias, &ridx, &rw)
+                .router_ref(t, topk, &a.xm, &l.router, &l.router_bias, &ridx, &rw)
                 .rt()?;
         } else {
             let cnt_router = a.m_items2.cast::<i32>().rt()?;
@@ -1420,13 +1421,14 @@ impl Fwd<'_> {
                         self.dev
                             .router_decode(
                                 chunk,
+                                topk,
                                 &at(&a.xm, r0 * H)?,
                                 &l.router,
                                 &l.router_bias,
                                 &a.rlog,
                                 &cnt_router,
-                                &at(&ridx, r0 * TOPK)?,
-                                &at(&rw, r0 * TOPK)?,
+                                &at(&ridx, r0 * topk)?,
+                                &at(&rw, r0 * topk)?,
                             )
                             .rt()?;
                         off += chunk;
@@ -1452,17 +1454,18 @@ impl Fwd<'_> {
                     self.dev
                         .route_select(
                             grp.n,
+                            topk,
                             &a.rlog,
                             &l.router_bias,
-                            &at(&ridx, grp.r0 * TOPK)?,
-                            &at(&rw, grp.r0 * TOPK)?,
+                            &at(&ridx, grp.r0 * topk)?,
+                            &at(&rw, grp.r0 * topk)?,
                         )
                         .rt()?;
                 }
             }
         }
-        self.tap(Some(v), "ridx", &ridx, TapType::I32, &[t, TOPK])?;
-        self.tap(Some(v), "rw", &rw, TapType::F32, &[t, TOPK])?;
+        self.tap(Some(v), "ridx", &ridx, TapType::I32, &[t, topk])?;
+        self.tap(Some(v), "rw", &rw, TapType::F32, &[t, topk])?;
         self.mark("experts")?;
         // prefill_moe is batch-invariant per row: one pass over every row of the call
         let items13 = a.m_items13.cast::<pmoe::Item>().rt()?;
@@ -1470,6 +1473,7 @@ impl Fwd<'_> {
         self.dev
             .moe_build(
                 t,
+                topk,
                 &MoeBuild {
                     idx: &ridx,
                     wts: &rw,
@@ -1508,10 +1512,12 @@ impl Fwd<'_> {
         p2.NWT = (H / 64) as i32;
         p2.out = a.my.ptr();
         self.fmark("moe_gemm")?;
-        self.dev.moe_gemm(l.fmt == ExpertFmt::Nvfp4, t * TOPK, &p13, &p2).rt()?;
+        self.dev
+            .moe_gemm(l.fmt == ExpertFmt::Nvfp4, t * topk, topk, &p13, &p2)
+            .rt()?;
         if combine_here {
             self.fmark("moe_combine")?;
-            self.dev.moe_combine(t, &a.my, mx).rt()?;
+            self.dev.moe_combine(t, topk, &a.my, mx).rt()?;
         }
         Ok(())
     }
@@ -2108,7 +2114,18 @@ impl Fwd<'_> {
         let cst_mlp = at(&cst, 4352)?;
         if fuse_combine_conv {
             self.dev
-                .moe_combine_conv(t, &a.my, &l.mlp_conv, &cst_mlp, rws, &a.len, &a.partial, &mx, hout_b)
+                .moe_combine_conv(
+                    t,
+                    self.mem.moe_topk,
+                    &a.my,
+                    &l.mlp_conv,
+                    &cst_mlp,
+                    rws,
+                    &a.len,
+                    &a.partial,
+                    &mx,
+                    hout_b,
+                )
                 .rt()?;
         } else if rows_glue {
             let mode = ConvRows::Mlp { out: hout_b };

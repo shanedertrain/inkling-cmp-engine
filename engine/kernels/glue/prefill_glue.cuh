@@ -1093,11 +1093,12 @@ __global__ void __launch_bounds__(128) rel_logits_decode_kernel(const bf16* __re
 // Grid (8, 9, 1) = 72 CTAs: bx = 16 experts, by = 9 K-slices of 256 cols (0..3 -> kg0, 4..7 -> kg1, 8 -> kg2).
 // Block 256 = 8 warps (2 N-warps x 4 K-warps). Last CTA (atomicAdd(cnt, 1) == 71) runs 8-warp route_select with __ldcg.
 constexpr int kRtLd = 136;   // 128 bf16 + 8 bf16 pad (272 B) for conflict-free 32-bit fragment loads
-template <int MT>
+template <int MT, int K = glue::TOPK>
 __global__ void __launch_bounds__(256) router_decode_kernel(const bf16* __restrict__ x, const bf16* __restrict__ wr,
                                                             const float* __restrict__ bias, float* __restrict__ rlog,
                                                             int* __restrict__ cnt, int M, int* __restrict__ idx,
                                                             float* __restrict__ wts) {
+  static_assert(K == 8 || K == 16, "router_decode_kernel supports K in {8, 16}");
   union {
     struct {
       __align__(16) bf16 sx[MT * 16 * kRtLd];
@@ -1201,10 +1202,10 @@ __global__ void __launch_bounds__(256) router_decode_kernel(const bf16* __restri
       key[i] = __fadd_rn(__fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-l))), bv[i]);
     }
     unsigned used = 0;
-    int sel[glue::TOPK];
-    float sl[glue::TOPK];
+    int sel[K];
+    float sl[K];
 #pragma unroll
-    for (int j = 0; j < glue::TOPK; ++j) {
+    for (int j = 0; j < K; ++j) {
       float bk = -INFINITY;
       int be = 1 << 30;
       float bl = 0.f;
@@ -1224,19 +1225,24 @@ __global__ void __launch_bounds__(256) router_decode_kernel(const bf16* __restri
       sl[j] = bl;
       if ((be & 31) == lane) used |= 1u << (be >> 5);
     }
-    if (lane < 8) {
+    if (lane < K) {
+      constexpr unsigned MASK = (K == 16) ? 0xffffu : 0xffu;
       const float my_l = sl[lane];
       const float my_lp = __fadd_rn(fminf(my_l, 0.f), -log1pf(expf(-fabsf(my_l))));
       float mx = my_lp;
 #pragma unroll
-      for (int o = 4; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffu, mx, o));
+      for (int o = K / 2; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(MASK, mx, o));
       const float my_ex = expf(__fadd_rn(my_lp, -mx));
-      const float e_pair = __fadd_rn(my_ex, __shfl_xor_sync(0xffu, my_ex, 2));
-      const float e_quad = __fadd_rn(e_pair, __shfl_xor_sync(0xffu, e_pair, 1));
-      const float s8 = __fadd_rn(e_quad, __shfl_xor_sync(0xffu, e_quad, 4));
-      const float base = __fadd_rn(mx, logf(s8));
-      idx[m * glue::TOPK + lane] = sel[lane];
-      wts[m * glue::TOPK + lane] = __fmul_rn(expf(__fadd_rn(my_lp, -base)), 8.0f);
+      const float e_pair = __fadd_rn(my_ex, __shfl_xor_sync(MASK, my_ex, 2));
+      const float e_quad = __fadd_rn(e_pair, __shfl_xor_sync(MASK, e_pair, 1));
+      const float e_oct = __fadd_rn(e_quad, __shfl_xor_sync(MASK, e_quad, 4));
+      float sk = e_oct;
+      if constexpr (K == 16) {
+        sk = __fadd_rn(e_oct, __shfl_xor_sync(MASK, e_oct, 8));
+      }
+      const float base = __fadd_rn(mx, logf(sk));
+      idx[(size_t)m * K + lane] = sel[lane];
+      wts[(size_t)m * K + lane] = __fmul_rn(expf(__fadd_rn(my_lp, -base)), 8.0f);
     }
   }
 }
@@ -1310,9 +1316,11 @@ __global__ void __launch_bounds__(256) router_gemm_dec_kernel(const bf16* __rest
   }
 }
 
+template <int K = glue::TOPK>
 __global__ void __launch_bounds__(32) route_select9_kernel(const float* __restrict__ rlog, int M,
                                                            const float* __restrict__ bias, int* __restrict__ idx,
                                                            float* __restrict__ wts) {
+  static_assert(K == 8 || K == 16, "route_select9_kernel supports K in {8, 16}");
   const int m = blockIdx.x, lane = threadIdx.x;
   const size_t rstride = (size_t)M * glue::NEXP;
   float lgv[4], key[4];
@@ -1336,10 +1344,10 @@ __global__ void __launch_bounds__(32) route_select9_kernel(const float* __restri
     key[i] = __fadd_rn(__fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-l))), bias[e]);
   }
   unsigned used = 0;
-  int sel[glue::TOPK];
-  float sl[glue::TOPK];
+  int sel[K];
+  float sl[K];
 #pragma unroll
-  for (int j = 0; j < glue::TOPK; ++j) {
+  for (int j = 0; j < K; ++j) {
     float bk = -INFINITY;
     int be = 1 << 30;
     float bl = 0.f;
@@ -1359,19 +1367,24 @@ __global__ void __launch_bounds__(32) route_select9_kernel(const float* __restri
     sl[j] = bl;
     if ((be & 31) == lane) used |= 1u << (be >> 5);
   }
-  if (lane < 8) {
+  if (lane < K) {
+    constexpr unsigned MASK = (K == 16) ? 0xffffu : 0xffu;
     const float my_l = sl[lane];
     const float my_lp = __fadd_rn(fminf(my_l, 0.f), -log1pf(expf(-fabsf(my_l))));
     float mx = my_lp;
 #pragma unroll
-    for (int o = 4; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffu, mx, o));
+    for (int o = K / 2; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(MASK, mx, o));
     const float my_ex = expf(__fadd_rn(my_lp, -mx));
-    const float e_pair = __fadd_rn(my_ex, __shfl_xor_sync(0xffu, my_ex, 2));
-    const float e_quad = __fadd_rn(e_pair, __shfl_xor_sync(0xffu, e_pair, 1));
-    const float s8 = __fadd_rn(e_quad, __shfl_xor_sync(0xffu, e_quad, 4));
-    const float base = __fadd_rn(mx, logf(s8));
-    idx[m * glue::TOPK + lane] = sel[lane];
-    wts[m * glue::TOPK + lane] = __fmul_rn(expf(__fadd_rn(my_lp, -base)), 8.0f);
+    const float e_pair = __fadd_rn(my_ex, __shfl_xor_sync(MASK, my_ex, 2));
+    const float e_quad = __fadd_rn(e_pair, __shfl_xor_sync(MASK, e_pair, 1));
+    const float e_oct = __fadd_rn(e_quad, __shfl_xor_sync(MASK, e_quad, 4));
+    float sk = e_oct;
+    if constexpr (K == 16) {
+      sk = __fadd_rn(e_oct, __shfl_xor_sync(MASK, e_oct, 8));
+    }
+    const float base = __fadd_rn(mx, logf(sk));
+    idx[(size_t)m * K + lane] = sel[lane];
+    wts[(size_t)m * K + lane] = __fmul_rn(expf(__fadd_rn(my_lp, -base)), 8.0f);
   }
 }
 
@@ -3217,10 +3230,13 @@ __global__ void __launch_bounds__(512) moe_plan_fast_kernel(const int* __restric
   }
 }
 
+template <int K = pmoe::TOPK>
 __global__ void __launch_bounds__(256) moe_scatter_fast_kernel(const int* __restrict__ idx, const float* __restrict__ wts,
                                                                int R, const int* __restrict__ baseb,
                                                                int* __restrict__ a13, int* __restrict__ a2,
                                                                int* __restrict__ orow, float* __restrict__ gamma) {
+  static_assert(K == 8 || K == 16, "moe_scatter_fast_kernel supports K in {8, 16}");
+  constexpr int SHIFT = (K == 16) ? 4 : 3;
   __shared__ uint16_t wcnt[16][pmoe::E];
   __shared__ int sbase[pmoe::E];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -3269,7 +3285,7 @@ __global__ void __launch_bounds__(256) moe_scatter_fast_kernel(const int* __rest
       const int w = warp + pass * 8;
       const int r = r0 + (w << 5) + lane;
       const int p = sbase[e] + static_cast<int>(wcnt[w][e]) + rnk_reg[pass];
-      a13[p] = r >> 3;
+      a13[p] = r >> SHIFT;
       a2[p] = p;
       orow[p] = r;
       gamma[p] = w_reg[pass];
@@ -3277,11 +3293,13 @@ __global__ void __launch_bounds__(256) moe_scatter_fast_kernel(const int* __rest
   }
 }
 
-// 3A-5b: 4-warp-per-CTA route_select with parallel 8-lane softmax (bit-identical to glue::route_select_kernel).
+// 3A-5b: 4-warp-per-CTA route_select with parallel K-lane softmax (bit-identical to glue::route_select_kernel<K>).
 // Grid (ceil(T / 4), 1, 1), block 128.
+template <int K = glue::TOPK>
 __global__ void __launch_bounds__(128) route_select_rows_kernel(const float* __restrict__ g, int T,
                                                                 const float* __restrict__ bias,
                                                                 int* __restrict__ idx, float* __restrict__ wts) {
+  static_assert(K == 8 || K == 16, "route_select_rows_kernel supports K in {8, 16}");
   const int t = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (t >= T) return;
   float lgv[4], key[4];
@@ -3294,10 +3312,10 @@ __global__ void __launch_bounds__(128) route_select_rows_kernel(const float* __r
     key[i] = __fadd_rn(__fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-l))), bias[e]);
   }
   unsigned used = 0;
-  int sel[glue::TOPK];
-  float sl[glue::TOPK];
+  int sel[K];
+  float sl[K];
 #pragma unroll
-  for (int j = 0; j < glue::TOPK; ++j) {
+  for (int j = 0; j < K; ++j) {
     float bk = -INFINITY;
     int be = 1 << 30;
     float bl = 0.f;
@@ -3317,31 +3335,37 @@ __global__ void __launch_bounds__(128) route_select_rows_kernel(const float* __r
     sl[j] = bl;
     if ((be & 31) == lane) used |= 1u << (be >> 5);
   }
-  if (lane < 8) {
+  if (lane < K) {
+    constexpr unsigned MASK = (K == 16) ? 0xffffu : 0xffu;
     const float my_l = sl[lane];
     const float my_lp = __fadd_rn(fminf(my_l, 0.f), -log1pf(expf(-fabsf(my_l))));
     float mx = my_lp;
 #pragma unroll
-    for (int o = 4; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffu, mx, o));
+    for (int o = K / 2; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(MASK, mx, o));
     const float my_ex = expf(__fadd_rn(my_lp, -mx));
-    const float e_pair = __fadd_rn(my_ex, __shfl_xor_sync(0xffu, my_ex, 2));
-    const float e_quad = __fadd_rn(e_pair, __shfl_xor_sync(0xffu, e_pair, 1));
-    const float s8 = __fadd_rn(e_quad, __shfl_xor_sync(0xffu, e_quad, 4));
-    const float base = __fadd_rn(mx, logf(s8));
-    idx[t * glue::TOPK + lane] = sel[lane];
-    wts[t * glue::TOPK + lane] = __fmul_rn(expf(__fadd_rn(my_lp, -base)), 8.0f);
+    const float e_pair = __fadd_rn(my_ex, __shfl_xor_sync(MASK, my_ex, 2));
+    const float e_quad = __fadd_rn(e_pair, __shfl_xor_sync(MASK, e_pair, 1));
+    const float e_oct = __fadd_rn(e_quad, __shfl_xor_sync(MASK, e_quad, 4));
+    float sk = e_oct;
+    if constexpr (K == 16) {
+      sk = __fadd_rn(e_oct, __shfl_xor_sync(MASK, e_oct, 8));
+    }
+    const float base = __fadd_rn(mx, logf(sk));
+    idx[(size_t)t * K + lane] = sel[lane];
+    wts[(size_t)t * K + lane] = __fmul_rn(expf(__fadd_rn(my_lp, -base)), 8.0f);
   }
 }
 
 // 3A-6: Fused moe_combine + MLP short conv + residual (glue_end) for prefill (T > 64).
 // 4 channels/thread (uint2), kCombineConvRows = 32, grid (6, ceil(T / 32), 1), block 96 -> 384 CTAs, preloaded wv[4][4]
-// and fp32 prev[3][4] (avoids per-row bf16 pack/unpack). Bit-identical to moe_combine + conv_rows<1>.
+// and fp32 prev[3][4] (avoids per-row bf16 pack/unpack). Bit-identical to moe_combine<K> + conv_rows<1>.
 constexpr int kCombineConvRows = 32;
+template <int K>
 __device__ __forceinline__ void combine_row4(const bf16* __restrict__ y, int t, int c0, float (&out)[4]) {
   float acc[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-  for (int s = 0; s < pmoe::TOPK; ++s) {
-    const uint2 v = *reinterpret_cast<const uint2*>(y + ((size_t)t * pmoe::TOPK + s) * H + c0);
+  for (int s = 0; s < K; ++s) {
+    const uint2 v = *reinterpret_cast<const uint2*>(y + ((size_t)t * K + s) * H + c0);
     const __nv_bfloat162* hv = reinterpret_cast<const __nv_bfloat162*>(&v);
     const float2 a = __bfloat1622float2(hv[0]), b = __bfloat1622float2(hv[1]);
     acc[0] = __fadd_rn(acc[0], a.x);
@@ -3353,10 +3377,12 @@ __device__ __forceinline__ void combine_row4(const bf16* __restrict__ y, int t, 
   for (int e = 0; e < 4; ++e) out[e] = glue::rr16(acc[e]);
 }
 
+template <int K = pmoe::TOPK>
 __global__ void __launch_bounds__(kConvThreads) moe_combine_conv_kernel(
     const bf16* __restrict__ my, const float* __restrict__ w, const bf16* __restrict__ state,
     long long st_slot_stride, glue::Rows R, const int* __restrict__ seg_len, int T,
     const float* __restrict__ partial32, bf16* __restrict__ mx, bf16* __restrict__ out) {
+  static_assert(K == 8 || K == 16, "moe_combine_conv_kernel supports K in {8, 16}");
   const int c0 = 4 * (blockIdx.x * kConvThreads + threadIdx.x);
   const int t0 = blockIdx.y * kCombineConvRows, t1 = min(T, t0 + kCombineConvRows);
   float wv[4][4];
@@ -3369,7 +3395,7 @@ __global__ void __launch_bounds__(kConvThreads) moe_combine_conv_kernel(
 #pragma unroll
   for (int j = 0; j < 3; ++j) {
     const int r = t0 - 3 + j;
-    if (r >= 0) combine_row4(my, r, c0, prev[j]);
+    if (r >= 0) combine_row4<K>(my, r, c0, prev[j]);
     else {
 #pragma unroll
       for (int e = 0; e < 4; ++e) prev[j][e] = 0.f;
@@ -3378,7 +3404,7 @@ __global__ void __launch_bounds__(kConvThreads) moe_combine_conv_kernel(
   constexpr float kInv5 = (float)(1.0 / 2.23606797749979);
   for (int t = t0; t < t1; ++t) {
     float cur[4];
-    combine_row4(my, t, c0, cur);
+    combine_row4<K>(my, t, c0, cur);
     const int s = R.seg[t], i = t - R.row0[s], slen = seg_len[s];
     const size_t o = (size_t)t * H + c0;
     if (slen <= 16 || i + 3 >= slen) st4(mx + o, cur);
