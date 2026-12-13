@@ -22,7 +22,7 @@ mod trace;
 #[cfg(test)]
 mod abi;
 
-pub use arena::{ALIGN, Arena, ArenaPlan, DevBuf, DevPtr, Region};
+pub use arena::{ALIGN, Arena, ArenaPlan, DevBuf, DevPtr, PinnedHostBuf, Region};
 pub use check::{CUBLASLT_MAJOR, MIN_DRIVER_VERSION, StartupReport, startup_checks};
 pub use context::{Context, DeviceInfo, Event, Stream, format_uuid};
 pub use error::{CudaError, Result};

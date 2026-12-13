@@ -211,6 +211,25 @@ struct Cli {
     /// `INK_TARGET_PHOTON_PROFILE`).
     #[arg(long, value_enum)]
     target_photon_profile: Option<TargetPhotonProfileArg>,
+    /// Engine back end: enable 3-branch NSA Paged-KV compression (Quest FP8 min/max HBM index + zero-copy PCIe
+    /// exact BF16 gather + coarse fallback; also via `INK_NSA_PAGED_KV=1`).
+    #[arg(long)]
+    nsa_paged_kv: bool,
+    /// Engine back end: NSA Paged-KV chunk size (`8` or `16`; default `8` for 8x lossless compression, `16` for 16x).
+    #[arg(long, default_value_t = 8)]
+    nsa_chunk: u32,
+    /// Engine back end: NSA Paged-KV anchor far top-K chunks per KV head (`1..=128`; default `120`).
+    #[arg(long, default_value_t = 120)]
+    nsa_topk: u32,
+    /// Engine back end: NSA Paged-KV pinned host backing RAM ceiling, GiB (default `128`).
+    #[arg(long, default_value_t = 128)]
+    nsa_host_gib: u32,
+    /// Engine back end: NSA Paged-KV persistent GPU HBM hot-chunk cache budget, MiB (default `512`).
+    #[arg(long, default_value_t = 512)]
+    nsa_hbm_cache_mib: u32,
+    /// Engine back end: disable NSA Paged-KV coarse FP8 fallback branch for unselected chunks (ablation).
+    #[arg(long)]
+    nsa_no_coarse_fallback: bool,
     /// Engine back end: device memory the captured CUDA graphs may hold, MiB; the engine refuses to
     /// start when the KV pages and the drafter leave less than this (plus a fixed headroom) free.
     #[arg(long, default_value_t = ink_rt_api::DEFAULT_GRAPH_MEM >> 20)]
@@ -559,6 +578,22 @@ fn engine_backend(cli: &Cli) -> Result<(EngineBackend, Source)> {
     let max_chunk = cli.prefill_chunk.unwrap_or(DEFAULT_ENGINE_PREFILL_CHUNK);
     let verify_cap = (cli.slots * 16).max(128);
     let target_photon = resolve_target_photon(cli)?;
+    let nsa_on =
+        cli.nsa_paged_kv || std::env::var("INK_NSA_PAGED_KV").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let nsa_kv = if nsa_on {
+        if target_photon.is_some() {
+            anyhow::bail!("--nsa-paged-kv cannot be combined with --target-photon");
+        }
+        Some(ink_rt_api::NsaKvConfig {
+            chunk_size: cli.nsa_chunk,
+            topk: cli.nsa_topk,
+            host_gib: cli.nsa_host_gib,
+            hbm_cache_mib: cli.nsa_hbm_cache_mib,
+            coarse_fallback: !cli.nsa_no_coarse_fallback,
+        })
+    } else {
+        None
+    };
     let config = EngineConfig {
         model_dir: cli.model_dir.clone(),
         gemm_algos,
@@ -572,6 +607,7 @@ fn engine_backend(cli: &Cli) -> Result<(EngineBackend, Source)> {
         kv_fp8: cli.kv_fp8,
         max_session_tokens,
         target_photon,
+        nsa_kv,
         ..default_cfg
     };
     let call_rows = CallRows::parse(&cli.verify_call_rows).map_err(|e| anyhow::anyhow!("{e}"))?;

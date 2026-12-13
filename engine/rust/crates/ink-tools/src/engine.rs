@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use clap::Args;
 use ink_record::{Component, ComponentName, Context, DirtyPolicy, Engine, Gpu, Identity, RecordWriter, Source};
-use ink_rt_api::{EngineConfig, Glue, Graphs, Runtime, TargetPhotonConfig, TargetPhotonProfile};
+use ink_rt_api::{EngineConfig, Glue, Graphs, NsaKvConfig, Runtime, TargetPhotonConfig, TargetPhotonProfile};
 use serde_json::Value;
 
 /// Rows per prefill segment (`EngineConfig::max_chunk`).
@@ -48,6 +48,24 @@ pub struct EngineArgs {
     /// Target-PHOTON visit profile (`lossless`, `balanced`, `all8`, `file`).
     #[arg(long, default_value = "lossless")]
     pub target_photon_profile: String,
+    /// Opt-in 3-branch NSA Paged-KV compression (Quest FP8 min/max HBM index + zero-copy PCIe BF16 gather).
+    #[arg(long)]
+    pub nsa_paged_kv: bool,
+    /// NSA Paged-KV chunk size (`8` or `16`; default `8`).
+    #[arg(long, default_value_t = 8)]
+    pub nsa_chunk: u32,
+    /// NSA Paged-KV anchor far top-K chunks per KV head (`1..=128`; default `120`).
+    #[arg(long, default_value_t = 120)]
+    pub nsa_topk: u32,
+    /// NSA Paged-KV pinned host backing RAM ceiling, GiB.
+    #[arg(long, default_value_t = 128)]
+    pub nsa_host_gib: u32,
+    /// NSA Paged-KV persistent GPU HBM hot-chunk cache budget, MiB.
+    #[arg(long, default_value_t = 512)]
+    pub nsa_hbm_cache_mib: u32,
+    /// NSA Paged-KV: disable coarse FP8 fallback branch for unselected chunks (ablation).
+    #[arg(long)]
+    pub nsa_no_coarse_fallback: bool,
 }
 
 impl EngineArgs {
@@ -121,6 +139,20 @@ impl EngineArgs {
             }
             None => None,
         };
+        let nsa_kv = if self.nsa_paged_kv {
+            if target_photon.is_some() {
+                bail!("--nsa-paged-kv cannot be combined with --target-photon");
+            }
+            Some(NsaKvConfig {
+                chunk_size: self.nsa_chunk,
+                topk: self.nsa_topk,
+                host_gib: self.nsa_host_gib,
+                hbm_cache_mib: self.nsa_hbm_cache_mib,
+                coarse_fallback: !self.nsa_no_coarse_fallback,
+            })
+        } else {
+            None
+        };
         let config = EngineConfig {
             model_dir: self.model.clone(),
             gemm_algos: self.gemm_algos.clone(),
@@ -135,6 +167,7 @@ impl EngineArgs {
             kv_fp8: self.kv_fp8,
             max_session_tokens,
             target_photon,
+            nsa_kv,
             ..EngineConfig::default()
         };
         let mut rt = open_runtime(config)?;

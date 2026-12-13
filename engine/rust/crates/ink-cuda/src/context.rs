@@ -17,7 +17,7 @@ use bytemuck::Pod;
 use cudarc::driver::sys::{CUdevice_attribute, CUevent_flags};
 use cudarc::driver::{CudaContext, CudaEvent, CudaStream, result};
 
-use crate::arena::DevBuf;
+use crate::arena::{DevBuf, PinnedHostBuf};
 use crate::check::{StartupReport, startup_checks};
 use crate::error::{CudaError, Result, driver};
 use crate::graph::CaptureState;
@@ -134,6 +134,27 @@ impl Context {
             inner,
             _not_send: PhantomData,
         })
+    }
+
+    /// Returns the Linux sysfs NUMA node of this GPU's PCIe root complex, if available.
+    #[must_use]
+    pub fn pci_numa_node(&self) -> Option<u32> {
+        let dom = self
+            .inner
+            .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID)
+            .ok()?;
+        let bus = self
+            .inner
+            .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_PCI_BUS_ID)
+            .ok()?;
+        let dev = self
+            .inner
+            .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID)
+            .ok()?;
+        let path = format!("/sys/bus/pci/devices/{dom:04x}:{bus:02x}:{dev:02x}.0/numa_node");
+        let txt = std::fs::read_to_string(path).ok()?;
+        let node: i32 = txt.trim().parse().ok()?;
+        u32::try_from(node).ok()
     }
 
     pub(crate) fn raw(&self) -> &Arc<CudaContext> {
@@ -262,11 +283,25 @@ impl Stream {
     ///
     /// The driver error of `cuMemsetD8Async`.
     pub fn memset_zero<T: Pod>(&self, dst: &DevBuf<T>) -> Result<()> {
+        self.memset_byte(dst, 0)
+    }
+
+    /// Sets every byte of `dst` to `value`. Allowed in a capture (a memset node).
+    ///
+    /// # Errors
+    ///
+    /// The driver error of `cuMemsetD8Async`.
+    pub fn memset_byte<T: Pod>(&self, dst: &DevBuf<T>, value: u8) -> Result<()> {
         // SAFETY: dst is a live arena range of dst.bytes() bytes; the memset is ordered on this stream.
-        unsafe { result::memset_d8_async(dst.addr(), 0, dst.bytes(), self.inner.cu_stream()) }
+        unsafe { result::memset_d8_async(dst.addr(), value, dst.bytes(), self.inner.cu_stream()) }
             .map_err(driver("cuMemsetD8Async"))?;
         self.keep(dst.keep_alive());
         Ok(())
+    }
+
+    /// Retains a [`PinnedHostBuf`] for the lifetime of any active CUDA graph capture on this stream.
+    pub fn keep_pinned(&self, buf: &PinnedHostBuf) {
+        self.keep(buf.keep_alive());
     }
 
     /// Sets `dst[first + i * stride]` to `value` for `i` in `0..count`: one column of a row-major matrix with rows of

@@ -6,13 +6,14 @@
 //! `for_groups`).
 
 use bytemuck::{Pod, Zeroable};
-use ink_cuda::{Bf16, Capture, Context, DevBuf, Event, GemmElem, GemmShape, LtGemm, PlanClass, Stream};
-use ink_kernels::{da, pfa, pmoe, tph};
+use ink_cuda::{Bf16, Capture, Context, DevBuf, Event, GemmElem, GemmShape, LtGemm, PinnedHostBuf, PlanClass, Stream};
+use ink_kernels::{da, nsa, pfa, pmoe, tph};
 use ink_model::dims::{
     BLOCK, DREL, GATE_RANK, H, HD, INTER, KD, KVH, LOOP_END, LOOP_START, NH, NLAYERS, NVISITS, PASSES, QD, REL_EXT,
     TOPK, VOCAB_PAD, Visit,
 };
-use ink_model::plan::{FUSED_ROWS, PAGE_ELEMS, RING_VISITS};
+use ink_model::nsa_kv::NsaKvSpec;
+use ink_model::plan::{FULL_VISITS, FUSED_ROWS, PAGE_ELEMS, RING_VISITS};
 use ink_model::target_photon::TargetPhotonSpec;
 use ink_model::{Activations, ExpertFmt, GateTailW, LayerW, MemConfig, Weights};
 use ink_rt_api::{RuntimeError, TapFn, TapType};
@@ -41,6 +42,8 @@ pub(super) struct Fwd<'e> {
     pub full_slot_index: &'e [Option<usize>],
     pub tph_comp_index: &'e [Option<usize>],
     pub tph: Option<TargetPhotonSpec>,
+    pub nsa: Option<NsaKvSpec>,
+    pub nsa_host: Option<&'e PinnedHostBuf>,
     pub ring_index: &'e [Option<usize>],
     pub sm_count: usize,
     pub da_ring_slots: &'e [usize; 17],
@@ -505,6 +508,18 @@ impl Fwd<'_> {
                     at(&tb.loc_vring, ci * visit_bytes)?,
                 ));
             }
+            if self.nsa.is_some() {
+                let g_idx = self.full_index[v].ok_or_else(|| RuntimeError::request("full index"))?;
+                let nb = a
+                    .nsa
+                    .as_ref()
+                    .ok_or_else(|| RuntimeError::request("nsa buffers missing"))?;
+                let visit_elems = self.mem.max_slots * self.mem.ring_pages() * PAGE_ELEMS;
+                return Ok((
+                    at(&nb.loc_kring, g_idx * visit_elems)?.cast::<u8>().rt()?,
+                    at(&nb.loc_vring, g_idx * visit_elems)?.cast::<u8>().rt()?,
+                ));
+            }
             let fi = self.full_slot_index[v].ok_or_else(|| RuntimeError::request("full slot index"))?;
             let n = self.mem.num_pages * PAGE_ELEMS * elem;
             Ok((span(&a.kpool, fi * n, n)?, span(&a.vpool, fi * n, n)?))
@@ -812,7 +827,420 @@ impl Fwd<'_> {
         Ok(())
     }
 
-    /// Call-order SWA page table for visit `v`: persistent `pt_r` on decode-only calls, per-visit `pt_r_pf` on
+    /// NSA FP8 coarse+Quest KV slices for global visit `g_idx`: `[crs_k, crs_v, crs_kmin, crs_kmax]`.
+    fn nsa_crs_kv(&self, g_idx: usize) -> Res<[DevBuf<u8>; 4]> {
+        let nb = self
+            .a
+            .nsa
+            .as_ref()
+            .ok_or_else(|| RuntimeError::request("nsa buffers missing"))?;
+        let np = self.mem.nsa.ok_or_else(|| RuntimeError::request("nsa plan missing"))?;
+        let n = np.num_crs_pages * PAGE_ELEMS;
+        Ok([
+            span(&nb.crs_kpool, g_idx * n, n)?,
+            span(&nb.crs_vpool, g_idx * n, n)?,
+            span(&nb.crs_kmin, g_idx * n, n)?,
+            span(&nb.crs_kmax, g_idx * n, n)?,
+        ])
+    }
+
+    /// Call-order BF16 local page table for NSA global visit `g_idx`: persistent `pt_r` on decode-only calls,
+    /// per-visit `nb.pt_loc_pf` on prefill-carrying calls (mapping prefill pages to shared BF16 local scratch).
+    fn nsa_pt_call(&self, g_idx: usize) -> Res<DevBuf<i32>> {
+        if self.decode_only() {
+            Ok(self.a.pt_r.clone())
+        } else {
+            let nb = self
+                .a
+                .nsa
+                .as_ref()
+                .ok_or_else(|| RuntimeError::request("nsa buffers missing"))?;
+            let nseg = self.m.call.len();
+            span(&nb.pt_loc_pf, g_idx * nseg * KPT, nseg * KPT)
+        }
+    }
+
+    /// Drain newly aged-out chunks `[done_g[slot]..end_g(pos0))` from the untouched persistent BF16 2-page ring into
+    /// HBM FP8 coarse+Quest pools AND pinned `DEVICEMAP` host backing store BEFORE `qkv_post` writes new tokens.
+    fn nsa_pre_pool(&self, v: usize, g_idx: usize) -> Res<()> {
+        let spec = self.nsa.ok_or_else(|| RuntimeError::request("nsa spec missing"))?;
+        let nb = self
+            .a
+            .nsa
+            .as_ref()
+            .ok_or_else(|| RuntimeError::request("nsa buffers missing"))?;
+        let np = self.mem.nsa.ok_or_else(|| RuntimeError::request("nsa plan missing"))?;
+        let host = self
+            .nsa_host
+            .ok_or_else(|| RuntimeError::request("nsa host pool missing"))?;
+        let any_eligible = self.capture.is_some() || self.m.call.iter().any(|c| spec.end_g(c.pos0) > 0);
+        if !any_eligible {
+            return Ok(());
+        }
+        let (loc_k, loc_v) = self.kv(v, true)?;
+        let [crs_k, crs_v, crs_kmin, crs_kmax] = self.nsa_crs_kv(g_idx)?;
+        let chunk_ctas = MAX_DEC_ROWS.div_ceil(spec.chunk_size).max(1);
+        let p = nsa::PoolParams {
+            loc_k: loc_k.cast::<Bf16>().rt()?.ptr(),
+            loc_v: loc_v.cast::<Bf16>().rt()?.ptr(),
+            pt_loc: self.a.pt_r.ptr(),
+            crs_k: crs_k.ptr(),
+            crs_v: crs_v.ptr(),
+            crs_kmin: crs_kmin.ptr(),
+            crs_kmax: crs_kmax.ptr(),
+            pt_crs: nb.pt_crs.ptr(),
+            host_kv: host.ptr::<u8>(),
+            pt_host: self.a.pt_g.ptr(),
+            cache_tags: nb.cache_tags.ptr(),
+            seg_slot: self.a.slot.ptr(),
+            seg_pos: nb.seg_pos0.ptr(),
+            done_g: nb.done_g.ptr(),
+            pt_loc_stride: KPT as i32,
+            pt_crs_stride: KPT as i32,
+            pt_host_stride: KPT as i32,
+            num_host_pages: self.mem.num_pages as i32,
+            cache_sets_per_head: np.cache_sets_per_head as i32,
+            cache_lines_per_head: np.cache_lines_per_head as i32,
+            g_visit: g_idx as i32,
+            chunk_size: spec.chunk_size as i32,
+            w_loc: spec.w_loc as i32,
+            sink_tokens: spec.sink_tokens as i32,
+        };
+        self.dev.nsa_pool_and_spill(&p, self.m.call.len(), chunk_ctas).rt()
+    }
+
+    /// 3-branch NSA Paged-KV attention for global visit `v` (global index `g_idx`).
+    fn attention_nsa(&self, v: usize, l: &LayerW, g_idx: usize) -> Res<()> {
+        let spec = self.nsa.ok_or_else(|| RuntimeError::request("nsa spec missing"))?;
+        let nb = self
+            .a
+            .nsa
+            .as_ref()
+            .ok_or_else(|| RuntimeError::request("nsa buffers missing"))?;
+        let np = self.mem.nsa.ok_or_else(|| RuntimeError::request("nsa plan missing"))?;
+        let host = self
+            .nsa_host
+            .ok_or_else(|| RuntimeError::request("nsa host pool missing"))?;
+        let a = self.a;
+        let ms = self.mem.max_slots;
+        let (loc_k, loc_v) = self.kv(v, true)?;
+        let [crs_k, crs_v, crs_kmin, crs_kmax] = self.nsa_crs_kv(g_idx)?;
+        let log2_c = spec.log2_c();
+        let head_total_lines = (np.cache_lines_per_head + np.max_sel) as i32;
+
+        let dec: Vec<_> = self.m.call.iter().filter(|c| c.dec()).collect();
+        if !dec.is_empty() {
+            let n = dec.len();
+            let r = super::meta::decode_r(&self.m.call);
+            let (gx_c, gx_s, gx_tot) = super::meta::decode_nsa_chunks(&self.m.call, spec);
+            if n * 8 * gx_tot * 3 * r * 128 > a.da_opart_floats {
+                return Err(RuntimeError::request("nsa decode partials"));
+            }
+            if n * 8 * nb.max_chunks_per_slot * 4 > a.da_opart_floats * 4 {
+                return Err(RuntimeError::request("nsa quest score buffer"));
+            }
+            let pt_crs_dec = at(&nb.pt_crs, ms * KPT)?;
+            let pt_host_dec = at(&a.pt_g, ms * KPT)?;
+            let max_end_g = dec.iter().map(|c| spec.end_g(c.pos0)).max().unwrap_or(0);
+            let max_far = dec.iter().map(|c| spec.num_far_chunks(c.pos0)).max().unwrap_or(0);
+            let score_cap = (64 / n.max(1)).clamp(16, 64);
+            let score_blks = if self.capture.is_some() {
+                score_cap
+            } else if max_far > spec.k_far() {
+                max_far.div_ceil(64).clamp(1, score_cap)
+            } else {
+                0
+            };
+
+            let qp = nsa::QuestParams {
+                q: a.q.cast::<u16>().rt()?.ptr(),
+                crs_kmin: crs_kmin.ptr(),
+                crs_kmax: crs_kmax.ptr(),
+                pt_crs: pt_crs_dec.ptr(),
+                pt_host: pt_host_dec.ptr(),
+                ctx: a.da_ctx.ptr(),
+                row0: a.da_row0.ptr(),
+                nrows: a.da_nrows.ptr(),
+                da_slot: nb.da_slot.ptr(),
+                row_max: nb.row_max.ptr(),
+                score_buf: a.da_opart.cast::<u16>().rt()?.ptr(),
+                sel_cid: nb.sel_cid.ptr(),
+                sel_loc: nb.sel_loc.ptr(),
+                sel_cnt: nb.sel_cnt.ptr(),
+                cache_tags: nb.cache_tags.ptr(),
+                cache_lru: nb.cache_lru.ptr(),
+                pt_stride: KPT as i32,
+                score_stride: nb.max_chunks_per_slot as i32,
+                cache_sets_per_head: np.cache_sets_per_head as i32,
+                cache_lines_per_head: np.cache_lines_per_head as i32,
+                g_visit: g_idx as i32,
+                chunk_size: spec.chunk_size as i32,
+                w_loc: spec.w_loc as i32,
+                sink_tokens: spec.sink_tokens as i32,
+                topk: spec.topk as i32,
+                R: r as i32,
+            };
+            self.dev.nsa_quest_decode(&qp, n, score_blks).rt()?;
+
+            if self.capture.is_some() || max_end_g > 0 {
+                let mut gp = nsa::GatherParams::zeroed();
+                gp.host_kv = host.ptr::<u8>();
+                gp.hbm_cache = nb.hbm_cache.ptr();
+                gp.pt_host = pt_host_dec.ptr();
+                gp.da_slot = nb.da_slot.ptr();
+                gp.sel_cid = nb.sel_cid.ptr();
+                gp.sel_loc = nb.sel_loc.ptr();
+                gp.sel_cnt = nb.sel_cnt.ptr();
+                gp.pt_stride = KPT as i32;
+                gp.num_host_pages = self.mem.num_pages as i32;
+                gp.g_visit = g_idx as i32;
+                gp.chunk_size = spec.chunk_size as i32;
+                gp.head_total_lines = head_total_lines;
+                self.dev.nsa_uva_gather_cached(&gp, n, np.max_sel).rt()?;
+            }
+
+            let l2s = std::f32::consts::LOG2_E / (128.0f32).sqrt();
+            let mut base = da::Params::zeroed();
+            base.pt_stride = KPT as i32;
+            base.page_shift = 10;
+            base.window = 1 << 30;
+            base.ctx = a.da_ctx.ptr();
+            base.row0 = a.da_row0.ptr();
+            base.chunk_shift = a.da_cs.ptr();
+            base.R = r as i32;
+            base.nrows = a.da_nrows.ptr();
+            base.q = a.q.cast::<u16>().rt()?.ptr();
+            base.rel = a.rel_logits.cast::<u16>().rt()?.ptr();
+            base.extent = REL_EXT as i32;
+            base.gate = a.gate.cast::<u16>().rt()?.ptr();
+            base.sink = a.sink.cast::<u16>().rt()?.ptr();
+            base.o_part = a.da_opart.ptr();
+            base.ml_part = a.da_ml.ptr();
+            base.max_chunks = gx_tot as i32;
+            base.out = a.attn.cast::<u16>().rt()?.ptr();
+            base.vscale = 1.0;
+
+            let mut p_crs = nsa::DecodeParams::zeroed();
+            p_crs.da = base;
+            p_crs.da.k = crs_k.ptr();
+            p_crs.da.v = crs_v.ptr();
+            p_crs.da.page_table = pt_crs_dec.ptr();
+            p_crs.da.page_stride = PAGE_ELEMS as i64;
+            p_crs.da.head_stride = (1024 * HD) as i64;
+            p_crs.da.row_stride = HD as i32;
+            p_crs.da.sc = l2s * 256.0;
+            p_crs.da_slot = nb.da_slot.ptr();
+            p_crs.sel_cid = nb.sel_cid.ptr();
+            p_crs.sel_loc = nb.sel_loc.ptr();
+            p_crs.sel_cnt = nb.sel_cnt.ptr();
+            p_crs.hbm_cache = nb.hbm_cache.ptr();
+            p_crs.head_total_lines = head_total_lines;
+            p_crs.chunk_size = spec.chunk_size as i32;
+            p_crs.w_loc = spec.w_loc as i32;
+            p_crs.sink_tokens = spec.sink_tokens as i32;
+            p_crs.topk = spec.topk as i32;
+            p_crs.coarse_fallback = i32::from(spec.coarse_fallback);
+            p_crs.log2_c = log2_c;
+
+            let mut p_loc = tph::DecodeParams::zeroed();
+            p_loc.da = base;
+            p_loc.da.k = loc_k.ptr();
+            p_loc.da.v = loc_v.ptr();
+            p_loc.da.page_table = at(&a.pt_r, ms * KPT)?.ptr();
+            p_loc.da.page_stride = (PAGE_ELEMS * 2) as i64;
+            p_loc.da.head_stride = (1024 * HD * 2) as i64;
+            p_loc.da.row_stride = (HD * 2) as i32;
+            p_loc.da.sc = l2s;
+            p_loc.chunk_size = spec.chunk_size as i32;
+            p_loc.w_loc = spec.w_loc as i32;
+            p_loc.sink_tokens = spec.sink_tokens as i32;
+            p_loc.log2_c = log2_c;
+
+            let mut p_sp = p_crs;
+            p_sp.da.page_stride = (PAGE_ELEMS * 2) as i64;
+            p_sp.da.head_stride = (1024 * HD * 2) as i64;
+            p_sp.da.row_stride = (HD * 2) as i32;
+            p_sp.da.sc = l2s;
+
+            let da_nw = if r > 8 { 2.0 } else { 4.0 };
+            let w_c = pick_workers_warp_n(n, gx_c.max(1), self.sm_count * 2, da_nw);
+            let w_l = pick_workers_warp_n(n, 10, self.sm_count * 2, da_nw);
+            let w_s = pick_workers_warp_n(n, gx_s.max(1), self.sm_count * 2, da_nw);
+            self.dev.nsa_decode_attn(&p_crs, &p_loc, &p_sp, n, w_c, w_l, w_s).rt()?;
+        }
+
+        if self.m.call.iter().any(|c| !c.dec()) {
+            let pt_pf = self.nsa_pt_call(g_idx)?;
+            let mut base = pfa::Params::zeroed();
+            base.q = a.q.ptr();
+            base.s_page = PAGE_ELEMS as i64;
+            base.s_slot = HD as i64;
+            base.s_head = (1024 * HD) as i64;
+            base.page_shift = 10;
+            base.rel = a.rel.ptr();
+            base.rel_proj_t = self.rel_proj_t[l.idx].ptr();
+            base.gate = a.gate.ptr();
+            base.sink = a.sink.ptr();
+            base.out = a.attn.ptr();
+            base.segs = a.pa_segs.cast::<pfa::Seg>().rt()?.ptr();
+            base.ws = a.pa_ws.ptr();
+            base.cnt = nb.pa_cnt.ptr();
+            base.window = 0;
+            let qk_base = f32::from_bits(0x3db5_04f3) * std::f32::consts::LOG2_E;
+
+            let items1 = nb.pa_items.cast::<[i32; 4]>().rt()?;
+            let items2 = nb.pa_items2.cast::<[i32; 4]>().rt()?;
+            let sp_items1 = nb.pa_sparse_items.cast::<[i32; 4]>().rt()?;
+            let sp_items2 = nb.pa_sparse_items2.cast::<[i32; 4]>().rt()?;
+            let total = self.m.pa_tph_items.len();
+            let n_crs = self.m.pa_tph_coarse;
+            let n_sp = self.m.pa_nsa_sparse_items.len();
+
+            // Ensure tiles with sink-only coarse tokens (and no sparse split) see pf_sel_cnt[tile_id] == 0.
+            if n_crs > 0 {
+                self.st.memset_zero(&nb.pf_sel_cnt).rt()?;
+            }
+
+            let mut nsa_pf = nsa::PrefillParams::zeroed();
+            nsa_pf.pfa = base;
+            nsa_pf.crs_kmin = crs_kmin.ptr();
+            nsa_pf.crs_kmax = crs_kmax.ptr();
+            nsa_pf.host_kv = host.ptr::<u8>();
+            nsa_pf.pt_host = a.pt_g.ptr();
+            nsa_pf.pf_sel_cid = nb.pf_sel_cid.ptr();
+            nsa_pf.pf_sel_cnt = nb.pf_sel_cnt.ptr();
+            nsa_pf.pt_host_stride = KPT as i32;
+            nsa_pf.num_host_pages = self.mem.num_pages as i32;
+            nsa_pf.g_visit = g_idx as i32;
+            nsa_pf.chunk_size = spec.chunk_size as i32;
+            nsa_pf.w_loc = spec.w_loc as i32;
+            nsa_pf.sink_tokens = spec.sink_tokens as i32;
+            nsa_pf.pf_topk = spec.k_far() as i32;
+            nsa_pf.coarse_fallback = i32::from(spec.coarse_fallback);
+            nsa_pf.log2_c = log2_c;
+
+            if n_sp > 0 {
+                let mut p_q = nsa_pf;
+                p_q.pfa.page_table = nb.pt_crs.ptr();
+                p_q.pfa.items = sp_items1.ptr();
+                p_q.pfa.items2 = sp_items2.ptr();
+                p_q.pfa.qk_scale = qk_base * 256.0;
+                self.dev.nsa_prefill_quest_topk(&p_q, n_sp).rt()?;
+            }
+            if n_crs > 0 {
+                let mut p_crs = nsa_pf;
+                p_crs.pfa.k = crs_k.cast::<Bf16>().rt()?.ptr();
+                p_crs.pfa.v = crs_v.cast::<Bf16>().rt()?.ptr();
+                p_crs.pfa.page_table = nb.pt_crs.ptr();
+                p_crs.pfa.items = items1.ptr();
+                p_crs.pfa.items2 = items2.ptr();
+                p_crs.pfa.qk_scale = qk_base * 256.0;
+                self.dev.nsa_prefill_coarse_masked(&p_crs, n_crs).rt()?;
+            }
+            if n_sp > 0 {
+                let mut p_sp = nsa_pf;
+                p_sp.pfa.items = sp_items1.ptr();
+                p_sp.pfa.items2 = sp_items2.ptr();
+                p_sp.pfa.qk_scale = qk_base;
+                self.dev.nsa_prefill_sparse(&p_sp, n_sp).rt()?;
+            }
+            if total > n_crs {
+                let mut p_loc = tph::PrefillParams::zeroed();
+                p_loc.pfa = base;
+                p_loc.pfa.k = loc_k.cast::<Bf16>().rt()?.ptr();
+                p_loc.pfa.v = loc_v.cast::<Bf16>().rt()?.ptr();
+                p_loc.pfa.page_table = pt_pf.ptr();
+                p_loc.pfa.items = at(&items1, n_crs)?.ptr();
+                p_loc.pfa.items2 = at(&items2, n_crs)?.ptr();
+                p_loc.pfa.qk_scale = qk_base;
+                p_loc.chunk_size = spec.chunk_size as i32;
+                p_loc.w_loc = spec.w_loc as i32;
+                p_loc.sink_tokens = spec.sink_tokens as i32;
+                p_loc.log2_c = log2_c;
+                self.dev.tph_prefill_local(&p_loc, false, total - n_crs).rt()?;
+            }
+
+            // Pool + spill newly written prefill chunks `[end_g(pos0)..end_g(pos0 + m))` while scratch is live.
+            let max_post_delta = self
+                .m
+                .call
+                .iter()
+                .filter(|c| !c.dec())
+                .map(|c| spec.end_g(c.pos0 + c.m).saturating_sub(spec.end_g(c.pos0)))
+                .max()
+                .unwrap_or(0);
+            if max_post_delta > 0 {
+                let p = nsa::PoolParams {
+                    loc_k: loc_k.cast::<Bf16>().rt()?.ptr(),
+                    loc_v: loc_v.cast::<Bf16>().rt()?.ptr(),
+                    pt_loc: pt_pf.ptr(),
+                    crs_k: crs_k.ptr(),
+                    crs_v: crs_v.ptr(),
+                    crs_kmin: crs_kmin.ptr(),
+                    crs_kmax: crs_kmax.ptr(),
+                    pt_crs: nb.pt_crs.ptr(),
+                    host_kv: host.ptr::<u8>(),
+                    pt_host: a.pt_g.ptr(),
+                    cache_tags: nb.cache_tags.ptr(),
+                    seg_slot: a.slot.ptr(),
+                    seg_pos: nb.seg_end.ptr(),
+                    done_g: at(&nb.done_g, ms)?.ptr(),
+                    pt_loc_stride: KPT as i32,
+                    pt_crs_stride: KPT as i32,
+                    pt_host_stride: KPT as i32,
+                    num_host_pages: self.mem.num_pages as i32,
+                    cache_sets_per_head: np.cache_sets_per_head as i32,
+                    cache_lines_per_head: np.cache_lines_per_head as i32,
+                    g_visit: g_idx as i32,
+                    chunk_size: spec.chunk_size as i32,
+                    w_loc: spec.w_loc as i32,
+                    sink_tokens: spec.sink_tokens as i32,
+                };
+                self.dev
+                    .nsa_pool_and_spill(&p, self.m.call.len(), max_post_delta.clamp(1, 64))
+                    .rt()?;
+            }
+
+            // Persist trailing exact BF16 local-window tokens `[loc_lo(end)..end)` from shared scratch to 2-page ring.
+            if !self.m.tph_copies.is_empty() {
+                let visit_pages = self.mem.max_slots * self.mem.ring_pages();
+                let scratch_base = FULL_VISITS * visit_pages;
+                for piece in &self.m.tph_copies {
+                    let k_src = span(
+                        &nb.loc_kring,
+                        (scratch_base + piece.src_scratch) * PAGE_ELEMS,
+                        PAGE_ELEMS,
+                    )?;
+                    let v_src = span(
+                        &nb.loc_vring,
+                        (scratch_base + piece.src_scratch) * PAGE_ELEMS,
+                        PAGE_ELEMS,
+                    )?;
+                    let k_dst = span(
+                        &nb.loc_kring,
+                        (g_idx * visit_pages + piece.dst_ring_page) * PAGE_ELEMS,
+                        PAGE_ELEMS,
+                    )?;
+                    let v_dst = span(
+                        &nb.loc_vring,
+                        (g_idx * visit_pages + piece.dst_ring_page) * PAGE_ELEMS,
+                        PAGE_ELEMS,
+                    )?;
+                    self.dev
+                        .swa_ring_copy(
+                            &k_src,
+                            &v_src,
+                            &k_dst,
+                            &v_dst,
+                            piece.tok_lo,
+                            piece.tok_hi - piece.tok_lo,
+                        )
+                        .rt()?;
+                }
+            }
+        }
+        Ok(())
+    }
     /// prefill-carrying calls (mapping prefill pages to shared SWA scratch).
     fn swa_pt_call(&self, v: usize) -> Res<DevBuf<i32>> {
         if self.decode_only() {
@@ -842,8 +1270,14 @@ impl Fwd<'_> {
     /// `Engine::attention`: decode segments on decode_attn, prefill segments on prefill_attn.
     fn attention(&self, v: usize, l: &LayerW) -> Res<()> {
         let full = l.full;
-        if full && let Some(ci) = self.tph_comp_index[v] {
-            return self.attention_tph(v, l, ci);
+        if full {
+            if let Some(ci) = self.tph_comp_index[v] {
+                return self.attention_tph(v, l, ci);
+            }
+            if self.nsa.is_some() {
+                let g_idx = self.full_index[v].ok_or_else(|| RuntimeError::request("full index"))?;
+                return self.attention_nsa(v, l, g_idx);
+            }
         }
         let fp8 = full && self.mem.kv_fp8;
         let elem = if fp8 { 1usize } else { 2usize };
@@ -1128,6 +1562,9 @@ impl Fwd<'_> {
         let pt_buf = if l.full {
             if let Some(ci) = self.tph_comp_index[v] {
                 self.tph_pt_call(ci)?
+            } else if self.nsa.is_some() {
+                let g_idx = self.full_index[v].ok_or_else(|| RuntimeError::request("full index"))?;
+                self.nsa_pt_call(g_idx)?
             } else {
                 a.pt_g.clone()
             }
@@ -1427,10 +1864,13 @@ impl Fwd<'_> {
             }
         }
         // ---- q / rel post, relative logits, key / value conv, KV write
-        if l.full
-            && let Some(ci) = self.tph_comp_index[v]
-        {
-            self.tph_pre_pool(v, ci)?;
+        if l.full {
+            if let Some(ci) = self.tph_comp_index[v] {
+                self.tph_pre_pool(v, ci)?;
+            } else if self.nsa.is_some() {
+                let g_idx = self.full_index[v].ok_or_else(|| RuntimeError::request("full index"))?;
+                self.nsa_pre_pool(v, g_idx)?;
+            }
         }
         self.mark("qkv_post")?;
         let (kw, vw) = if l.full {
@@ -1439,7 +1879,7 @@ impl Fwd<'_> {
             (need_some(&l.k_conv, "k_conv")?, need_some(&l.v_conv, "v_conv")?)
         };
         let vst = at(&cst, 1024)?;
-        let fp8 = l.full && self.mem.kv_fp8;
+        let fp8 = l.full && self.mem.kv_fp8 && self.nsa.is_none();
         let qp = QkvPost {
             qproj: &a.qproj,
             q_scale: &l.q_scale,

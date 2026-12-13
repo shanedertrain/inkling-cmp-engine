@@ -8,7 +8,7 @@ use ink_cuda::{Bf16, DevPtr, KernelArgs, LaunchCfg, Result, Stream};
 use crate::{CubinInfo, F16, KernelInfo, Kernels, Ptr, push_ptr};
 
 /// Id of the kernel pack this file was generated from (`manifest.json` `kpack_id`).
-pub const KPACK_ID: &str = "87bf84b78a04c597d6165560264220498d3d7d904bc60207d488bd50284e93ae";
+pub const KPACK_ID: &str = "3dd5f29fb653d051f9d4f591d6142a74028a75c3ea15a5d44475fe527f409392";
 
 /// FNV-1a 64 of the generator's sources (`xtask/src/kernels/`), checked by `check_fresh.py`: a gen.rs written
 /// by another generator version is stale even when the pack is not.
@@ -19,9 +19,9 @@ pub const CUBINS: [CubinInfo; 2] = [
     CubinInfo {
         tu: "engine",
         file: "pack_engine.cubin",
-        bytes: 30998816,
-        sha256: "5577a336a00caaf995411cb66702cf6d7671e1938026933e8b2b5eac13ebe1ca",
-        fnv1a64: 0x534dfc75ed1e3cf3,
+        bytes: 33597600,
+        sha256: "3520d410f5ca79128728f0f897a9a628951246ca825da262b37593ba436cc023",
+        fnv1a64: 0x87dab061025946e8,
     },
     CubinInfo {
         tu: "drafter",
@@ -455,6 +455,36 @@ pub enum KernelId {
     TphPrefillLocalKernel0,
     /// `void tph::prefill_local_kernel<1>(tph::PrefillParams)`
     TphPrefillLocalKernel1,
+    /// `nsa::pool_and_spill_kernel(nsa::PoolParams)`
+    NsaPoolAndSpillKernel,
+    /// `nsa::quest_rmax_decode_kernel(nsa::QuestParams)`
+    NsaQuestRmaxDecodeKernel,
+    /// `nsa::quest_score_decode_kernel(nsa::QuestParams)`
+    NsaQuestScoreDecodeKernel,
+    /// `nsa::quest_select_decode_kernel(nsa::QuestParams)`
+    NsaQuestSelectDecodeKernel,
+    /// `nsa::uva_gather_cached_kernel(nsa::GatherParams)`
+    NsaUvaGatherCachedKernel,
+    /// `void nsa::decode_coarse_masked_kernel<false>(nsa::DecodeParams)`
+    NsaDecodeCoarseMaskedKernelFalse,
+    /// `void nsa::decode_coarse_masked_kernel<true>(nsa::DecodeParams)`
+    NsaDecodeCoarseMaskedKernelTrue,
+    /// `nsa::decode_coarse_masked_kernel16(nsa::DecodeParams)`
+    NsaDecodeCoarseMaskedKernel16,
+    /// `void nsa::decode_sparse_kernel<false>(nsa::DecodeParams)`
+    NsaDecodeSparseKernelFalse,
+    /// `void nsa::decode_sparse_kernel<true>(nsa::DecodeParams)`
+    NsaDecodeSparseKernelTrue,
+    /// `nsa::decode_sparse_kernel16(nsa::DecodeParams)`
+    NsaDecodeSparseKernel16,
+    /// `nsa::combine_kernel(nsa::DecodeParams)`
+    NsaCombineKernel,
+    /// `nsa::prefill_quest_topk_kernel(nsa::PrefillParams)`
+    NsaPrefillQuestTopkKernel,
+    /// `nsa::prefill_coarse_masked_kernel(nsa::PrefillParams)`
+    NsaPrefillCoarseMaskedKernel,
+    /// `nsa::prefill_sparse_kernel(nsa::PrefillParams)`
+    NsaPrefillSparseKernel,
     /// `k_bump(int*)`
     KBump,
     /// `k_copy_cols(__nv_bfloat16 const*, int, int, int, __nv_bfloat16*, int)`
@@ -908,7 +938,7 @@ pub enum KernelId {
 }
 
 /// Kernel table, in [`KernelId`] order.
-pub static KERNELS: [KernelInfo; 435] = [
+pub static KERNELS: [KernelInfo; 450] = [
     KernelInfo {
         key: "da_combine_kernel",
         tu: 0,
@@ -3204,6 +3234,126 @@ pub static KERNELS: [KernelInfo; 435] = [
         symbol: "_ZN3tph20prefill_local_kernelILi1EEEvNS_13PrefillParamsE",
         params: &["tph::PrefillParams"],
         param_bytes: 184,
+        coop: false,
+    },
+    KernelInfo {
+        key: "nsa_pool_and_spill_kernel",
+        tu: 0,
+        symbol: "_ZN3nsa21pool_and_spill_kernelENS_10PoolParamsE",
+        params: &["nsa::PoolParams"],
+        param_bytes: 152,
+        coop: false,
+    },
+    KernelInfo {
+        key: "nsa_quest_rmax_decode_kernel",
+        tu: 0,
+        symbol: "_ZN3nsa24quest_rmax_decode_kernelENS_11QuestParamsE",
+        params: &["nsa::QuestParams"],
+        param_bytes: 168,
+        coop: false,
+    },
+    KernelInfo {
+        key: "nsa_quest_score_decode_kernel",
+        tu: 0,
+        symbol: "_ZN3nsa25quest_score_decode_kernelENS_11QuestParamsE",
+        params: &["nsa::QuestParams"],
+        param_bytes: 168,
+        coop: false,
+    },
+    KernelInfo {
+        key: "nsa_quest_select_decode_kernel",
+        tu: 0,
+        symbol: "_ZN3nsa26quest_select_decode_kernelENS_11QuestParamsE",
+        params: &["nsa::QuestParams"],
+        param_bytes: 168,
+        coop: false,
+    },
+    KernelInfo {
+        key: "nsa_uva_gather_cached_kernel",
+        tu: 0,
+        symbol: "_ZN3nsa24uva_gather_cached_kernelENS_12GatherParamsE",
+        params: &["nsa::GatherParams"],
+        param_bytes: 80,
+        coop: false,
+    },
+    KernelInfo {
+        key: "nsa_decode_coarse_masked_kernel_false",
+        tu: 0,
+        symbol: "_ZN3nsa27decode_coarse_masked_kernelILb0EEEvNS_12DecodeParamsE",
+        params: &["nsa::DecodeParams"],
+        param_bytes: 256,
+        coop: false,
+    },
+    KernelInfo {
+        key: "nsa_decode_coarse_masked_kernel_true",
+        tu: 0,
+        symbol: "_ZN3nsa27decode_coarse_masked_kernelILb1EEEvNS_12DecodeParamsE",
+        params: &["nsa::DecodeParams"],
+        param_bytes: 256,
+        coop: false,
+    },
+    KernelInfo {
+        key: "nsa_decode_coarse_masked_kernel16",
+        tu: 0,
+        symbol: "_ZN3nsa29decode_coarse_masked_kernel16ENS_12DecodeParamsE",
+        params: &["nsa::DecodeParams"],
+        param_bytes: 256,
+        coop: false,
+    },
+    KernelInfo {
+        key: "nsa_decode_sparse_kernel_false",
+        tu: 0,
+        symbol: "_ZN3nsa20decode_sparse_kernelILb0EEEvNS_12DecodeParamsE",
+        params: &["nsa::DecodeParams"],
+        param_bytes: 256,
+        coop: false,
+    },
+    KernelInfo {
+        key: "nsa_decode_sparse_kernel_true",
+        tu: 0,
+        symbol: "_ZN3nsa20decode_sparse_kernelILb1EEEvNS_12DecodeParamsE",
+        params: &["nsa::DecodeParams"],
+        param_bytes: 256,
+        coop: false,
+    },
+    KernelInfo {
+        key: "nsa_decode_sparse_kernel16",
+        tu: 0,
+        symbol: "_ZN3nsa22decode_sparse_kernel16ENS_12DecodeParamsE",
+        params: &["nsa::DecodeParams"],
+        param_bytes: 256,
+        coop: false,
+    },
+    KernelInfo {
+        key: "nsa_combine_kernel",
+        tu: 0,
+        symbol: "_ZN3nsa14combine_kernelENS_12DecodeParamsE",
+        params: &["nsa::DecodeParams"],
+        param_bytes: 256,
+        coop: false,
+    },
+    KernelInfo {
+        key: "nsa_prefill_quest_topk_kernel",
+        tu: 0,
+        symbol: "_ZN3nsa25prefill_quest_topk_kernelENS_13PrefillParamsE",
+        params: &["nsa::PrefillParams"],
+        param_bytes: 256,
+        coop: false,
+    },
+    KernelInfo {
+        key: "nsa_prefill_coarse_masked_kernel",
+        tu: 0,
+        symbol: "_ZN3nsa28prefill_coarse_masked_kernelENS_13PrefillParamsE",
+        params: &["nsa::PrefillParams"],
+        param_bytes: 256,
+        coop: false,
+    },
+    KernelInfo {
+        key: "nsa_prefill_sparse_kernel",
+        tu: 0,
+        symbol: "_ZN3nsa21prefill_sparse_kernelENS_13PrefillParamsE",
+        params: &["nsa::PrefillParams"],
+        param_bytes: 256,
         coop: false,
     },
     KernelInfo {
@@ -5803,6 +5953,249 @@ pub mod ink {
     unsafe impl bytemuck::Pod for LeviathanKArgs {}
 }
 
+/// Mirrors of the launch-argument structs of C++ namespace `nsa`.
+pub mod nsa {
+    use super::*;
+    /// `nsa::PoolParams`: 152 bytes, align 8 (C++ definition: engine/kernels/pack/structs.def).
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct PoolParams {
+        /// `__nv_bfloat16 const*`, offset 0.
+        pub loc_k: DevPtr<Bf16>,
+        /// `__nv_bfloat16 const*`, offset 8.
+        pub loc_v: DevPtr<Bf16>,
+        /// `int const*`, offset 16.
+        pub pt_loc: DevPtr<i32>,
+        /// `unsigned char*`, offset 24.
+        pub crs_k: DevPtr<u8>,
+        /// `unsigned char*`, offset 32.
+        pub crs_v: DevPtr<u8>,
+        /// `unsigned char*`, offset 40.
+        pub crs_kmin: DevPtr<u8>,
+        /// `unsigned char*`, offset 48.
+        pub crs_kmax: DevPtr<u8>,
+        /// `int const*`, offset 56.
+        pub pt_crs: DevPtr<i32>,
+        /// `unsigned char*`, offset 64.
+        pub host_kv: DevPtr<u8>,
+        /// `int const*`, offset 72.
+        pub pt_host: DevPtr<i32>,
+        /// `unsigned long*`, offset 80.
+        pub cache_tags: DevPtr<u64>,
+        /// `int const*`, offset 88.
+        pub seg_slot: DevPtr<i32>,
+        /// `int const*`, offset 96.
+        pub seg_pos: DevPtr<i32>,
+        /// `unsigned int const*`, offset 104.
+        pub done_g: DevPtr<u32>,
+        /// `int`, offset 112.
+        pub pt_loc_stride: i32,
+        /// `int`, offset 116.
+        pub pt_crs_stride: i32,
+        /// `int`, offset 120.
+        pub pt_host_stride: i32,
+        /// `int`, offset 124.
+        pub num_host_pages: i32,
+        /// `int`, offset 128.
+        pub cache_sets_per_head: i32,
+        /// `int`, offset 132.
+        pub cache_lines_per_head: i32,
+        /// `int`, offset 136.
+        pub g_visit: i32,
+        /// `int`, offset 140.
+        pub chunk_size: i32,
+        /// `int`, offset 144.
+        pub w_loc: i32,
+        /// `int`, offset 148.
+        pub sink_tokens: i32,
+    }
+    // SAFETY: repr(C) with explicit padding fields, so no padding bytes (checked by the layout assertions:
+    // fields tile the size); every field is Zeroable (integers, floats, DevPtr, arrays, other mirrors).
+    unsafe impl bytemuck::Zeroable for PoolParams {}
+    // SAFETY: as above; every field is Pod, so every bit pattern is valid; Copy and 'static.
+    unsafe impl bytemuck::Pod for PoolParams {}
+    /// `nsa::QuestParams`: 168 bytes, align 8 (C++ definition: engine/kernels/pack/structs.def).
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct QuestParams {
+        /// `unsigned short const*`, offset 0.
+        pub q: DevPtr<u16>,
+        /// `unsigned char const*`, offset 8.
+        pub crs_kmin: DevPtr<u8>,
+        /// `unsigned char const*`, offset 16.
+        pub crs_kmax: DevPtr<u8>,
+        /// `int const*`, offset 24.
+        pub pt_crs: DevPtr<i32>,
+        /// `int const*`, offset 32.
+        pub pt_host: DevPtr<i32>,
+        /// `int const*`, offset 40.
+        pub ctx: DevPtr<i32>,
+        /// `int const*`, offset 48.
+        pub row0: DevPtr<i32>,
+        /// `int const*`, offset 56.
+        pub nrows: DevPtr<i32>,
+        /// `int const*`, offset 64.
+        pub da_slot: DevPtr<i32>,
+        /// `unsigned int*`, offset 72.
+        pub row_max: DevPtr<u32>,
+        /// `unsigned short*`, offset 80.
+        pub score_buf: DevPtr<u16>,
+        /// `int*`, offset 88.
+        pub sel_cid: DevPtr<i32>,
+        /// `unsigned int*`, offset 96.
+        pub sel_loc: DevPtr<u32>,
+        /// `int*`, offset 104.
+        pub sel_cnt: DevPtr<i32>,
+        /// `unsigned long*`, offset 112.
+        pub cache_tags: DevPtr<u64>,
+        /// `unsigned int*`, offset 120.
+        pub cache_lru: DevPtr<u32>,
+        /// `int`, offset 128.
+        pub pt_stride: i32,
+        /// `int`, offset 132.
+        pub score_stride: i32,
+        /// `int`, offset 136.
+        pub cache_sets_per_head: i32,
+        /// `int`, offset 140.
+        pub cache_lines_per_head: i32,
+        /// `int`, offset 144.
+        pub g_visit: i32,
+        /// `int`, offset 148.
+        pub chunk_size: i32,
+        /// `int`, offset 152.
+        pub w_loc: i32,
+        /// `int`, offset 156.
+        pub sink_tokens: i32,
+        /// `int`, offset 160.
+        pub topk: i32,
+        /// `int`, offset 164.
+        pub R: i32,
+    }
+    // SAFETY: repr(C) with explicit padding fields, so no padding bytes (checked by the layout assertions:
+    // fields tile the size); every field is Zeroable (integers, floats, DevPtr, arrays, other mirrors).
+    unsafe impl bytemuck::Zeroable for QuestParams {}
+    // SAFETY: as above; every field is Pod, so every bit pattern is valid; Copy and 'static.
+    unsafe impl bytemuck::Pod for QuestParams {}
+    /// `nsa::GatherParams`: 80 bytes, align 8 (C++ definition: engine/kernels/pack/structs.def).
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct GatherParams {
+        /// `unsigned char const*`, offset 0.
+        pub host_kv: DevPtr<u8>,
+        /// `unsigned char*`, offset 8.
+        pub hbm_cache: DevPtr<u8>,
+        /// `int const*`, offset 16.
+        pub pt_host: DevPtr<i32>,
+        /// `int const*`, offset 24.
+        pub da_slot: DevPtr<i32>,
+        /// `int const*`, offset 32.
+        pub sel_cid: DevPtr<i32>,
+        /// `unsigned int const*`, offset 40.
+        pub sel_loc: DevPtr<u32>,
+        /// `int const*`, offset 48.
+        pub sel_cnt: DevPtr<i32>,
+        /// `int`, offset 56.
+        pub pt_stride: i32,
+        /// `int`, offset 60.
+        pub num_host_pages: i32,
+        /// `int`, offset 64.
+        pub g_visit: i32,
+        /// `int`, offset 68.
+        pub chunk_size: i32,
+        /// `int`, offset 72.
+        pub head_total_lines: i32,
+        /// Padding the C++ compiler inserts (explicit, so the mirror has no padding bytes).
+        pub _pad0: [u8; 4],
+    }
+    // SAFETY: repr(C) with explicit padding fields, so no padding bytes (checked by the layout assertions:
+    // fields tile the size); every field is Zeroable (integers, floats, DevPtr, arrays, other mirrors).
+    unsafe impl bytemuck::Zeroable for GatherParams {}
+    // SAFETY: as above; every field is Pod, so every bit pattern is valid; Copy and 'static.
+    unsafe impl bytemuck::Pod for GatherParams {}
+    /// `nsa::DecodeParams`: 256 bytes, align 8 (C++ definition: engine/kernels/pack/structs.def).
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct DecodeParams {
+        /// `da::Params`, offset 0.
+        pub da: da::Params,
+        /// `int const*`, offset 184.
+        pub da_slot: DevPtr<i32>,
+        /// `int const*`, offset 192.
+        pub sel_cid: DevPtr<i32>,
+        /// `unsigned int const*`, offset 200.
+        pub sel_loc: DevPtr<u32>,
+        /// `int const*`, offset 208.
+        pub sel_cnt: DevPtr<i32>,
+        /// `unsigned char const*`, offset 216.
+        pub hbm_cache: DevPtr<u8>,
+        /// `int`, offset 224.
+        pub head_total_lines: i32,
+        /// `int`, offset 228.
+        pub chunk_size: i32,
+        /// `int`, offset 232.
+        pub w_loc: i32,
+        /// `int`, offset 236.
+        pub sink_tokens: i32,
+        /// `int`, offset 240.
+        pub topk: i32,
+        /// `int`, offset 244.
+        pub coarse_fallback: i32,
+        /// `float`, offset 248.
+        pub log2_c: f32,
+        /// Padding the C++ compiler inserts (explicit, so the mirror has no padding bytes).
+        pub _pad0: [u8; 4],
+    }
+    // SAFETY: repr(C) with explicit padding fields, so no padding bytes (checked by the layout assertions:
+    // fields tile the size); every field is Zeroable (integers, floats, DevPtr, arrays, other mirrors).
+    unsafe impl bytemuck::Zeroable for DecodeParams {}
+    // SAFETY: as above; every field is Pod, so every bit pattern is valid; Copy and 'static.
+    unsafe impl bytemuck::Pod for DecodeParams {}
+    /// `nsa::PrefillParams`: 256 bytes, align 8 (C++ definition: engine/kernels/pack/structs.def).
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct PrefillParams {
+        /// `pfa::Params`, offset 0.
+        pub pfa: pfa::Params,
+        /// `unsigned char const*`, offset 168.
+        pub crs_kmin: DevPtr<u8>,
+        /// `unsigned char const*`, offset 176.
+        pub crs_kmax: DevPtr<u8>,
+        /// `unsigned char const*`, offset 184.
+        pub host_kv: DevPtr<u8>,
+        /// `int const*`, offset 192.
+        pub pt_host: DevPtr<i32>,
+        /// `int*`, offset 200.
+        pub pf_sel_cid: DevPtr<i32>,
+        /// `int*`, offset 208.
+        pub pf_sel_cnt: DevPtr<i32>,
+        /// `int`, offset 216.
+        pub pt_host_stride: i32,
+        /// `int`, offset 220.
+        pub num_host_pages: i32,
+        /// `int`, offset 224.
+        pub g_visit: i32,
+        /// `int`, offset 228.
+        pub chunk_size: i32,
+        /// `int`, offset 232.
+        pub w_loc: i32,
+        /// `int`, offset 236.
+        pub sink_tokens: i32,
+        /// `int`, offset 240.
+        pub pf_topk: i32,
+        /// `int`, offset 244.
+        pub coarse_fallback: i32,
+        /// `float`, offset 248.
+        pub log2_c: f32,
+        /// Padding the C++ compiler inserts (explicit, so the mirror has no padding bytes).
+        pub _pad0: [u8; 4],
+    }
+    // SAFETY: repr(C) with explicit padding fields, so no padding bytes (checked by the layout assertions:
+    // fields tile the size); every field is Zeroable (integers, floats, DevPtr, arrays, other mirrors).
+    unsafe impl bytemuck::Zeroable for PrefillParams {}
+    // SAFETY: as above; every field is Pod, so every bit pattern is valid; Copy and 'static.
+    unsafe impl bytemuck::Pod for PrefillParams {}
+}
+
 /// Mirrors of the launch-argument structs of C++ namespace `pfa`.
 pub mod pfa {
     use super::*;
@@ -6412,6 +6805,107 @@ const _: () = {
     assert!(std::mem::offset_of!(tph::PrefillParams, w_loc) == 172);
     assert!(std::mem::offset_of!(tph::PrefillParams, sink_tokens) == 176);
     assert!(std::mem::offset_of!(tph::PrefillParams, log2_c) == 180);
+    assert!(std::mem::size_of::<nsa::PoolParams>() == 152);
+    assert!(std::mem::align_of::<nsa::PoolParams>() == 8);
+    assert!(std::mem::offset_of!(nsa::PoolParams, loc_k) == 0);
+    assert!(std::mem::offset_of!(nsa::PoolParams, loc_v) == 8);
+    assert!(std::mem::offset_of!(nsa::PoolParams, pt_loc) == 16);
+    assert!(std::mem::offset_of!(nsa::PoolParams, crs_k) == 24);
+    assert!(std::mem::offset_of!(nsa::PoolParams, crs_v) == 32);
+    assert!(std::mem::offset_of!(nsa::PoolParams, crs_kmin) == 40);
+    assert!(std::mem::offset_of!(nsa::PoolParams, crs_kmax) == 48);
+    assert!(std::mem::offset_of!(nsa::PoolParams, pt_crs) == 56);
+    assert!(std::mem::offset_of!(nsa::PoolParams, host_kv) == 64);
+    assert!(std::mem::offset_of!(nsa::PoolParams, pt_host) == 72);
+    assert!(std::mem::offset_of!(nsa::PoolParams, cache_tags) == 80);
+    assert!(std::mem::offset_of!(nsa::PoolParams, seg_slot) == 88);
+    assert!(std::mem::offset_of!(nsa::PoolParams, seg_pos) == 96);
+    assert!(std::mem::offset_of!(nsa::PoolParams, done_g) == 104);
+    assert!(std::mem::offset_of!(nsa::PoolParams, pt_loc_stride) == 112);
+    assert!(std::mem::offset_of!(nsa::PoolParams, pt_crs_stride) == 116);
+    assert!(std::mem::offset_of!(nsa::PoolParams, pt_host_stride) == 120);
+    assert!(std::mem::offset_of!(nsa::PoolParams, num_host_pages) == 124);
+    assert!(std::mem::offset_of!(nsa::PoolParams, cache_sets_per_head) == 128);
+    assert!(std::mem::offset_of!(nsa::PoolParams, cache_lines_per_head) == 132);
+    assert!(std::mem::offset_of!(nsa::PoolParams, g_visit) == 136);
+    assert!(std::mem::offset_of!(nsa::PoolParams, chunk_size) == 140);
+    assert!(std::mem::offset_of!(nsa::PoolParams, w_loc) == 144);
+    assert!(std::mem::offset_of!(nsa::PoolParams, sink_tokens) == 148);
+    assert!(std::mem::size_of::<nsa::QuestParams>() == 168);
+    assert!(std::mem::align_of::<nsa::QuestParams>() == 8);
+    assert!(std::mem::offset_of!(nsa::QuestParams, q) == 0);
+    assert!(std::mem::offset_of!(nsa::QuestParams, crs_kmin) == 8);
+    assert!(std::mem::offset_of!(nsa::QuestParams, crs_kmax) == 16);
+    assert!(std::mem::offset_of!(nsa::QuestParams, pt_crs) == 24);
+    assert!(std::mem::offset_of!(nsa::QuestParams, pt_host) == 32);
+    assert!(std::mem::offset_of!(nsa::QuestParams, ctx) == 40);
+    assert!(std::mem::offset_of!(nsa::QuestParams, row0) == 48);
+    assert!(std::mem::offset_of!(nsa::QuestParams, nrows) == 56);
+    assert!(std::mem::offset_of!(nsa::QuestParams, da_slot) == 64);
+    assert!(std::mem::offset_of!(nsa::QuestParams, row_max) == 72);
+    assert!(std::mem::offset_of!(nsa::QuestParams, score_buf) == 80);
+    assert!(std::mem::offset_of!(nsa::QuestParams, sel_cid) == 88);
+    assert!(std::mem::offset_of!(nsa::QuestParams, sel_loc) == 96);
+    assert!(std::mem::offset_of!(nsa::QuestParams, sel_cnt) == 104);
+    assert!(std::mem::offset_of!(nsa::QuestParams, cache_tags) == 112);
+    assert!(std::mem::offset_of!(nsa::QuestParams, cache_lru) == 120);
+    assert!(std::mem::offset_of!(nsa::QuestParams, pt_stride) == 128);
+    assert!(std::mem::offset_of!(nsa::QuestParams, score_stride) == 132);
+    assert!(std::mem::offset_of!(nsa::QuestParams, cache_sets_per_head) == 136);
+    assert!(std::mem::offset_of!(nsa::QuestParams, cache_lines_per_head) == 140);
+    assert!(std::mem::offset_of!(nsa::QuestParams, g_visit) == 144);
+    assert!(std::mem::offset_of!(nsa::QuestParams, chunk_size) == 148);
+    assert!(std::mem::offset_of!(nsa::QuestParams, w_loc) == 152);
+    assert!(std::mem::offset_of!(nsa::QuestParams, sink_tokens) == 156);
+    assert!(std::mem::offset_of!(nsa::QuestParams, topk) == 160);
+    assert!(std::mem::offset_of!(nsa::QuestParams, R) == 164);
+    assert!(std::mem::size_of::<nsa::GatherParams>() == 80);
+    assert!(std::mem::align_of::<nsa::GatherParams>() == 8);
+    assert!(std::mem::offset_of!(nsa::GatherParams, host_kv) == 0);
+    assert!(std::mem::offset_of!(nsa::GatherParams, hbm_cache) == 8);
+    assert!(std::mem::offset_of!(nsa::GatherParams, pt_host) == 16);
+    assert!(std::mem::offset_of!(nsa::GatherParams, da_slot) == 24);
+    assert!(std::mem::offset_of!(nsa::GatherParams, sel_cid) == 32);
+    assert!(std::mem::offset_of!(nsa::GatherParams, sel_loc) == 40);
+    assert!(std::mem::offset_of!(nsa::GatherParams, sel_cnt) == 48);
+    assert!(std::mem::offset_of!(nsa::GatherParams, pt_stride) == 56);
+    assert!(std::mem::offset_of!(nsa::GatherParams, num_host_pages) == 60);
+    assert!(std::mem::offset_of!(nsa::GatherParams, g_visit) == 64);
+    assert!(std::mem::offset_of!(nsa::GatherParams, chunk_size) == 68);
+    assert!(std::mem::offset_of!(nsa::GatherParams, head_total_lines) == 72);
+    assert!(std::mem::size_of::<nsa::DecodeParams>() == 256);
+    assert!(std::mem::align_of::<nsa::DecodeParams>() == 8);
+    assert!(std::mem::offset_of!(nsa::DecodeParams, da) == 0);
+    assert!(std::mem::offset_of!(nsa::DecodeParams, da_slot) == 184);
+    assert!(std::mem::offset_of!(nsa::DecodeParams, sel_cid) == 192);
+    assert!(std::mem::offset_of!(nsa::DecodeParams, sel_loc) == 200);
+    assert!(std::mem::offset_of!(nsa::DecodeParams, sel_cnt) == 208);
+    assert!(std::mem::offset_of!(nsa::DecodeParams, hbm_cache) == 216);
+    assert!(std::mem::offset_of!(nsa::DecodeParams, head_total_lines) == 224);
+    assert!(std::mem::offset_of!(nsa::DecodeParams, chunk_size) == 228);
+    assert!(std::mem::offset_of!(nsa::DecodeParams, w_loc) == 232);
+    assert!(std::mem::offset_of!(nsa::DecodeParams, sink_tokens) == 236);
+    assert!(std::mem::offset_of!(nsa::DecodeParams, topk) == 240);
+    assert!(std::mem::offset_of!(nsa::DecodeParams, coarse_fallback) == 244);
+    assert!(std::mem::offset_of!(nsa::DecodeParams, log2_c) == 248);
+    assert!(std::mem::size_of::<nsa::PrefillParams>() == 256);
+    assert!(std::mem::align_of::<nsa::PrefillParams>() == 8);
+    assert!(std::mem::offset_of!(nsa::PrefillParams, pfa) == 0);
+    assert!(std::mem::offset_of!(nsa::PrefillParams, crs_kmin) == 168);
+    assert!(std::mem::offset_of!(nsa::PrefillParams, crs_kmax) == 176);
+    assert!(std::mem::offset_of!(nsa::PrefillParams, host_kv) == 184);
+    assert!(std::mem::offset_of!(nsa::PrefillParams, pt_host) == 192);
+    assert!(std::mem::offset_of!(nsa::PrefillParams, pf_sel_cid) == 200);
+    assert!(std::mem::offset_of!(nsa::PrefillParams, pf_sel_cnt) == 208);
+    assert!(std::mem::offset_of!(nsa::PrefillParams, pt_host_stride) == 216);
+    assert!(std::mem::offset_of!(nsa::PrefillParams, num_host_pages) == 220);
+    assert!(std::mem::offset_of!(nsa::PrefillParams, g_visit) == 224);
+    assert!(std::mem::offset_of!(nsa::PrefillParams, chunk_size) == 228);
+    assert!(std::mem::offset_of!(nsa::PrefillParams, w_loc) == 232);
+    assert!(std::mem::offset_of!(nsa::PrefillParams, sink_tokens) == 236);
+    assert!(std::mem::offset_of!(nsa::PrefillParams, pf_topk) == 240);
+    assert!(std::mem::offset_of!(nsa::PrefillParams, coarse_fallback) == 244);
+    assert!(std::mem::offset_of!(nsa::PrefillParams, log2_c) == 248);
     assert!(std::mem::size_of::<pmoe::Item>() == 16);
     assert!(std::mem::align_of::<pmoe::Item>() == 4);
     assert!(std::mem::offset_of!(pmoe::Item, e) == 0);
@@ -7003,6 +7497,496 @@ pub(crate) const RUST_LAYOUTS: &[crate::RustLayout] = &[
             (
                 "log2_c",
                 std::mem::offset_of!(tph::PrefillParams, log2_c),
+                std::mem::size_of::<f32>(),
+            ),
+        ],
+    },
+    crate::RustLayout {
+        name: "nsa::PoolParams",
+        size: std::mem::size_of::<nsa::PoolParams>(),
+        align: std::mem::align_of::<nsa::PoolParams>(),
+        fields: &[
+            (
+                "loc_k",
+                std::mem::offset_of!(nsa::PoolParams, loc_k),
+                std::mem::size_of::<DevPtr<Bf16>>(),
+            ),
+            (
+                "loc_v",
+                std::mem::offset_of!(nsa::PoolParams, loc_v),
+                std::mem::size_of::<DevPtr<Bf16>>(),
+            ),
+            (
+                "pt_loc",
+                std::mem::offset_of!(nsa::PoolParams, pt_loc),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "crs_k",
+                std::mem::offset_of!(nsa::PoolParams, crs_k),
+                std::mem::size_of::<DevPtr<u8>>(),
+            ),
+            (
+                "crs_v",
+                std::mem::offset_of!(nsa::PoolParams, crs_v),
+                std::mem::size_of::<DevPtr<u8>>(),
+            ),
+            (
+                "crs_kmin",
+                std::mem::offset_of!(nsa::PoolParams, crs_kmin),
+                std::mem::size_of::<DevPtr<u8>>(),
+            ),
+            (
+                "crs_kmax",
+                std::mem::offset_of!(nsa::PoolParams, crs_kmax),
+                std::mem::size_of::<DevPtr<u8>>(),
+            ),
+            (
+                "pt_crs",
+                std::mem::offset_of!(nsa::PoolParams, pt_crs),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "host_kv",
+                std::mem::offset_of!(nsa::PoolParams, host_kv),
+                std::mem::size_of::<DevPtr<u8>>(),
+            ),
+            (
+                "pt_host",
+                std::mem::offset_of!(nsa::PoolParams, pt_host),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "cache_tags",
+                std::mem::offset_of!(nsa::PoolParams, cache_tags),
+                std::mem::size_of::<DevPtr<u64>>(),
+            ),
+            (
+                "seg_slot",
+                std::mem::offset_of!(nsa::PoolParams, seg_slot),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "seg_pos",
+                std::mem::offset_of!(nsa::PoolParams, seg_pos),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "done_g",
+                std::mem::offset_of!(nsa::PoolParams, done_g),
+                std::mem::size_of::<DevPtr<u32>>(),
+            ),
+            (
+                "pt_loc_stride",
+                std::mem::offset_of!(nsa::PoolParams, pt_loc_stride),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "pt_crs_stride",
+                std::mem::offset_of!(nsa::PoolParams, pt_crs_stride),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "pt_host_stride",
+                std::mem::offset_of!(nsa::PoolParams, pt_host_stride),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "num_host_pages",
+                std::mem::offset_of!(nsa::PoolParams, num_host_pages),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "cache_sets_per_head",
+                std::mem::offset_of!(nsa::PoolParams, cache_sets_per_head),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "cache_lines_per_head",
+                std::mem::offset_of!(nsa::PoolParams, cache_lines_per_head),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "g_visit",
+                std::mem::offset_of!(nsa::PoolParams, g_visit),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "chunk_size",
+                std::mem::offset_of!(nsa::PoolParams, chunk_size),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "w_loc",
+                std::mem::offset_of!(nsa::PoolParams, w_loc),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "sink_tokens",
+                std::mem::offset_of!(nsa::PoolParams, sink_tokens),
+                std::mem::size_of::<i32>(),
+            ),
+        ],
+    },
+    crate::RustLayout {
+        name: "nsa::QuestParams",
+        size: std::mem::size_of::<nsa::QuestParams>(),
+        align: std::mem::align_of::<nsa::QuestParams>(),
+        fields: &[
+            (
+                "q",
+                std::mem::offset_of!(nsa::QuestParams, q),
+                std::mem::size_of::<DevPtr<u16>>(),
+            ),
+            (
+                "crs_kmin",
+                std::mem::offset_of!(nsa::QuestParams, crs_kmin),
+                std::mem::size_of::<DevPtr<u8>>(),
+            ),
+            (
+                "crs_kmax",
+                std::mem::offset_of!(nsa::QuestParams, crs_kmax),
+                std::mem::size_of::<DevPtr<u8>>(),
+            ),
+            (
+                "pt_crs",
+                std::mem::offset_of!(nsa::QuestParams, pt_crs),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "pt_host",
+                std::mem::offset_of!(nsa::QuestParams, pt_host),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "ctx",
+                std::mem::offset_of!(nsa::QuestParams, ctx),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "row0",
+                std::mem::offset_of!(nsa::QuestParams, row0),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "nrows",
+                std::mem::offset_of!(nsa::QuestParams, nrows),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "da_slot",
+                std::mem::offset_of!(nsa::QuestParams, da_slot),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "row_max",
+                std::mem::offset_of!(nsa::QuestParams, row_max),
+                std::mem::size_of::<DevPtr<u32>>(),
+            ),
+            (
+                "score_buf",
+                std::mem::offset_of!(nsa::QuestParams, score_buf),
+                std::mem::size_of::<DevPtr<u16>>(),
+            ),
+            (
+                "sel_cid",
+                std::mem::offset_of!(nsa::QuestParams, sel_cid),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "sel_loc",
+                std::mem::offset_of!(nsa::QuestParams, sel_loc),
+                std::mem::size_of::<DevPtr<u32>>(),
+            ),
+            (
+                "sel_cnt",
+                std::mem::offset_of!(nsa::QuestParams, sel_cnt),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "cache_tags",
+                std::mem::offset_of!(nsa::QuestParams, cache_tags),
+                std::mem::size_of::<DevPtr<u64>>(),
+            ),
+            (
+                "cache_lru",
+                std::mem::offset_of!(nsa::QuestParams, cache_lru),
+                std::mem::size_of::<DevPtr<u32>>(),
+            ),
+            (
+                "pt_stride",
+                std::mem::offset_of!(nsa::QuestParams, pt_stride),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "score_stride",
+                std::mem::offset_of!(nsa::QuestParams, score_stride),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "cache_sets_per_head",
+                std::mem::offset_of!(nsa::QuestParams, cache_sets_per_head),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "cache_lines_per_head",
+                std::mem::offset_of!(nsa::QuestParams, cache_lines_per_head),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "g_visit",
+                std::mem::offset_of!(nsa::QuestParams, g_visit),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "chunk_size",
+                std::mem::offset_of!(nsa::QuestParams, chunk_size),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "w_loc",
+                std::mem::offset_of!(nsa::QuestParams, w_loc),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "sink_tokens",
+                std::mem::offset_of!(nsa::QuestParams, sink_tokens),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "topk",
+                std::mem::offset_of!(nsa::QuestParams, topk),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "R",
+                std::mem::offset_of!(nsa::QuestParams, R),
+                std::mem::size_of::<i32>(),
+            ),
+        ],
+    },
+    crate::RustLayout {
+        name: "nsa::GatherParams",
+        size: std::mem::size_of::<nsa::GatherParams>(),
+        align: std::mem::align_of::<nsa::GatherParams>(),
+        fields: &[
+            (
+                "host_kv",
+                std::mem::offset_of!(nsa::GatherParams, host_kv),
+                std::mem::size_of::<DevPtr<u8>>(),
+            ),
+            (
+                "hbm_cache",
+                std::mem::offset_of!(nsa::GatherParams, hbm_cache),
+                std::mem::size_of::<DevPtr<u8>>(),
+            ),
+            (
+                "pt_host",
+                std::mem::offset_of!(nsa::GatherParams, pt_host),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "da_slot",
+                std::mem::offset_of!(nsa::GatherParams, da_slot),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "sel_cid",
+                std::mem::offset_of!(nsa::GatherParams, sel_cid),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "sel_loc",
+                std::mem::offset_of!(nsa::GatherParams, sel_loc),
+                std::mem::size_of::<DevPtr<u32>>(),
+            ),
+            (
+                "sel_cnt",
+                std::mem::offset_of!(nsa::GatherParams, sel_cnt),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "pt_stride",
+                std::mem::offset_of!(nsa::GatherParams, pt_stride),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "num_host_pages",
+                std::mem::offset_of!(nsa::GatherParams, num_host_pages),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "g_visit",
+                std::mem::offset_of!(nsa::GatherParams, g_visit),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "chunk_size",
+                std::mem::offset_of!(nsa::GatherParams, chunk_size),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "head_total_lines",
+                std::mem::offset_of!(nsa::GatherParams, head_total_lines),
+                std::mem::size_of::<i32>(),
+            ),
+        ],
+    },
+    crate::RustLayout {
+        name: "nsa::DecodeParams",
+        size: std::mem::size_of::<nsa::DecodeParams>(),
+        align: std::mem::align_of::<nsa::DecodeParams>(),
+        fields: &[
+            (
+                "da",
+                std::mem::offset_of!(nsa::DecodeParams, da),
+                std::mem::size_of::<da::Params>(),
+            ),
+            (
+                "da_slot",
+                std::mem::offset_of!(nsa::DecodeParams, da_slot),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "sel_cid",
+                std::mem::offset_of!(nsa::DecodeParams, sel_cid),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "sel_loc",
+                std::mem::offset_of!(nsa::DecodeParams, sel_loc),
+                std::mem::size_of::<DevPtr<u32>>(),
+            ),
+            (
+                "sel_cnt",
+                std::mem::offset_of!(nsa::DecodeParams, sel_cnt),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "hbm_cache",
+                std::mem::offset_of!(nsa::DecodeParams, hbm_cache),
+                std::mem::size_of::<DevPtr<u8>>(),
+            ),
+            (
+                "head_total_lines",
+                std::mem::offset_of!(nsa::DecodeParams, head_total_lines),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "chunk_size",
+                std::mem::offset_of!(nsa::DecodeParams, chunk_size),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "w_loc",
+                std::mem::offset_of!(nsa::DecodeParams, w_loc),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "sink_tokens",
+                std::mem::offset_of!(nsa::DecodeParams, sink_tokens),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "topk",
+                std::mem::offset_of!(nsa::DecodeParams, topk),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "coarse_fallback",
+                std::mem::offset_of!(nsa::DecodeParams, coarse_fallback),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "log2_c",
+                std::mem::offset_of!(nsa::DecodeParams, log2_c),
+                std::mem::size_of::<f32>(),
+            ),
+        ],
+    },
+    crate::RustLayout {
+        name: "nsa::PrefillParams",
+        size: std::mem::size_of::<nsa::PrefillParams>(),
+        align: std::mem::align_of::<nsa::PrefillParams>(),
+        fields: &[
+            (
+                "pfa",
+                std::mem::offset_of!(nsa::PrefillParams, pfa),
+                std::mem::size_of::<pfa::Params>(),
+            ),
+            (
+                "crs_kmin",
+                std::mem::offset_of!(nsa::PrefillParams, crs_kmin),
+                std::mem::size_of::<DevPtr<u8>>(),
+            ),
+            (
+                "crs_kmax",
+                std::mem::offset_of!(nsa::PrefillParams, crs_kmax),
+                std::mem::size_of::<DevPtr<u8>>(),
+            ),
+            (
+                "host_kv",
+                std::mem::offset_of!(nsa::PrefillParams, host_kv),
+                std::mem::size_of::<DevPtr<u8>>(),
+            ),
+            (
+                "pt_host",
+                std::mem::offset_of!(nsa::PrefillParams, pt_host),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "pf_sel_cid",
+                std::mem::offset_of!(nsa::PrefillParams, pf_sel_cid),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "pf_sel_cnt",
+                std::mem::offset_of!(nsa::PrefillParams, pf_sel_cnt),
+                std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "pt_host_stride",
+                std::mem::offset_of!(nsa::PrefillParams, pt_host_stride),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "num_host_pages",
+                std::mem::offset_of!(nsa::PrefillParams, num_host_pages),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "g_visit",
+                std::mem::offset_of!(nsa::PrefillParams, g_visit),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "chunk_size",
+                std::mem::offset_of!(nsa::PrefillParams, chunk_size),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "w_loc",
+                std::mem::offset_of!(nsa::PrefillParams, w_loc),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "sink_tokens",
+                std::mem::offset_of!(nsa::PrefillParams, sink_tokens),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "pf_topk",
+                std::mem::offset_of!(nsa::PrefillParams, pf_topk),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "coarse_fallback",
+                std::mem::offset_of!(nsa::PrefillParams, coarse_fallback),
+                std::mem::size_of::<i32>(),
+            ),
+            (
+                "log2_c",
+                std::mem::offset_of!(nsa::PrefillParams, log2_c),
                 std::mem::size_of::<f32>(),
             ),
         ],
@@ -17149,6 +18133,347 @@ impl Kernels {
         // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
         // the kernel's memory contract is the caller's (# Safety).
         unsafe { stream.launch(self.function(KernelId::TphPrefillLocalKernel1), cfg, &mut args) }
+    }
+
+    /// `nsa::pool_and_spill_kernel(nsa::PoolParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn nsa_pool_and_spill_kernel(&self, stream: &Stream, cfg: LaunchCfg, p: &nsa::PoolParams) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(p);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::NsaPoolAndSpillKernel), cfg, &mut args) }
+    }
+
+    /// `nsa::quest_rmax_decode_kernel(nsa::QuestParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn nsa_quest_rmax_decode_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        p: &nsa::QuestParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(p);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::NsaQuestRmaxDecodeKernel), cfg, &mut args) }
+    }
+
+    /// `nsa::quest_score_decode_kernel(nsa::QuestParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn nsa_quest_score_decode_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        p: &nsa::QuestParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(p);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::NsaQuestScoreDecodeKernel), cfg, &mut args) }
+    }
+
+    /// `nsa::quest_select_decode_kernel(nsa::QuestParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn nsa_quest_select_decode_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        p: &nsa::QuestParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(p);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::NsaQuestSelectDecodeKernel), cfg, &mut args) }
+    }
+
+    /// `nsa::uva_gather_cached_kernel(nsa::GatherParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn nsa_uva_gather_cached_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        p: &nsa::GatherParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(p);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::NsaUvaGatherCachedKernel), cfg, &mut args) }
+    }
+
+    /// `void nsa::decode_coarse_masked_kernel<false>(nsa::DecodeParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn nsa_decode_coarse_masked_kernel_false(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        np: &nsa::DecodeParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(np);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe {
+            stream.launch(
+                self.function(KernelId::NsaDecodeCoarseMaskedKernelFalse),
+                cfg,
+                &mut args,
+            )
+        }
+    }
+
+    /// `void nsa::decode_coarse_masked_kernel<true>(nsa::DecodeParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn nsa_decode_coarse_masked_kernel_true(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        np: &nsa::DecodeParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(np);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::NsaDecodeCoarseMaskedKernelTrue), cfg, &mut args) }
+    }
+
+    /// `nsa::decode_coarse_masked_kernel16(nsa::DecodeParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn nsa_decode_coarse_masked_kernel16(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        np: &nsa::DecodeParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(np);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::NsaDecodeCoarseMaskedKernel16), cfg, &mut args) }
+    }
+
+    /// `void nsa::decode_sparse_kernel<false>(nsa::DecodeParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn nsa_decode_sparse_kernel_false(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        np: &nsa::DecodeParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(np);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::NsaDecodeSparseKernelFalse), cfg, &mut args) }
+    }
+
+    /// `void nsa::decode_sparse_kernel<true>(nsa::DecodeParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn nsa_decode_sparse_kernel_true(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        np: &nsa::DecodeParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(np);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::NsaDecodeSparseKernelTrue), cfg, &mut args) }
+    }
+
+    /// `nsa::decode_sparse_kernel16(nsa::DecodeParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn nsa_decode_sparse_kernel16(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        np: &nsa::DecodeParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(np);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::NsaDecodeSparseKernel16), cfg, &mut args) }
+    }
+
+    /// `nsa::combine_kernel(nsa::DecodeParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn nsa_combine_kernel(&self, stream: &Stream, cfg: LaunchCfg, np: &nsa::DecodeParams) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(np);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::NsaCombineKernel), cfg, &mut args) }
+    }
+
+    /// `nsa::prefill_quest_topk_kernel(nsa::PrefillParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn nsa_prefill_quest_topk_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        np: &nsa::PrefillParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(np);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::NsaPrefillQuestTopkKernel), cfg, &mut args) }
+    }
+
+    /// `nsa::prefill_coarse_masked_kernel(nsa::PrefillParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn nsa_prefill_coarse_masked_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        np: &nsa::PrefillParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(np);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::NsaPrefillCoarseMaskedKernel), cfg, &mut args) }
+    }
+
+    /// `nsa::prefill_sparse_kernel(nsa::PrefillParams)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn nsa_prefill_sparse_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        np: &nsa::PrefillParams,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        args.value(np);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::NsaPrefillSparseKernel), cfg, &mut args) }
     }
 
     /// `k_bump(int*)` in `pack_drafter.cubin`.

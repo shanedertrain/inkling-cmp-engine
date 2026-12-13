@@ -35,6 +35,8 @@ pub const PFA_FAR_SMEM: u32 = 2 * (2 * 8192 + 16384) + 16;
 pub const PFA_FP8_SMEM: u32 = 2 * 8192 + 112 * 16 * 2 + 32768 + 4 * 16 * 74 * 2 + 16;
 /// prefill_attn_fp8_far<4, 2, 2> dynamic shared memory (`CfgFp8Far::SMEM` = 2 x 8192 + 32768 + 16).
 pub const PFA_FP8_FAR_SMEM: u32 = 2 * 8192 + 32768 + 16;
+/// nsa::prefill_quest_topk_kernel dynamic shared memory (`2*8192 + 32768 + 256 + 2048 = 51,456 B`, rounded to 52 KiB).
+pub const NSA_PF_QUEST_SMEM: u32 = 52 * 1024;
 /// moe_gemm2<NVFP4B, *, 3, 8> shared memory (`Cfg2::SMEM`: 3 x (16384 + 4 x 2048 + 4 x 512) + 128 x 8).
 pub const MOE_SMEM_NVFP4: u32 = 3 * (16384 + 8192 + 2048) + 1024;
 /// moe_gemm2<NVFP4_N1S1, *, 3, 8> shared memory (`Cfg2::SMEM`: 3 x (16384 + 4 x 2048 + 4 x 256) + 128 x 8).
@@ -2693,6 +2695,157 @@ impl Dev<'_> {
                 self.k
                     .tph_prefill_local_kernel_0(self.st, cfg([nitems, 8, 1], 128, PFA_SMEM), p)
             }
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------ NSA paged-KV
+
+    /// `nsa::pool_and_spill_kernel`: pools `[done_g[slot]..end_g(seg_pos[s]))` from BF16 local KV into HBM FP8
+    /// coarse+Quest arrays and spills exact BF16 chunks to pinned `DEVICEMAP` host backing store, invalidating any
+    /// matching HBM cache line tags.
+    pub fn nsa_pool_and_spill(&self, p: &nsa::PoolParams, nseg: usize, chunk_ctas: usize) -> Result<()> {
+        if nseg == 0 || chunk_ctas == 0 {
+            return Ok(());
+        }
+        // SAFETY: `pt_loc`, `pt_crs`, and `pt_host` map every page in `[done_g[slot]*C .. seg_pos[s]-w_loc)` inside
+        // the visit's BF16 local ring/scratch, FP8 coarse/Quest pools, and pinned DEVICEMAP host pool; `done_g` is
+        // read-only across all CTAs so concurrent heads and chunk CTAs have no data races.
+        unsafe {
+            self.k
+                .nsa_pool_and_spill_kernel(self.st, cfg([chunk_ctas, KVH, nseg], 128, 0), p)
+        }
+    }
+
+    /// Stage-1 per-head Quest decode scorer (2-pass exact row-max normalized) + deterministic radix top-K selector
+    /// and per-`(slot, head)` 4-way HBM cache allocator.
+    pub fn nsa_quest_decode(&self, p: &nsa::QuestParams, n: usize, score_blks: usize) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        // SAFETY: `p.q` holds all decode query rows `[row0..row0+R)`, `p.crs_kmin`/`p.crs_kmax` hold every far chunk
+        // addressed by decode-order `p.pt_crs`, `p.row_max` holds `[max_slots][8][48]` ordered u32 (zeroed before
+        // launch and reset to 0 by `quest_select`), `p.score_buf` (`da_opart` alias) holds `[n][8][score_stride]`
+        // ordered u16 scores, and `p.cache_tags`/`p.cache_lru`/`p.sel_*` are sized for `[max_slots][8]` in
+        // `Activations::nsa`.
+        unsafe {
+            if score_blks > 0 {
+                self.k
+                    .nsa_quest_rmax_decode_kernel(self.st, cfg([score_blks, KVH, n], 128, 0), p)?;
+                self.k
+                    .nsa_quest_score_decode_kernel(self.st, cfg([score_blks, KVH, n], 128, 0), p)?;
+            }
+            self.k
+                .nsa_quest_select_decode_kernel(self.st, cfg([1, KVH, n], 256, 0), p)
+        }
+    }
+
+    /// Stage-2 zero-copy PCIe UVA gather of missed per-head BF16 chunks into the HBM hot-chunk cache / overflow lines.
+    pub fn nsa_uva_gather_cached(&self, p: &nsa::GatherParams, n: usize, max_sel: usize) -> Result<()> {
+        if n == 0 || max_sel == 0 {
+            return Ok(());
+        }
+        // SAFETY: every CTA `(k, g, s)` with `k < sel_cnt[s*8+g]` and `NEED_COPY_BIT` set copies one contiguous exact
+        // BF16 per-head chunk (`2 * C * 128 * 2` bytes = 8 KiB at C=16) from pinned DEVICEMAP `host_kv` via
+        // decode-order `pt_host` into `(slot, g)`'s exclusively assigned `hbm_cache` (or collision-free overflow) line.
+        unsafe {
+            self.k
+                .nsa_uva_gather_cached_kernel(self.st, cfg([max_sel, KVH, n], 128, 0), p)
+        }
+    }
+
+    /// 3-branch NSA decode/verify attention: masked FP8 coarse + unmodified BF16 local (`tph::decode_local<0,*>`) +
+    /// exact BF16 sparse (HBM cache) + 3-branch config-B combine (`1 <= R <= 16`).
+    #[expect(clippy::too_many_arguments, reason = "3-branch NSA decode launch parameters")]
+    pub fn nsa_decode_attn(
+        &self,
+        p_crs: &nsa::DecodeParams,
+        p_loc: &tph::DecodeParams,
+        p_sp: &nsa::DecodeParams,
+        n: usize,
+        grid_x_crs: usize,
+        grid_x_loc: usize,
+        grid_x_sp: usize,
+    ) -> Result<()> {
+        let r = usize::try_from(p_sp.da.R).unwrap_or(0);
+        if !(1..=16).contains(&r) || n == 0 {
+            return Err(CudaError::Bounds {
+                what: "nsa_decode_attn",
+                detail: format!("R = {r}, n = {n}"),
+            });
+        }
+        let nw = crate::engine::meta::da_variant(r);
+        // SAFETY: `p_crs` writes unscaled FP32 partials `[0..nch_c)` (pre-scaled by 256.0f), unmodified
+        // `tph::decode_local_kernel<0,*>` writes BF16 partials `[nch_c..nch_c+nch_l)`, `p_sp` reads HBM hot-chunk
+        // cache lines assigned by `quest_select` and writes BF16 partials `[nch_c+nch_l..nch_c+nch_l+nch_s)`, all
+        // bounded by `da_opart`, and `nsa::combine_kernel` merges all `nch_c + nch_l + nch_s <= max_chunks` partials.
+        unsafe {
+            if nw > 3 {
+                let cc = cfg([grid_x_crs.max(1), 8, n], 4 * 32, DA_SMEM16);
+                let cl = cfg([grid_x_loc.max(1), 8, n], 4 * 32, DA_SMEM16);
+                let cs = cfg([grid_x_sp.max(1), 8, n], 4 * 32, DA_SMEM16);
+                self.k.nsa_decode_coarse_masked_kernel16(self.st, cc, p_crs)?;
+                self.k.tph_decode_local_kernel16_0(self.st, cl, p_loc)?;
+                self.k.nsa_decode_sparse_kernel16(self.st, cs, p_sp)?;
+            } else {
+                let cc = cfg([grid_x_crs.max(1), 8, n], 4 * 32, DA_SMEM);
+                let cl = cfg([grid_x_loc.max(1), 8, n], 4 * 32, DA_SMEM);
+                let cs = cfg([grid_x_sp.max(1), 8, n], 4 * 32, DA_SMEM);
+                if nw > 1 {
+                    self.k.nsa_decode_coarse_masked_kernel_true(self.st, cc, p_crs)?;
+                    self.k.tph_decode_local_kernel_0_true(self.st, cl, p_loc)?;
+                    self.k.nsa_decode_sparse_kernel_true(self.st, cs, p_sp)?;
+                } else {
+                    self.k.nsa_decode_coarse_masked_kernel_false(self.st, cc, p_crs)?;
+                    self.k.tph_decode_local_kernel_0_false(self.st, cl, p_loc)?;
+                    self.k.nsa_decode_sparse_kernel_false(self.st, cs, p_sp)?;
+                }
+            }
+            self.k.nsa_combine_kernel(self.st, cfg([DA_G * r, 8, n], 128, 0), p_sp)
+        }
+    }
+
+    /// Prefill Stage-1 Tensor-Core Quest Top-K selector (`nsa::prefill_quest_topk_kernel`): selects exact BF16 sink
+    /// plus up to `k_far` sorted far chunk IDs (`<= 128` total) independently per `(tile, KV head)` into
+    /// `pf_sel_cid[tile_id*8 + g]` / `pf_sel_cnt[tile_id*8 + g]`.
+    pub fn nsa_prefill_quest_topk(&self, p: &nsa::PrefillParams, n_sparse_tiles: usize) -> Result<()> {
+        if n_sparse_tiles == 0 {
+            return Ok(());
+        }
+        // SAFETY: `p.pfa.items[0..n_sparse_tiles)` / `items2` are generated by `meta::pa_nsa_items` with `tile_id <
+        // pa_tiles_cap`; `p.pfa.page_table` (`nb.pt_crs`) maps all coarse/Quest pages; SMEM `NSA_PF_QUEST_SMEM` set at
+        // engine startup.
+        unsafe {
+            self.k
+                .nsa_prefill_quest_topk_kernel(self.st, cfg([n_sparse_tiles, KVH, 1], 128, NSA_PF_QUEST_SMEM), p)
+        }
+    }
+
+    /// Prefill Branch C: masked FP8 coarse FAR attention (`nsa::prefill_coarse_masked_kernel`), pre-scaling FP8
+    /// accumulators by `256.0f` before writing shared unscaled partials into `p.pfa.ws`.
+    pub fn nsa_prefill_coarse_masked(&self, p: &nsa::PrefillParams, nitems: usize) -> Result<()> {
+        if nitems == 0 {
+            return Ok(());
+        }
+        // SAFETY: `p.pfa.items[0..nitems)` are coarse split work items from `meta::pa_nsa_items`, masking out
+        // `pf_sel_cid[tile_id, 0..pf_sel_cnt[tile_id])` and sharing `p.pfa.ws`/`p.pfa.cnt` with sparse and local.
+        unsafe {
+            self.k
+                .nsa_prefill_coarse_masked_kernel(self.st, cfg([nitems, 8, 1], 128, PFA_FP8_FAR_SMEM), p)
+        }
+    }
+
+    /// Prefill Branch B: exact BF16 sparse attention (`nsa::prefill_sparse_kernel`), streaming selected chunks directly
+    /// from pinned `DEVICEMAP` host backing store via coalesced `uint4` loads and merging into `p.pfa.ws`/`p.pfa.cnt`.
+    pub fn nsa_prefill_sparse(&self, p: &nsa::PrefillParams, nitems: usize) -> Result<()> {
+        if nitems == 0 {
+            return Ok(());
+        }
+        // SAFETY: `p.pfa.items[0..nitems)` are sparse tile work items from `meta::pa_nsa_items` whose `pf_sel_cid` /
+        // `pf_sel_cnt` were populated by `nsa_prefill_quest_topk`, reading exact BF16 chunks from `host_kv` via
+        // call-order `pt_host` and merging unscaled float32 partials into `p.pfa.ws`/`p.pfa.cnt`.
+        unsafe {
+            self.k
+                .nsa_prefill_sparse_kernel(self.st, cfg([nitems, 8, 1], 128, PFA_FAR_SMEM), p)
         }
     }
 

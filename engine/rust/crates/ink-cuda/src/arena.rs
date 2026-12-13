@@ -6,6 +6,7 @@
 //! names it.
 
 use std::any::Any;
+use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::ops::Range;
 use std::rc::Rc;
@@ -360,6 +361,165 @@ impl<T> std::fmt::Debug for DevPtr<T> {
 unsafe impl<T: 'static> bytemuck::Zeroable for DevPtr<T> {}
 // SAFETY: as above: no padding, every bit pattern is a valid (if possibly meaningless) address value, Copy, 'static.
 unsafe impl<T: 'static> Pod for DevPtr<T> {}
+
+/// Page-locked host memory mapped into the GPU's UVA address space (`CU_MEMHOSTALLOC_DEVICEMAP`).
+#[derive(Debug)]
+pub(crate) struct HostAllocation {
+    host_ptr: *mut c_void,
+    dev_ptr: sys::CUdeviceptr,
+    bytes: usize,
+    ctx: Arc<CudaContext>,
+}
+
+impl Drop for HostAllocation {
+    fn drop(&mut self) {
+        self.ctx.record_err(self.ctx.bind_to_thread());
+        self.ctx.record_err(self.ctx.synchronize());
+        // SAFETY: host_ptr came from cuMemHostAlloc in PinnedHostBuf::new_mapped and is freed once here after the
+        // context is synchronized so no queued kernels or graphs can access dev_ptr afterwards.
+        let status = unsafe { sys::cuMemFreeHost(self.host_ptr) };
+        if status != sys::CUresult::CUDA_SUCCESS {
+            self.ctx.record_err::<()>(Err(cudarc::driver::DriverError(status)));
+        }
+    }
+}
+
+/// NUMA-pinned host backing buffer mapped into the device address space for zero-copy GPU kernels over PCIe.
+///
+/// Kept separate from pageable `&[T]` slices passed to [`Stream::htod`] / [`Stream::dtoh`] so pageable-staging safety
+/// assumptions remain intact.
+#[derive(Debug, Clone)]
+pub struct PinnedHostBuf {
+    alloc: Rc<HostAllocation>,
+    numa_node: Option<u32>,
+    numa_bound: bool,
+}
+
+impl PinnedHostBuf {
+    /// Allocates `bytes` of page-locked, device-mapped host memory (`CU_MEMHOSTALLOC_DEVICEMAP`), best-effort bound
+    /// to the GPU's local NUMA node via Linux `set_mempolicy` when permitted by the process's seccomp policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CudaError::Bounds`] if `bytes == 0`, or the CUDA driver error on allocation/mapping failure.
+    pub fn new_mapped(ctx: &Context, bytes: usize) -> Result<Self> {
+        if bytes == 0 {
+            return Err(CudaError::Bounds {
+                what: "PinnedHostBuf::new_mapped",
+                detail: "size must be non-zero".into(),
+            });
+        }
+        ctx.raw().bind_to_thread().map_err(driver("cuCtxSetCurrent"))?;
+        let numa_node = ctx.pci_numa_node();
+        let numa_bound = numa_node.is_some_and(try_bind_numa_node);
+        let mut host_ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: context is current on this thread; host_ptr is a valid out-pointer; bytes > 0.
+        let st_alloc = unsafe { sys::cuMemHostAlloc(&mut host_ptr, bytes, sys::CU_MEMHOSTALLOC_DEVICEMAP) };
+        if numa_bound {
+            reset_numa_policy();
+        }
+        crate::error::check_driver("cuMemHostAlloc", st_alloc)?;
+        let mut dev_ptr: sys::CUdeviceptr = 0;
+        // SAFETY: host_ptr was just allocated with CU_MEMHOSTALLOC_DEVICEMAP and is valid until cuMemFreeHost.
+        let st_dev = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev_ptr, host_ptr, 0) };
+        if let Err(err) = crate::error::check_driver("cuMemHostGetDevicePointer", st_dev) {
+            // SAFETY: host_ptr came from cuMemHostAlloc above and is not owned by any HostAllocation yet.
+            let _ = unsafe { sys::cuMemFreeHost(host_ptr) };
+            return Err(err);
+        }
+        let alloc = Rc::new(HostAllocation {
+            host_ptr,
+            dev_ptr,
+            bytes,
+            ctx: ctx.raw().clone(),
+        });
+        Ok(Self {
+            alloc,
+            numa_node,
+            numa_bound,
+        })
+    }
+
+    /// Size of the pinned backing store in bytes.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.alloc.bytes
+    }
+
+    /// Detected NUMA node of the GPU's PCIe root complex (from Linux sysfs), if available.
+    #[must_use]
+    pub fn numa_node(&self) -> Option<u32> {
+        self.numa_node
+    }
+
+    /// Whether `set_mempolicy(MPOL_BIND)` succeeded before `cuMemHostAlloc`.
+    #[must_use]
+    pub fn numa_bound(&self) -> bool {
+        self.numa_bound
+    }
+
+    /// Typed device-mapped address for by-value GPU kernel parameter structs.
+    #[must_use]
+    pub fn ptr<T: Pod>(&self) -> DevPtr<T> {
+        DevPtr {
+            addr: self.alloc.dev_ptr,
+            _t: PhantomData,
+        }
+    }
+
+    /// Keep-alive handle for CUDA graph captures referencing [`PinnedHostBuf::ptr`].
+    pub(crate) fn keep_alive(&self) -> Rc<dyn Any> {
+        self.alloc.clone()
+    }
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn try_bind_numa_node(node: u32) -> bool {
+    if node >= 64 {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    const SYS_SET_MEMPOLICY: std::ffi::c_long = 238;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_SET_MEMPOLICY: std::ffi::c_long = 237;
+    const MPOL_BIND: std::ffi::c_int = 2;
+    unsafe extern "C" {
+        fn syscall(num: std::ffi::c_long, ...) -> std::ffi::c_long;
+    }
+    let mask: std::ffi::c_ulong = 1u64.wrapping_shl(node) as std::ffi::c_ulong;
+    let maxnode: std::ffi::c_ulong = 64;
+    // SAFETY: Linux set_mempolicy(MPOL_BIND, &mask, 64) reads one valid c_ulong bitmask from the stack.
+    unsafe { syscall(SYS_SET_MEMPOLICY, MPOL_BIND, &mask as *const std::ffi::c_ulong, maxnode) == 0 }
+}
+
+#[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+fn try_bind_numa_node(_node: u32) -> bool {
+    false
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn reset_numa_policy() {
+    #[cfg(target_arch = "x86_64")]
+    const SYS_SET_MEMPOLICY: std::ffi::c_long = 238;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_SET_MEMPOLICY: std::ffi::c_long = 237;
+    const MPOL_DEFAULT: std::ffi::c_int = 0;
+    unsafe extern "C" {
+        fn syscall(num: std::ffi::c_long, ...) -> std::ffi::c_long;
+    }
+    // SAFETY: Linux set_mempolicy(MPOL_DEFAULT, NULL, 0) restores the thread's default allocation policy.
+    let _ = unsafe {
+        syscall(
+            SYS_SET_MEMPOLICY,
+            MPOL_DEFAULT,
+            std::ptr::null::<std::ffi::c_ulong>(),
+            0 as std::ffi::c_ulong,
+        )
+    };
+}
+
+#[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+fn reset_numa_policy() {}
 
 #[cfg(test)]
 mod tests {

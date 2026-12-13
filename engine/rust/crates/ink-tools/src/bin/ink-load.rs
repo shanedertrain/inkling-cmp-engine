@@ -121,6 +121,7 @@ fn main() -> Result<()> {
         logit_rows_max: a.logit_rows,
         kv_fp8: false,
         tph: None,
+        nsa: None,
     };
     fs::create_dir(&a.out).with_context(|| format!("creating {} (must not exist)", a.out.display()))?;
     let identity = Identity::new(

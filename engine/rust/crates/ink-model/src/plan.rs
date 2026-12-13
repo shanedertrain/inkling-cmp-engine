@@ -129,6 +129,23 @@ pub struct TargetPhotonPlan {
     pub num_crs_pages: usize,
 }
 
+/// NSA Paged-KV pool parameters for [`MemConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NsaKvPlan {
+    /// Tokens per chunk (`8` or `16`).
+    pub chunk_size: usize,
+    /// Far exact BF16 chunks selected per KV head per step (`1..=128`, clamped to `128 - sink_g`).
+    pub topk: usize,
+    /// Maximum total exact BF16 chunks selected per KV head (`sink_g + k_far <= 128`).
+    pub max_sel: usize,
+    /// Coarse FP8 HBM pages allocated per global visit (`8` visits total).
+    pub num_crs_pages: usize,
+    /// Number of 4-way sets per `(slot, KV head)` in the GPU HBM hot-chunk cache (power of two).
+    pub cache_sets_per_head: usize,
+    /// Total persistent 4-way cache lines per `(slot, KV head)` (`cache_sets_per_head * 4`).
+    pub cache_lines_per_head: usize,
+}
+
 /// Sizes that shape the plan (`EngineConfig`; defaults as in `ink_rt.h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemConfig {
@@ -144,8 +161,10 @@ pub struct MemConfig {
     pub logit_rows_max: usize,
     /// Store global-layer K/V cache in FP8 E4M3 (1 byte/elem instead of 2; SWA rings stay bf16).
     pub kv_fp8: bool,
-    /// Opt-in Frozen-Backbone Target-PHOTON KV compression plan (`None` = all 8 global visits uncompressed).
+    /// Opt-in Frozen-Backbone Target-PHOTON KV compression plan (`None` = disabled).
     pub tph: Option<TargetPhotonPlan>,
+    /// Opt-in 3-branch NSA Paged-KV plan (`None` = disabled; mutually exclusive with `tph`).
+    pub nsa: Option<NsaKvPlan>,
 }
 
 impl Default for MemConfig {
@@ -158,6 +177,7 @@ impl Default for MemConfig {
             logit_rows_max: 128,
             kv_fp8: false,
             tph: None,
+            nsa: None,
         }
     }
 }
@@ -352,6 +372,56 @@ pub struct TargetPhotonBuffers<A: Alloc> {
     pub pa_items2: A::Buf<u8>,
 }
 
+/// Device buffers allocated only when opt-in 3-branch NSA Paged-KV is enabled (`0` arena bytes when disabled).
+#[allow(missing_docs)]
+pub struct NsaKvBuffers<A: Alloc> {
+    /// Paged FP8 E4M3 coarse+Quest index `[8][num_crs_pages][PAGE_ELEMS]` (`k_mean`, `v_mean`, `k_mid`, `k_rad`).
+    pub crs_kpool: A::Buf<u8>,
+    pub crs_vpool: A::Buf<u8>,
+    pub crs_kmin: A::Buf<u8>,
+    pub crs_kmax: A::Buf<u8>,
+    /// Persistent exact BF16 local rings `[8][max_slots][2]` + shared `[swa_scratch_pages]` K/V.
+    pub loc_kring: A::Buf<Bf16>,
+    pub loc_vring: A::Buf<Bf16>,
+    /// Per-`(slot, head)` 4-way HBM hot-chunk cache + `max_sel` overflow lines `[max_slots][8][lines+max_sel][head_chunk_bytes]`.
+    pub hbm_cache: A::Buf<u8>,
+    /// Per-`(slot, head)` persistent cache tags `[max_slots][8][cache_lines_per_head]` (`u64::MAX` = empty).
+    pub cache_tags: A::Buf<u64>,
+    /// Per-`(slot, head)` 4-way LRU rotation state `[max_slots][8][cache_sets_per_head]`.
+    pub cache_lru: A::Buf<u32>,
+    /// Coarse page table `[2 * max_slots][KPT]` (call-order + decode-order).
+    pub pt_crs: A::Buf<i32>,
+    /// Per-global-visit local page table for prefill-carrying calls `[8][max_slots][KPT]`.
+    pub pt_loc_pf: A::Buf<i32>,
+    /// Dual-watermark pooled chunk counts `[2 * max_slots]`.
+    pub done_g: A::Buf<u32>,
+    /// Call-order segment start (`pos0`) and end (`pos0 + m`) positions (`[max_slots]`).
+    pub seg_pos0: A::Buf<i32>,
+    pub seg_end: A::Buf<i32>,
+    /// Decode-order slot indices (`[max_slots]`), aligned with `da_ctx`.
+    pub da_slot: A::Buf<i32>,
+    /// Decode Quest per-`(slot, head, r*3+gh)` ordered u32 max score `[max_slots][8][48]` (zeroed between steps).
+    pub row_max: A::Buf<u32>,
+    /// Decode per-`(slot, head)` selected sorted chunk IDs `[max_slots][8][128]`.
+    pub sel_cid: A::Buf<i32>,
+    /// Decode per-`(slot, head)` selected HBM cache/overflow line index | `NEED_COPY_BIT` `[max_slots][8][128]`.
+    pub sel_loc: A::Buf<u32>,
+    /// Decode per-`(slot, head)` effective selected chunk count `[max_slots][8]`.
+    pub sel_cnt: A::Buf<i32>,
+    /// Prefill per-`(tile, head)` selected sorted chunk IDs `[pa_tiles_cap][8][128]`.
+    pub pf_sel_cid: A::Buf<i32>,
+    /// Prefill per-`(tile, head)` effective selected chunk count `[pa_tiles_cap][8]`.
+    pub pf_sel_cnt: A::Buf<i32>,
+    /// Prefill-attention work items, sparse items, and arrival counters.
+    pub pa_cnt: A::Buf<i32>,
+    pub pa_items: A::Buf<u8>,
+    pub pa_items2: A::Buf<u8>,
+    pub pa_sparse_items: A::Buf<u8>,
+    pub pa_sparse_items2: A::Buf<u8>,
+    /// Maximum far-chunk capacity per slot for aliasing `score_buf` (`ordered u16 [max_slots][8][max_chunks]`) in `da_opart`.
+    pub max_chunks_per_slot: usize,
+}
+
 /// Every buffer of `Engine::alloc`. Persistent buffers are taken directly from `ar`; lifetime-disjoint per-visit
 /// scratch buffers are typed views into `scratch_pool`.
 #[allow(missing_docs)]
@@ -466,6 +536,8 @@ pub struct Activations<A: Alloc> {
     pub mx_work: A::Buf<Bf16>,
     /// Optional Target-PHOTON KV compression pools & metadata (`None` when disabled: zero arena bytes).
     pub tph: Option<TargetPhotonBuffers<A>>,
+    /// Optional 3-branch NSA Paged-KV pools & metadata (`None` when disabled: zero arena bytes).
+    pub nsa: Option<NsaKvBuffers<A>>,
 }
 
 impl<A: Alloc> Activations<A> {
@@ -490,7 +562,11 @@ impl<A: Alloc> Activations<A> {
         let (t, s) = (c.t_max, c.max_slots);
         let da_chunks = decode_chunks_cap(max_session_tokens);
         let kv_elem = if c.kv_fp8 { 1 } else { 2 };
-        let full_visits = FULL_VISITS - c.tph.map_or(0, |tp| tp.n_comp);
+        let full_visits = if c.nsa.is_some() {
+            0
+        } else {
+            FULL_VISITS - c.tph.map_or(0, |tp| tp.n_comp)
+        };
         let kv_bytes = (full_visits * c.num_pages * PAGE_ELEMS * kv_elem).max(if full_visits == 0 { 1 } else { 0 });
         let kpool = ar.take::<u8>(kv_bytes, "kpool")?;
         let vpool = ar.take::<u8>(kv_bytes, "vpool")?;
@@ -588,7 +664,11 @@ impl<A: Alloc> Activations<A> {
         let off_kx_work = ov_b1.alloc::<Bf16>(t * KD);
         let off_vx_work = ov_b1.alloc::<Bf16>(t * KD);
 
-        let da_opart_floats = s * 8 * da_chunks * 48 * 128;
+        let nsa_score_floats = c.nsa.map_or(0, |np| {
+            let max_ch = max_session_tokens.div_ceil(np.chunk_size);
+            s * KVH * max_ch
+        });
+        let da_opart_floats = (s * 8 * da_chunks * 48 * 128).max(nsa_score_floats);
         let da_ml_pairs = s * 8 * da_chunks * 48;
         let mut ov_b2 = ov_b;
         let off_da_opart = ov_b2.alloc::<f32>(da_opart_floats);
@@ -686,6 +766,70 @@ impl<A: Alloc> Activations<A> {
             None
         };
 
+        let nsa = if let Some(np) = c.nsa {
+            let crs_bytes = FULL_VISITS * np.num_crs_pages * PAGE_ELEMS;
+            let crs_kpool = ar.take::<u8>(crs_bytes, "nsa crs kpool")?;
+            let crs_vpool = ar.take::<u8>(crs_bytes, "nsa crs vpool")?;
+            let crs_kmin = ar.take::<u8>(crs_bytes, "nsa crs kmin")?;
+            let crs_kmax = ar.take::<u8>(crs_bytes, "nsa crs kmax")?;
+            let loc_pages = FULL_VISITS * s * c.ring_pages() + c.swa_scratch_pages();
+            let loc_kring = ar.take::<Bf16>(loc_pages * PAGE_ELEMS, "nsa loc kring")?;
+            let loc_vring = ar.take::<Bf16>(loc_pages * PAGE_ELEMS, "nsa loc vring")?;
+            let head_chunk_bytes = 2 * np.chunk_size * HD * 2;
+            let head_total_lines = np.cache_lines_per_head + np.max_sel;
+            let hbm_cache = ar.take::<u8>(s * KVH * head_total_lines * head_chunk_bytes, "nsa hbm cache")?;
+            let cache_tags = ar.take::<u64>(s * KVH * np.cache_lines_per_head, "nsa cache tags")?;
+            let cache_lru = ar.take::<u32>(s * KVH * np.cache_sets_per_head, "nsa cache lru")?;
+            let pt_crs = ar.take::<i32>(s * KPT * 2, "nsa pt crs")?;
+            let pt_loc_pf = ar.take::<i32>(FULL_VISITS * s * KPT, "nsa pt loc pf")?;
+            let done_g = ar.take::<u32>(2 * s, "nsa done_g")?;
+            let seg_pos0 = ar.take::<i32>(s, "nsa seg_pos0")?;
+            let seg_end = ar.take::<i32>(s, "nsa seg_end")?;
+            let da_slot = ar.take::<i32>(s, "nsa da_slot")?;
+            let row_max = ar.take::<u32>(s * KVH * 48, "nsa row_max")?;
+            let sel_cid = ar.take::<i32>(s * KVH * crate::nsa_kv::MAX_DECODE_TOPK, "nsa sel_cid")?;
+            let sel_loc = ar.take::<u32>(s * KVH * crate::nsa_kv::MAX_DECODE_TOPK, "nsa sel_loc")?;
+            let sel_cnt = ar.take::<i32>(s * KVH, "nsa sel_cnt")?;
+            let pf_sel_cid = ar.take::<i32>(pa_tiles_cap * KVH * crate::nsa_kv::PREFILL_TOPK, "nsa pf_sel_cid")?;
+            let pf_sel_cnt = ar.take::<i32>(pa_tiles_cap * KVH, "nsa pf_sel_cnt")?;
+            let pa_cnt = ar.take::<i32>(pa_tiles_cap * 8, "nsa pa cnt")?;
+            let pa_items = ar.take::<u8>(pa_items_cap * INT4_BYTES, "nsa pa items")?;
+            let pa_items2 = ar.take::<u8>(pa_items_cap * INT4_BYTES, "nsa pa items2")?;
+            let pa_sparse_items = ar.take::<u8>(pa_tiles_cap * INT4_BYTES, "nsa pa sparse items")?;
+            let pa_sparse_items2 = ar.take::<u8>(pa_tiles_cap * INT4_BYTES, "nsa pa sparse items2")?;
+            Some(NsaKvBuffers {
+                crs_kpool,
+                crs_vpool,
+                crs_kmin,
+                crs_kmax,
+                loc_kring,
+                loc_vring,
+                hbm_cache,
+                cache_tags,
+                cache_lru,
+                pt_crs,
+                pt_loc_pf,
+                done_g,
+                seg_pos0,
+                seg_end,
+                da_slot,
+                row_max,
+                sel_cid,
+                sel_loc,
+                sel_cnt,
+                pf_sel_cid,
+                pf_sel_cnt,
+                pa_cnt,
+                pa_items,
+                pa_items2,
+                pa_sparse_items,
+                pa_sparse_items2,
+                max_chunks_per_slot: max_session_tokens.div_ceil(np.chunk_size),
+            })
+        } else {
+            None
+        };
+
         Ok(Activations {
             kpool,
             vpool,
@@ -778,6 +922,7 @@ impl<A: Alloc> Activations<A> {
             my,
             mx_work,
             tph,
+            nsa,
         })
     }
 }
@@ -984,6 +1129,49 @@ mod tests {
         assert!(
             saved > 9 * GIB,
             "expected >9 GiB savings on 1024 BF16 pages, got {saved}"
+        );
+    }
+
+    #[test]
+    fn nsa_paged_kv_enables_16x_1m_single_card_hbm_budget() {
+        use crate::nsa_kv::NsaKvSpec;
+        let spec = NsaKvSpec::try_new(16, 64, 512, 512, true).expect("valid nsa spec");
+        // 16 x 1M = 16,384 logical global pages -> ~32 GiB HBM coarse+Quest (vs 512 GiB dense BF16!)
+        let np = NsaKvPlan {
+            chunk_size: spec.chunk_size,
+            topk: spec.topk,
+            max_sel: spec.max_sel(),
+            num_crs_pages: spec.coarse_pages_cap(16_384, 16),
+            cache_sets_per_head: spec.cache_sets_per_head(16),
+            cache_lines_per_head: spec.cache_lines_per_head(16),
+        };
+        let cfg = MemConfig {
+            max_slots: 16,
+            num_pages: 16_384,
+            t_max: 4352,
+            max_chunk: 4096,
+            logit_rows_max: 256,
+            kv_fp8: false,
+            tph: None,
+            nsa: Some(np),
+        };
+        let cap = cfg.arena_bytes_capped(1_048_576);
+        let mut p = ArenaPlan::new(cap);
+        let a = Activations::alloc_with_cap(&mut p, &cfg, 1_048_576).expect("nsa arena alloc");
+        let nb = a.nsa.expect("nsa buffers allocated");
+        // Dense global pool is 0 bytes (only alignment placeholders) when NSA is active.
+        assert!(
+            a.kring <= 512,
+            "expected empty dense global pool, got kring offset {}",
+            a.kring
+        );
+        // Score buffer fits inside da_opart alias: 16 slots * 8 heads * 65536 chunks * 2 bytes = 16 MiB <= da_opart.
+        assert!(a.da_opart_floats * 4 >= 16 * 8 * nb.max_chunks_per_slot * 2);
+        // Entire 16 x 1M engine arena (weights + 40 SWA rings + 8 NSA coarse+Quest + HBM cache + scratch) fits in 76 GiB!
+        assert!(
+            cap < 68 * GIB,
+            "expected 16x1M NSA arena < 68 GiB, got {:.2} GiB",
+            cap as f64 / GIB as f64
         );
     }
 }

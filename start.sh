@@ -80,7 +80,7 @@ PY
 
 auto_pages() {
   local vram_mib="$1" ecc_on="$2"
-  python3 - "$vram_mib" "$ecc_on" "$KV_FP8" "$SLOTS" "$CHUNK" "$DFLASH2_DIR" "$MAX_CTX" "$TARGET_PHOTON" "$TARGET_PHOTON_PROFILE" <<'PY'
+  python3 - "$vram_mib" "$ecc_on" "$KV_FP8" "$SLOTS" "$CHUNK" "$DFLASH2_DIR" "$MAX_CTX" "$TARGET_PHOTON" "$TARGET_PHOTON_PROFILE" "$NSA_PAGED_KV" "$NSA_CHUNK" "$NSA_HOST_GIB" "$NSA_HBM_CACHE_MIB" <<'PY'
 import json, os, sys
 
 vram_mib = int(sys.argv[1])
@@ -92,6 +92,10 @@ df2_dir = sys.argv[6]
 max_ctx = int(sys.argv[7])
 tph_path = sys.argv[8]
 tph_prof = (sys.argv[9] or "lossless").strip().lower()
+nsa_on = int(sys.argv[10])
+nsa_chunk = int(sys.argv[11])
+nsa_host_gib = int(sys.argv[12])
+nsa_cache_mib = int(sys.argv[13])
 
 # Usable VRAM after ECC (~0.89% overhead measured on 64G/80G GA100 HBM2e).
 usable_mib = vram_mib * 0.9911 if ecc_on else float(vram_mib)
@@ -125,7 +129,15 @@ b16_extra_mib = max(0, slots) * 16.0 if df2_block_size == 16 else 0.0
 
 tph_extra_mib = 0.0
 per_visit_mib = 2.0 if kv_fp8 else 4.0
-if tph_path:
+if nsa_on:
+    # 3-Branch NSA Paged-KV v2.4: 4 FP8 coarse+Quest arrays across 8 visits / C = 32/C MiB per logical page.
+    target_per_page_mib = 32.0 / max(8, nsa_chunk)
+    # Fixed HBM overhead: 8-visit 2-page BF16 local rings + ckpt local rings + shared scratch + HBM hot-chunk cache + coarse slack.
+    nsa_local_pages = 8 * slots * 2 + (chunk // 1024 + slots + 2)
+    nsa_ckpt_pages = 8 * slots * 2
+    nsa_crs_slack = 8 * slots * 2
+    tph_extra_mib = float(nsa_cache_mib) + 256.0 + (nsa_local_pages + nsa_ckpt_pages) * 4.0 + nsa_crs_slack * (4.0 / max(8, nsa_chunk))
+elif tph_path:
     n_comp = {"lossless": 3, "balanced": 4, "all8": 8}.get(tph_prof, 3)
     n_full = 8 - n_comp
     # Per-page amortized cost: n_full full visits + n_comp * (1/8) coarse visits.
@@ -139,7 +151,7 @@ else:
     target_per_page_mib = 8.0 * per_visit_mib
 
 # Empirically calibrated fixed base (weights + CUDA/cuBLASLt/drafter/activations + per-slot rings/ckpts):
-# verified on 64G & 80G CMP 170HX across slots=2..16, BF16 & FP8, baseline & Target-PHOTON.
+# verified on 64G & 80G CMP 170HX across slots=2..16, BF16 & FP8, baseline, Target-PHOTON, and NSA Paged-KV.
 base_mib = 25200.0 + slots * 500.0 + chunk_extra_mib + ctx_extra_mib + b16_extra_mib + tph_extra_mib
 per_page_mib = target_per_page_mib + df2_global_layers * 2.0625
 
@@ -151,6 +163,10 @@ if avail_mib < per_page_mib * 64:
     sys.exit(1)
 
 raw_pages = int(avail_mib / per_page_mib)
+if nsa_on:
+    # Clamp logical page count to the configured pinned host backing store budget (32 MiB/page).
+    host_cap_pages = int((nsa_host_gib * 1024) // 32)
+    raw_pages = min(raw_pages, host_cap_pages)
 pages = max(64, (raw_pages // 16) * 16)
 print(pages)
 PY
@@ -288,6 +304,12 @@ for G in $GPUS; do
     TPH_ABS="$(readlink -f "$TARGET_PHOTON")"
     ARGS+=(--target-photon /tph/sidecar.tpkv --target-photon-profile "$TARGET_PHOTON_PROFILE")
     MOUNTS+=(-v "$TPH_ABS:/tph/sidecar.tpkv:ro")
+  fi
+  if [ "$NSA_PAGED_KV" = "1" ]; then
+    ARGS+=(--nsa-paged-kv --nsa-chunk "$NSA_CHUNK" --nsa-topk "$NSA_TOPK" --nsa-host-gib "$NSA_HOST_GIB" --nsa-hbm-cache-mib "$NSA_HBM_CACHE_MIB")
+    if [ "$NSA_NO_COARSE" = "1" ]; then
+      ARGS+=(--nsa-no-coarse)
+    fi
   fi
   if [ "$AUTO_THINK_LANDING" = "1" ]; then
     ARGS+=(--auto-think-landing --auto-answer-reserve "$AUTO_ANSWER_RESERVE")

@@ -72,6 +72,35 @@ pub struct EngineConfig {
     pub max_session_tokens: u32,
     /// Optional Frozen-Backbone Target-PHOTON KV compression sidecar (`.tpkv`) and visit profile.
     pub target_photon: Option<TargetPhotonConfig>,
+    /// Optional 3-branch NSA Paged-KV compression (Quest `min/max` HBM index + zero-copy PCIe exact BF16 gather).
+    pub nsa_kv: Option<NsaKvConfig>,
+}
+
+/// Configuration for opt-in 3-branch NSA Paged-KV compression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NsaKvConfig {
+    /// Tokens per coarse chunk (`8` or `16`; default `8`).
+    pub chunk_size: u32,
+    /// Exact BF16 anchor far chunks selected per KV head per step (`1..=128`; default `120`).
+    pub topk: u32,
+    /// Maximum pinned host backing RAM cap in GiB (default `128`).
+    pub host_gib: u32,
+    /// Per-GPU persistent HBM hot-chunk cache budget in MiB (default `512`).
+    pub hbm_cache_mib: u32,
+    /// Include unselected coarse chunks via the FP8 `{k_mean, v_mean}` fallback branch (default `true`).
+    pub coarse_fallback: bool,
+}
+
+impl Default for NsaKvConfig {
+    fn default() -> Self {
+        Self {
+            chunk_size: 16,
+            topk: 64,
+            host_gib: 128,
+            hbm_cache_mib: 512,
+            coarse_fallback: true,
+        }
+    }
 }
 
 /// Target-PHOTON global-visit compression profile for frozen Inkling-2-Mini.
@@ -136,6 +165,7 @@ impl Default for EngineConfig {
             kv_fp8: false,
             max_session_tokens: 262_144,
             target_photon: None,
+            nsa_kv: None,
         }
     }
 }

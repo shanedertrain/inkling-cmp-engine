@@ -25,6 +25,9 @@ symbol cuEventElapsedTime cuEventElapsedTime_v2
 symbol cuEventDestroy cuEventDestroy_v2
 symbol cuMemAlloc cuMemAlloc_v2
 symbol cuMemFree cuMemFree_v2
+symbol cuMemHostAlloc cuMemHostAlloc
+symbol cuMemFreeHost cuMemFreeHost
+symbol cuMemHostGetDevicePointer cuMemHostGetDevicePointer_v2
 symbol cuMemsetD8 cuMemsetD8_v2
 symbol cuMemsetD8Async cuMemsetD8Async
 symbol cuMemsetD2D32Async cuMemsetD2D32Async
@@ -148,6 +151,10 @@ enum CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR 75
 enum CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR 76
 enum CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT 16
 enum CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH 95
+enum CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID 50
+enum CU_DEVICE_ATTRIBUTE_PCI_BUS_ID 33
+enum CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID 34
+enum CU_MEMHOSTALLOC_DEVICEMAP 2
 enum CUBLAS_STATUS_SUCCESS 0
 enum CUBLAS_STATUS_NOT_SUPPORTED 15
 enum CUBLAS_STATUS_INVALID_VALUE 7

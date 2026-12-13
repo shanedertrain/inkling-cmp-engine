@@ -9,7 +9,8 @@ use std::fmt;
 /// Segments of at most this many rows use decode attention, longer ones prefill attention.
 pub use ink_model::dims::MAX_DEC_ROWS;
 use ink_model::dims::{DECODE_SHIFT12_CTX, MAX_SESSION_TOKENS};
-use ink_model::plan::{KPT, RING_VISITS};
+use ink_model::nsa_kv::NsaKvSpec;
+use ink_model::plan::{FULL_VISITS, KPT, RING_VISITS};
 use ink_model::target_photon::TargetPhotonSpec;
 /// Tokens per KV page.
 pub const PAGE: usize = 1024;
@@ -49,6 +50,8 @@ pub struct Slots {
     page_gen: u64,
     /// Optional Target-PHOTON KV compression state (empty when disabled).
     tph: Option<TargetPhotonSpec>,
+    /// Optional 3-branch NSA Paged-KV state (mutually exclusive with `tph`).
+    nsa: Option<NsaKvSpec>,
     crs_pages: Vec<Vec<i32>>,
     crs_free: Vec<i32>,
     crs_page_gen: u64,
@@ -64,6 +67,7 @@ impl Slots {
             free: (0..num_pages as i32).rev().collect(),
             page_gen: 0,
             tph: None,
+            nsa: None,
             crs_pages: Vec::new(),
             crs_free: Vec::new(),
             crs_page_gen: 0,
@@ -79,6 +83,23 @@ impl Slots {
             free: (0..num_pages as i32).rev().collect(),
             page_gen: 0,
             tph: Some(spec),
+            nsa: None,
+            crs_pages: vec![Vec::new(); max_slots],
+            crs_free: (0..num_crs_pages as i32).rev().collect(),
+            crs_page_gen: 0,
+            tph_done_g: vec![0; max_slots],
+        }
+    }
+
+    /// `max_slots` empty slots over `num_pages` host-backed global pages plus `num_crs_pages` NSA coarse HBM pages.
+    pub fn new_with_nsa(max_slots: usize, num_pages: usize, spec: NsaKvSpec, num_crs_pages: usize) -> Slots {
+        Slots {
+            length: vec![0; max_slots],
+            pages: vec![Vec::new(); max_slots],
+            free: (0..num_pages as i32).rev().collect(),
+            page_gen: 0,
+            tph: None,
+            nsa: Some(spec),
             crs_pages: vec![Vec::new(); max_slots],
             crs_free: (0..num_crs_pages as i32).rev().collect(),
             crs_page_gen: 0,
@@ -89,6 +110,11 @@ impl Slots {
     /// Target-PHOTON spec if active.
     pub fn tph(&self) -> Option<TargetPhotonSpec> {
         self.tph
+    }
+
+    /// NSA Paged-KV spec if active.
+    pub fn nsa(&self) -> Option<NsaKvSpec> {
+        self.nsa
     }
 
     /// Monotonic generation of the global page lists (unchanged while no page is added or removed).
@@ -150,7 +176,7 @@ impl Slots {
             self.page_gen += 1;
         }
         self.free.extend(pages);
-        if self.tph.is_some() {
+        if self.tph.is_some() || self.nsa.is_some() {
             let cp = std::mem::take(&mut self.crs_pages[slot]);
             if !cp.is_empty() {
                 self.crs_page_gen += 1;
@@ -172,6 +198,15 @@ impl Slots {
         }
         self.free.extend(extra);
         if let Some(spec) = self.tph {
+            let keep_crs = spec.coarse_count(len).div_ceil(PAGE).min(self.crs_pages[slot].len());
+            let extra_crs = self.crs_pages[slot].split_off(keep_crs);
+            if !extra_crs.is_empty() {
+                self.crs_page_gen += 1;
+            }
+            self.crs_free.extend(extra_crs);
+            let max_done = spec.end_g(len) as u32;
+            self.tph_done_g[slot] = self.tph_done_g[slot].min(max_done);
+        } else if let Some(spec) = self.nsa {
             let keep_crs = spec.coarse_count(len).div_ceil(PAGE).min(self.crs_pages[slot].len());
             let extra_crs = self.crs_pages[slot].split_off(keep_crs);
             if !extra_crs.is_empty() {
@@ -360,10 +395,13 @@ pub struct CallMeta {
     pub tph_seg_end: Vec<i32>,
     /// Decode-order slot indices (aligned with `dctx`).
     pub da_slot: Vec<i32>,
-    /// Target-PHOTON prefill-attention items (coarse `[0..pa_tph_coarse)` + local `[pa_tph_coarse..)`).
+    /// Target-PHOTON / NSA prefill-attention items (coarse `[0..pa_tph_coarse)` + local `[pa_tph_coarse..)`).
     pub pa_tph_items: Vec<[i32; 4]>,
     pub pa_tph_items2: Vec<[i32; 4]>,
     pub pa_tph_coarse: usize,
+    /// NSA Paged-KV sparse prefill-attention items (1 per tile that has far chunks).
+    pub pa_nsa_sparse_items: Vec<[i32; 4]>,
+    pub pa_nsa_sparse_items2: Vec<[i32; 4]>,
 }
 
 /// Target-PHOTON decode chunks `(max_coarse_chunks, max_total_chunks)` over the call's decode segments.
@@ -381,6 +419,30 @@ pub fn decode_tph_chunks(call: &[CallSeg], spec: TargetPhotonSpec) -> (usize, us
         max_tot = max_tot.max(nch_c + nch_l);
     }
     (max_c, max_tot)
+}
+
+/// NSA Paged-KV decode chunks `(max_coarse_chunks, max_sparse_chunks, max_total_chunks)` over decode segments.
+pub fn decode_nsa_chunks(call: &[CallSeg], spec: NsaKvSpec) -> (usize, usize, usize) {
+    let (mut max_c, mut max_s, mut max_tot) = (0usize, 0usize, 0usize);
+    for c in call.iter().filter(|c| c.dec()) {
+        // `tph::decode_local_kernel` starts writing at `nch_c_tph`, and `nch_c_act <= nch_c_tph` always holds.
+        let n_coarse_tph = spec.tph_coarse_count(c.pos0);
+        let cs_c = if n_coarse_tph < 65_536 { 10 } else { 12 };
+        let nch_c = if n_coarse_tph > 0 {
+            ((n_coarse_tph - 1) >> cs_c) + 1
+        } else {
+            0
+        };
+        let loc_lo = spec.loc_lo(c.pos0);
+        let qlast = c.pos0 + c.m - 1;
+        let cs_l = if c.pos0 < spec.w_loc { 10 } else { 7 };
+        let nch_l = (qlast >> cs_l) - (loc_lo >> cs_l) + 1;
+        let nch_s = spec.sparse_partials_at(c.pos0);
+        max_c = max_c.max(nch_c);
+        max_s = max_s.max(nch_s);
+        max_tot = max_tot.max(nch_c + nch_l + nch_s);
+    }
+    (max_c, max_s, max_tot)
 }
 
 /// Key chunk shift of decode attention: own context only (batch-invariant); sliding window 128 keys.
@@ -497,6 +559,7 @@ pub fn check_ids(ids: &[i32], vocab: usize) -> Result<(), MetaError> {
 pub fn build_call(slots: &mut Slots, segs: &[SegReq], lim: &Limits) -> Result<CallMeta, MetaError> {
     let max_slots = slots.count();
     let tph = slots.tph();
+    let nsa = slots.nsa();
     require(!segs.is_empty() && segs.len() <= max_slots, "segments")?;
     let mut need_pages = 0usize;
     let mut need_crs_pages = 0usize;
@@ -513,15 +576,18 @@ pub fn build_call(slots: &mut Slots, segs: &[SegReq], lim: &Limits) -> Result<Ca
         if let Some(spec) = tph {
             let need_crs = spec.coarse_count(end).div_ceil(PAGE);
             need_crs_pages += need_crs.saturating_sub(slots.crs_pages(s.slot).len());
+        } else if let Some(spec) = nsa {
+            let need_crs = spec.coarse_count(end).div_ceil(PAGE);
+            need_crs_pages += need_crs.saturating_sub(slots.crs_pages(s.slot).len());
         }
         t += s.m;
         nlog += s.logits.min(s.m);
     }
     require(need_pages <= slots.free_pages(), "KV page pool exhausted")?;
-    if tph.is_some() {
+    if tph.is_some() || nsa.is_some() {
         require(
             need_crs_pages <= slots.free_crs_pages(),
-            "Target-PHOTON coarse KV page pool exhausted",
+            "coarse KV page pool exhausted",
         )?;
     }
     require(t <= lim.t_max, "rows per call")?;
@@ -542,10 +608,15 @@ pub fn build_call(slots: &mut Slots, segs: &[SegReq], lim: &Limits) -> Result<Ca
     }
     let (pa_g, pa_g2, pa_g_far) = pa_items(&call, false, lim)?;
     let (pa_s, pa_s2, _) = pa_items(&call, true, lim)?;
-    let (pa_tph_items, pa_tph_items2, pa_tph_coarse) = match tph {
-        Some(spec) => pa_tph_items(&call, spec, lim)?,
-        None => (Vec::new(), Vec::new(), 0),
-    };
+    let (pa_tph_items, pa_tph_items2, pa_tph_coarse, pa_nsa_sparse_items, pa_nsa_sparse_items2) =
+        if let Some(spec) = tph {
+            let (a, b, nc) = pa_tph_items(&call, spec, lim)?;
+            (a, b, nc, Vec::new(), Vec::new())
+        } else if let Some(spec) = nsa {
+            pa_nsa_items(&call, spec, lim)?
+        } else {
+            (Vec::new(), Vec::new(), 0, Vec::new(), Vec::new())
+        };
     // Plan shared SWA scratch pages for any prefill segments before taking global KV pages.
     let any_pre = call.iter().any(|c| !c.dec());
     let mut seg_scr: Vec<Option<(usize, usize, usize)>> = Vec::with_capacity(call.len());
@@ -589,8 +660,8 @@ pub fn build_call(slots: &mut Slots, segs: &[SegReq], lim: &Limits) -> Result<Ca
                 });
                 q = q_end;
             }
-            if let Some(spec) = tph {
-                let tph_copy_lo = (p_scr_lo * PAGE).max(spec.loc_lo(end));
+            if let Some(loc_lo_end) = tph.map(|s| s.loc_lo(end)).or_else(|| nsa.map(|s| s.loc_lo(end))) {
+                let tph_copy_lo = (p_scr_lo * PAGE).max(loc_lo_end);
                 let mut q = tph_copy_lo;
                 while q < end {
                     let j = q / PAGE;
@@ -633,7 +704,7 @@ pub fn build_call(slots: &mut Slots, segs: &[SegReq], lim: &Limits) -> Result<Ca
         pa_items: [Vec::new(), Vec::new()],
         pa_items2: [Vec::new(), Vec::new()],
         pa_g_far,
-        pt_crs: if tph.is_some() {
+        pt_crs: if tph.is_some() || nsa.is_some() {
             vec![0; 2 * max_slots * KPT]
         } else {
             Vec::new()
@@ -646,6 +717,8 @@ pub fn build_call(slots: &mut Slots, segs: &[SegReq], lim: &Limits) -> Result<Ca
         pa_tph_items,
         pa_tph_items2,
         pa_tph_coarse,
+        pa_nsa_sparse_items,
+        pa_nsa_sparse_items2,
     };
     for (i, (s, &c)) in segs.iter().zip(&call).enumerate() {
         let (len0, row) = (c.pos0, c.row0);
@@ -665,6 +738,8 @@ pub fn build_call(slots: &mut Slots, segs: &[SegReq], lim: &Limits) -> Result<Ca
         m.tph_seg_end.push((if c.dec() { len0 } else { len0 + s.m }) as i32);
         slots.reserve(s.slot, (len0 + s.m).div_ceil(PAGE))?;
         if let Some(spec) = tph {
+            slots.reserve_crs(s.slot, spec.coarse_count(len0 + s.m).div_ceil(PAGE))?;
+        } else if let Some(spec) = nsa {
             slots.reserve_crs(s.slot, spec.coarse_count(len0 + s.m).div_ceil(PAGE))?;
         }
     }
@@ -740,8 +815,10 @@ pub fn build_call(slots: &mut Slots, segs: &[SegReq], lim: &Limits) -> Result<Ca
                 }
             }
         }
-        if let Some(spec) = tph {
-            let n_comp = spec.n_compressed();
+        if let Some(n_comp) = tph
+            .map(TargetPhotonSpec::n_compressed)
+            .or_else(|| nsa.map(|_| FULL_VISITS))
+        {
             m.pt_tph_pf = vec![0; n_comp * nseg * KPT];
             for ci in 0..n_comp {
                 let scratch_base = (n_comp - ci) * visit_pages;
@@ -938,6 +1015,108 @@ fn pa_tph_items(call: &[CallSeg], spec: TargetPhotonSpec, lim: &Limits) -> Resul
         it.iter().map(|x| x.a).collect(),
         it.iter().map(|x| x.b).collect(),
         n_coarse_items,
+    ))
+}
+
+/// 3-branch NSA Paged-KV prefill-attention work items: coarse splits (`[0..n_coarse_items)`), local splits
+/// (`[n_coarse_items..)`), and sparse exact splits (`pa_nsa_sparse_items`, 1 per tile with far chunks) all sharing
+/// the exact same tile IDs, split counts, and workspace partials so all 3 branches merge seamlessly in `p.ws` / `p.cnt`.
+type NsaItems = (Vec<[i32; 4]>, Vec<[i32; 4]>, usize, Vec<[i32; 4]>, Vec<[i32; 4]>);
+fn pa_nsa_items(call: &[CallSeg], spec: NsaKvSpec, lim: &Limits) -> Result<NsaItems, MetaError> {
+    struct It {
+        a: [i32; 4],
+        b: [i32; 4],
+        w: i64,
+        coarse: bool,
+    }
+    let split_range = |b0: usize, b1: usize| -> Vec<usize> {
+        let sb = 8192 / 64;
+        let step = |x: usize| {
+            if x < 8 * sb {
+                sb
+            } else if x < 16 * sb {
+                2 * sb
+            } else {
+                4 * sb
+            }
+        };
+        let mut cuts = vec![b0];
+        let mut x = 0;
+        while x < b1 {
+            if x > b0 {
+                cuts.push(x);
+            }
+            x += step(x);
+        }
+        cuts.push(b1);
+        cuts
+    };
+
+    let mut it: Vec<It> = Vec::new();
+    let mut sp_a: Vec<[i32; 4]> = Vec::new();
+    let mut sp_b: Vec<[i32; 4]> = Vec::new();
+    let (mut tile, mut parts) = (0usize, 0usize);
+    for (s, c) in call.iter().enumerate() {
+        if c.dec() {
+            continue;
+        }
+        let end_g = spec.end_g(c.pos0);
+        let n_far = spec.num_far_chunks(c.pos0);
+        let has_sparse = end_g > 0;
+        let has_coarse = spec.coarse_fallback && n_far > spec.k_far();
+        let loc_lo = spec.loc_lo(c.pos0);
+        let cb1 = if has_coarse { n_far.div_ceil(64) } else { 0 };
+        let coarse_cuts = if cb1 > 0 { split_range(0, cb1) } else { Vec::new() };
+        let n_crs = coarse_cuts.len().saturating_sub(1);
+        let n_sp = usize::from(has_sparse);
+        let mut r0 = 0;
+        while r0 < 3 * c.m {
+            let qmax = c.pos0 + (r0 + 127).min(3 * c.m - 1) / 3;
+            let lb0 = loc_lo / 64;
+            let lb1 = qmax / 64 + 1;
+            let loc_cuts = split_range(lb0, lb1);
+            let n_loc = loc_cuts.len() - 1;
+            let n_tot = n_crs + n_sp + n_loc;
+            for k in 0..n_crs {
+                it.push(It {
+                    a: [s as i32, r0 as i32, coarse_cuts[k] as i32, coarse_cuts[k + 1] as i32],
+                    b: [k as i32, n_tot as i32, parts as i32, tile as i32],
+                    w: (coarse_cuts[k + 1] - coarse_cuts[k]) as i64,
+                    coarse: true,
+                });
+            }
+            if has_sparse {
+                sp_a.push([s as i32, r0 as i32, 0, 0]);
+                sp_b.push([n_crs as i32, n_tot as i32, parts as i32, tile as i32]);
+            }
+            for k in 0..n_loc {
+                it.push(It {
+                    a: [s as i32, r0 as i32, loc_cuts[k] as i32, loc_cuts[k + 1] as i32],
+                    b: [(n_crs + n_sp + k) as i32, n_tot as i32, parts as i32, tile as i32],
+                    w: (loc_cuts[k + 1] - loc_cuts[k]) as i64,
+                    coarse: false,
+                });
+            }
+            if n_tot > 1 {
+                parts += n_tot;
+            }
+            r0 += 128;
+            tile += 1;
+        }
+    }
+    it.sort_by(|x, y| y.coarse.cmp(&x.coarse).then(y.a[2].cmp(&x.a[2])).then(y.w.cmp(&x.w)));
+    let n_coarse_items = it.iter().take_while(|x| x.coarse).count();
+    require(
+        it.len() <= lim.pa_items_cap && tile <= lim.pa_tiles_cap && sp_a.len() <= lim.pa_tiles_cap,
+        "nsa prefill attention items",
+    )?;
+    require(parts.max(1) <= lim.pa_partials_cap, "nsa prefill ws")?;
+    Ok((
+        it.iter().map(|x| x.a).collect(),
+        it.iter().map(|x| x.b).collect(),
+        n_coarse_items,
+        sp_a,
+        sp_b,
     ))
 }
 
@@ -1529,6 +1708,91 @@ mod tests {
         assert!((40..=42).contains(&mt));
 
         // Truncate back to 500 releases coarse page and clamps done_g to 0
+        s.truncate(0, 500).unwrap();
+        assert_eq!(s.crs_pages(0).len(), 0);
+        assert_eq!(s.tph_done_g()[0], 0);
+    }
+
+    #[test]
+    fn nsa_paged_kv_slots_prefill_splits_and_decode_chunks() {
+        use ink_model::nsa_kv::NsaKvSpec;
+        let spec = NsaKvSpec::try_new(16, 32, 128, 512, true).expect("valid nsa spec");
+        let mut s = Slots::new_with_nsa(4, 32, spec, spec.coarse_pages_cap(32, 4));
+        let lim4 = Limits {
+            max_chunk: 4096,
+            t_max: 4224,
+            swa_scratch_pages: 8,
+            ..lim()
+        };
+        // Short prefill (< 1024): zero coarse, zero sparse, exact local only.
+        let m0 = build_call(
+            &mut s,
+            &[SegReq {
+                slot: 0,
+                m: 1040,
+                logits: 1,
+            }],
+            &lim4,
+        )
+        .unwrap();
+        assert_eq!(m0.pa_tph_coarse, 0);
+        assert!(m0.pa_nsa_sparse_items.is_empty());
+        assert_eq!(m0.pt_tph_pf.len(), FULL_VISITS * KPT);
+        s.advance(0, 1040);
+        s.set_tph_done_g(0, spec.end_g(1040) as u32);
+
+        // Sink-only boundary (pos0 = 1040): end_g=1 <= sink_g=4 -> exact BF16 sparse items > 0, coarse items == 0!
+        let m1 = build_call(
+            &mut s,
+            &[SegReq {
+                slot: 0,
+                m: 2048,
+                logits: 1,
+            }],
+            &lim4,
+        )
+        .unwrap();
+        assert_eq!(m1.pa_tph_coarse, 0);
+        assert!(!m1.pa_nsa_sparse_items.is_empty());
+        s.advance(0, 2048);
+        s.set_tph_done_g(0, spec.end_g(3088) as u32);
+
+        // Far-chunk regime (pos0 = 3088, n_far = 125 > k_far = 32): coarse + sparse + local all share tile IDs.
+        let m2 = build_call(
+            &mut s,
+            &[SegReq {
+                slot: 0,
+                m: 2048,
+                logits: 1,
+            }],
+            &lim4,
+        )
+        .unwrap();
+        assert!(m2.pa_tph_coarse > 0);
+        assert!(!m2.pa_nsa_sparse_items.is_empty());
+        assert_eq!(m2.pa_nsa_sparse_items.len(), m2.pa_nsa_sparse_items2.len());
+        // Every sparse item has split_idx == n_crs and splits >= 3 (coarse + sparse + local).
+        for sp2 in &m2.pa_nsa_sparse_items2 {
+            assert!(sp2[0] >= 1);
+            assert!(sp2[1] >= 3);
+        }
+
+        // Decode chunks at 1M tokens: coarse (65,527 < 65,536 -> shift 10 -> 64 chunks) + local (9) + sparse (6 for 4+32 anc + 128 supp)
+        let (mc, ms, mt) = decode_nsa_chunks(
+            &[CallSeg {
+                slot: 0,
+                row0: 0,
+                m: 16,
+                pos0: 1_048_500,
+                nlog: 16,
+            }],
+            spec,
+        );
+        assert_eq!(mc, 64);
+        assert_eq!(ms, 6);
+        assert_eq!(mt, mc + ms + 9);
+
+        // Truncate releases coarse pages and resets done_g cleanly.
         s.truncate(0, 500).unwrap();
         assert_eq!(s.crs_pages(0).len(), 0);
         assert_eq!(s.tph_done_g()[0], 0);

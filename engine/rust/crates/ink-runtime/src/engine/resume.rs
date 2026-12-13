@@ -143,6 +143,8 @@ pub(super) fn reuse_call_meta(slot: usize, pos: usize) -> CallMeta {
         pa_tph_items: Vec::new(),
         pa_tph_items2: Vec::new(),
         pa_tph_coarse: 0,
+        pa_nsa_sparse_items: Vec::new(),
+        pa_nsa_sparse_items2: Vec::new(),
     }
 }
 
@@ -299,6 +301,23 @@ impl Engine {
                     }
                 }
             }
+        } else if let (Some(nsa_bufs), Some(tph_save)) = (&a.nsa, &ck.tph) {
+            let slot_bytes = tph_save.ring_pages * PAGE_ELEMS * tph_save.elem_bytes;
+            let visit_bytes = self.mem.max_slots * slot_bytes;
+            let lk = nsa_bufs.loc_kring.cast::<u8>().rt()?;
+            let lv = nsa_bufs.loc_vring.cast::<u8>().rt()?;
+            for (ringbuf, save) in [(&lk, &tph_save.kwin), (&lv, &tph_save.vwin)] {
+                for ci in 0..tph_save.n_comp {
+                    let src0 = ci * visit_bytes + slot * slot_bytes;
+                    let dst0 = (slot * tph_save.n_comp + ci) * slot_bytes;
+                    let r = ringbuf.slice(src0..src0 + slot_bytes).rt()?;
+                    let s = save.slice(dst0..dst0 + slot_bytes).rt()?;
+                    match dir {
+                        Dir::Save => self.st.dtod(&s, &r).rt()?,
+                        Dir::Restore => self.st.dtod(&r, &s).rt()?,
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -345,10 +364,18 @@ impl SlotCheckpoints for Engine {
         let (pos, tph_lo) = {
             let slots = self.slots.borrow();
             let pos = slots.length(slot);
-            let tph_lo = slots.tph().map(|spec| {
-                let done_tok = (slots.tph_done_g()[slot] as usize) * spec.chunk_size;
-                done_tok.min(spec.loc_lo(pos))
-            });
+            let tph_lo = slots
+                .tph()
+                .map(|spec| {
+                    let done_tok = (slots.tph_done_g()[slot] as usize) * spec.chunk_size;
+                    done_tok.min(spec.loc_lo(pos))
+                })
+                .or_else(|| {
+                    slots.nsa().map(|spec| {
+                        let done_tok = (slots.tph_done_g()[slot] as usize) * spec.chunk_size;
+                        done_tok.min(spec.loc_lo(pos))
+                    })
+                });
             (pos, tph_lo)
         };
         if pos == 0 {
@@ -476,6 +503,12 @@ impl SlotCheckpoints for Engine {
         self.st.dtod(&live, &saved).rt()?;
         if ck.window == Window::Saved {
             self.copy_window(slot, pos, Dir::Restore)?;
+        }
+        if let (Some(nb), Some(np)) = (&self.a.nsa, self.mem.nsa) {
+            let slot_tags = 8 * np.cache_lines_per_head;
+            let off = slot * slot_tags;
+            let tags = nb.cache_tags.slice(off..off + slot_tags).rt()?;
+            self.st.memset_byte(&tags, 0xff).rt()?;
         }
         self.slots.borrow_mut().truncate(slot, pos).rt()
     }

@@ -649,6 +649,7 @@ impl SpecRuntime for Engine {
             unheld + super::HEADROOM,
             self.mem.kv_fp8,
             self.tph,
+            self.nsa,
             "the engine with its drafter",
         )?;
         self.spec.drafter = true;
