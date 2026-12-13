@@ -310,6 +310,9 @@ for G in $GPUS; do
     if [ "$NSA_NO_COARSE" = "1" ]; then
       ARGS+=(--nsa-no-coarse)
     fi
+    if [ "${NSA_GIST_BUDGET:-0}" != "0" ]; then
+      ARGS+=(--nsa-gist-budget "$NSA_GIST_BUDGET" --nsa-active-pages "${NSA_ACTIVE_PAGES:-0}")
+    fi
   fi
   if [ "$AUTO_THINK_LANDING" = "1" ]; then
     ARGS+=(--auto-think-landing --auto-answer-reserve "$AUTO_ANSWER_RESERVE")

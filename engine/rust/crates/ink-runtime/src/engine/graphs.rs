@@ -60,6 +60,7 @@ pub(super) struct TphDaNode {
 pub(super) enum NsaNodeKind {
     Coarse,
     Sparse,
+    Gist,
     Combine,
 }
 
@@ -82,8 +83,8 @@ pub(super) struct Entry {
     pub chunks: (usize, usize),
     /// Target-PHOTON decode chunks `(max_coarse_chunks, max_total_chunks)` now.
     pub tph_chunks: (usize, usize),
-    /// NSA Paged-KV decode chunks `(max_coarse_chunks, max_sparse_chunks, max_total_chunks)` now.
-    pub nsa_chunks: (usize, usize, usize),
+    /// NSA Paged-KV decode chunks `(max_coarse_chunks, max_sparse_chunks, max_gist_chunks, max_total_chunks)` now.
+    pub nsa_chunks: (usize, usize, usize, usize),
     /// Row bound `R` of the decode-attention nodes now.
     pub r: usize,
     /// Cached global (full-attention) decode-attention and combine kernel nodes.
@@ -187,7 +188,7 @@ impl GraphCache {
         bytes: usize,
         chunks: (usize, usize),
         tph_chunks: (usize, usize),
-        nsa_chunks: (usize, usize, usize),
+        nsa_chunks: (usize, usize, usize, usize),
         r: usize,
     ) -> Res<()> {
         let mut da_global = Vec::new();
@@ -228,6 +229,9 @@ impl GraphCache {
                     || k.starts_with("_ZN3nsa22decode_sparse_kernel16")
                 {
                     Some(NsaNodeKind::Sparse)
+                } else if k.starts_with("_ZN3nsa18decode_gist_kernel") || k.starts_with("_ZN3nsa20decode_gist_kernel16")
+                {
+                    Some(NsaNodeKind::Gist)
                 } else if k.starts_with("_ZN3nsa14combine_kernel") {
                     Some(NsaNodeKind::Combine)
                 } else {

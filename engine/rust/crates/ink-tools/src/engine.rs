@@ -69,6 +69,12 @@ pub struct EngineArgs {
     /// NSA Paged-KV: disable coarse FP8 fallback branch for unselected chunks (ablation).
     #[arg(long)]
     pub nsa_no_coarse_fallback: bool,
+    /// NSA Paged-KV: Bounded AsymKV Tier-2 BF16 gist centroids per `(slot, visit, KV head)` (`0` = disabled; `64..=2048` step 64).
+    #[arg(long, default_value_t = 0)]
+    pub nsa_gist_budget: u32,
+    /// NSA Paged-KV: active `1,024`-token exact Quest/host pages retained before eviction into Tier-2 gist (`0` = immediate eviction when `--nsa-gist-budget > 0`).
+    #[arg(long, default_value_t = 0)]
+    pub nsa_active_pages: u32,
 }
 
 impl EngineArgs {
@@ -155,6 +161,8 @@ impl EngineArgs {
                 host_gib: self.nsa_host_gib,
                 hbm_cache_mib: self.nsa_hbm_cache_mib,
                 coarse_fallback: !self.nsa_no_coarse_fallback,
+                gist_budget: self.nsa_gist_budget,
+                active_pages: self.nsa_active_pages,
             })
         } else {
             None

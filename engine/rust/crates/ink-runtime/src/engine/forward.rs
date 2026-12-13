@@ -75,6 +75,14 @@ pub(super) struct Fwd<'e> {
     pub tree: Option<TreeFwd<'e>>,
 }
 
+/// Visit-sliced Bounded AsymKV gist buffers for a single global visit.
+struct GistVisitBufs {
+    k: DevBuf<Bf16>,
+    v: DevBuf<Bf16>,
+    m: DevBuf<f32>,
+    log2m: DevBuf<f32>,
+}
+
 /// Calls above this many rows take the bit-identical prefill glue kernels (`pglue`: warp-per-row AttnRes and norms,
 /// row-tiled convs), as the C++ `T > 64` (same bits either way: ink-inv `small_chunk_*`). The bit-changing tensor-core
 /// gate tail is chosen by row class instead (`message_gates`).
@@ -859,6 +867,27 @@ impl Fwd<'_> {
         ])
     }
 
+    /// Visit-sliced Bounded AsymKV gist buffers for global visit `g_idx`.
+    fn nsa_gist_visit(&self, g_idx: usize) -> Res<Option<GistVisitBufs>> {
+        let nb = self
+            .a
+            .nsa
+            .as_ref()
+            .ok_or_else(|| RuntimeError::request("nsa buffers missing"))?;
+        let Some(gb) = &nb.gist else {
+            return Ok(None);
+        };
+        let np = self.mem.nsa.ok_or_else(|| RuntimeError::request("nsa plan missing"))?;
+        let n_sc = self.mem.max_slots * 8 * np.gist_stride;
+        let n_vec = n_sc * HD;
+        Ok(Some(GistVisitBufs {
+            k: span(&gb.gist_k, g_idx * n_vec, n_vec)?,
+            v: span(&gb.gist_v, g_idx * n_vec, n_vec)?,
+            m: span(&gb.gist_m, g_idx * n_sc, n_sc)?,
+            log2m: span(&gb.gist_log2m, g_idx * n_sc, n_sc)?,
+        }))
+    }
+
     /// Call-order BF16 local page table for NSA global visit `g_idx`: persistent `pt_r` on decode-only calls,
     /// per-visit `nb.pt_loc_pf` on prefill-carrying calls (mapping prefill pages to shared BF16 local scratch).
     fn nsa_pt_call(&self, g_idx: usize) -> Res<DevBuf<i32>> {
@@ -921,7 +950,35 @@ impl Fwd<'_> {
             w_loc: spec.w_loc as i32,
             sink_tokens: spec.sink_tokens as i32,
         };
-        self.dev.nsa_pool_and_spill(&p, self.m.call.len(), chunk_ctas).rt()
+        self.dev.nsa_pool_and_spill(&p, self.m.call.len(), chunk_ctas).rt()?;
+        if let (Some(gb), Some(gv)) = (&nb.gist, self.nsa_gist_visit(g_idx)?) {
+            let any_evict = self.capture.is_some() || self.m.call.iter().any(|c| spec.evict_g(c.pos0) > spec.sink_g());
+            if any_evict {
+                let ep = nsa::GistEvictParams {
+                    crs_k: crs_k.ptr(),
+                    crs_v: crs_v.ptr(),
+                    pt_crs: nb.pt_crs.ptr(),
+                    gist_k: gv.k.ptr(),
+                    gist_v: gv.v.ptr(),
+                    gist_m: gv.m.ptr(),
+                    gist_log2m: gv.log2m.ptr(),
+                    gist_knorm: gb.gist_knorm.ptr(),
+                    seg_slot: self.a.slot.ptr(),
+                    seg_pos: nb.seg_pos0.ptr(),
+                    evict_done_g: gb.evict_done_g.ptr(),
+                    pt_crs_stride: KPT as i32,
+                    chunk_size: spec.chunk_size as i32,
+                    w_loc: spec.w_loc as i32,
+                    sink_tokens: spec.sink_tokens as i32,
+                    active_pages: spec.active_pages as i32,
+                    gist_budget: spec.gist_budget as i32,
+                    gist_stride: np.gist_stride as i32,
+                    mass_alpha: 0.35,
+                };
+                self.dev.nsa_evict_to_gist(&ep, self.m.call.len()).rt()?;
+            }
+        }
+        Ok(())
     }
 
     /// 3-branch NSA Paged-KV attention for global visit `v` (global index `g_idx`).
@@ -940,6 +997,15 @@ impl Fwd<'_> {
         let ms = self.mem.max_slots;
         let (loc_k, loc_v) = self.kv(v, true)?;
         let [crs_k, crs_v, crs_kmin, crs_kmax] = self.nsa_crs_kv(g_idx)?;
+        let gist_visit = self.nsa_gist_visit(g_idx)?;
+        let (gist_k_ptr, gist_v_ptr, gist_log2_ptr) = match &gist_visit {
+            Some(gv) => (gv.k.ptr(), gv.v.ptr(), gv.log2m.ptr()),
+            None => (
+                bytemuck::Zeroable::zeroed(),
+                bytemuck::Zeroable::zeroed(),
+                bytemuck::Zeroable::zeroed(),
+            ),
+        };
         let log2_c = spec.log2_c();
         let head_total_lines = (np.cache_lines_per_head + np.max_sel) as i32;
 
@@ -947,7 +1013,7 @@ impl Fwd<'_> {
         if !dec.is_empty() {
             let n = dec.len();
             let r = super::meta::decode_r(&self.m.call);
-            let (gx_c, gx_s, gx_tot) = super::meta::decode_nsa_chunks(&self.m.call, spec);
+            let (gx_c, gx_s, gx_g, gx_tot) = super::meta::decode_nsa_chunks(&self.m.call, spec);
             if n * 8 * gx_tot * 3 * r * 128 > a.da_opart_floats {
                 return Err(RuntimeError::request("nsa decode partials"));
             }
@@ -957,7 +1023,7 @@ impl Fwd<'_> {
             let pt_crs_dec = at(&nb.pt_crs, ms * KPT)?;
             let pt_host_dec = at(&a.pt_g, ms * KPT)?;
             let max_end_g = dec.iter().map(|c| spec.end_g(c.pos0)).max().unwrap_or(0);
-            let max_far = dec.iter().map(|c| spec.num_far_chunks(c.pos0)).max().unwrap_or(0);
+            let max_far = dec.iter().map(|c| spec.active_far_chunks(c.pos0)).max().unwrap_or(0);
             let score_cap = (64 / n.max(1)).clamp(16, 64);
             let score_blks = if self.capture.is_some() {
                 score_cap
@@ -994,6 +1060,8 @@ impl Fwd<'_> {
                 sink_tokens: spec.sink_tokens as i32,
                 topk: spec.topk as i32,
                 R: r as i32,
+                active_pages: spec.active_pages as i32,
+                gist_budget: spec.gist_budget as i32,
             };
             self.dev.nsa_quest_decode(&qp, n, score_blks).rt()?;
 
@@ -1056,6 +1124,12 @@ impl Fwd<'_> {
             p_crs.topk = spec.topk as i32;
             p_crs.coarse_fallback = i32::from(spec.coarse_fallback);
             p_crs.log2_c = log2_c;
+            p_crs.gist_k = gist_k_ptr;
+            p_crs.gist_v = gist_v_ptr;
+            p_crs.gist_log2m = gist_log2_ptr;
+            p_crs.active_pages = spec.active_pages as i32;
+            p_crs.gist_budget = spec.gist_budget as i32;
+            p_crs.gist_stride = np.gist_stride as i32;
 
             let mut p_loc = tph::DecodeParams::zeroed();
             p_loc.da = base;
@@ -1081,7 +1155,10 @@ impl Fwd<'_> {
             let w_c = pick_workers_warp_n(n, gx_c.max(1), self.sm_count * 2, da_nw);
             let w_l = pick_workers_warp_n(n, 10, self.sm_count * 2, da_nw);
             let w_s = pick_workers_warp_n(n, gx_s.max(1), self.sm_count * 2, da_nw);
-            self.dev.nsa_decode_attn(&p_crs, &p_loc, &p_sp, n, w_c, w_l, w_s).rt()?;
+            let w_g = pick_workers_warp_n(n, gx_g.max(1), self.sm_count * 2, da_nw);
+            self.dev
+                .nsa_decode_attn(&p_crs, &p_loc, &p_sp, n, w_c, w_l, w_s, w_g)
+                .rt()?;
         }
 
         if self.m.call.iter().any(|c| !c.dec()) {
@@ -1124,6 +1201,10 @@ impl Fwd<'_> {
             nsa_pf.pt_host = a.pt_g.ptr();
             nsa_pf.pf_sel_cid = nb.pf_sel_cid.ptr();
             nsa_pf.pf_sel_cnt = nb.pf_sel_cnt.ptr();
+            nsa_pf.gist_k = gist_k_ptr;
+            nsa_pf.gist_v = gist_v_ptr;
+            nsa_pf.gist_log2m = gist_log2_ptr;
+            nsa_pf.seg_slot = a.slot.ptr();
             nsa_pf.pt_host_stride = KPT as i32;
             nsa_pf.num_host_pages = self.mem.num_pages as i32;
             nsa_pf.g_visit = g_idx as i32;
@@ -1133,6 +1214,9 @@ impl Fwd<'_> {
             nsa_pf.pf_topk = spec.k_far() as i32;
             nsa_pf.coarse_fallback = i32::from(spec.coarse_fallback);
             nsa_pf.log2_c = log2_c;
+            nsa_pf.active_pages = spec.active_pages as i32;
+            nsa_pf.gist_budget = spec.gist_budget as i32;
+            nsa_pf.gist_stride = np.gist_stride as i32;
 
             if n_sp > 0 {
                 let mut p_q = nsa_pf;
@@ -1158,6 +1242,18 @@ impl Fwd<'_> {
                 p_sp.pfa.items2 = sp_items2.ptr();
                 p_sp.pfa.qk_scale = qk_base;
                 self.dev.nsa_prefill_sparse(&p_sp, n_sp).rt()?;
+            }
+            let n_gist_it = self.m.pa_nsa_gist_items.len();
+            if n_gist_it > 0
+                && let Some(gb) = &nb.gist
+            {
+                let g_items1 = gb.pa_gist_items.cast::<[i32; 4]>().rt()?;
+                let g_items2 = gb.pa_gist_items2.cast::<[i32; 4]>().rt()?;
+                let mut p_g = nsa_pf;
+                p_g.pfa.items = g_items1.ptr();
+                p_g.pfa.items2 = g_items2.ptr();
+                p_g.pfa.qk_scale = qk_base;
+                self.dev.nsa_prefill_gist(&p_g, n_gist_it).rt()?;
             }
             if total > n_crs {
                 let mut p_loc = tph::PrefillParams::zeroed();
@@ -1214,6 +1310,37 @@ impl Fwd<'_> {
                 self.dev
                     .nsa_pool_and_spill(&p, self.m.call.len(), max_post_delta.clamp(1, 64))
                     .rt()?;
+                if let (Some(gb), Some(gv)) = (&nb.gist, self.nsa_gist_visit(g_idx)?) {
+                    let any_post_evict = self
+                        .m
+                        .call
+                        .iter()
+                        .any(|c| !c.dec() && spec.evict_g(c.pos0 + c.m) > spec.evict_g(c.pos0));
+                    if any_post_evict {
+                        let ep = nsa::GistEvictParams {
+                            crs_k: crs_k.ptr(),
+                            crs_v: crs_v.ptr(),
+                            pt_crs: nb.pt_crs.ptr(),
+                            gist_k: gv.k.ptr(),
+                            gist_v: gv.v.ptr(),
+                            gist_m: gv.m.ptr(),
+                            gist_log2m: gv.log2m.ptr(),
+                            gist_knorm: gb.gist_knorm.ptr(),
+                            seg_slot: a.slot.ptr(),
+                            seg_pos: nb.seg_end.ptr(),
+                            evict_done_g: at(&gb.evict_done_g, ms)?.ptr(),
+                            pt_crs_stride: KPT as i32,
+                            chunk_size: spec.chunk_size as i32,
+                            w_loc: spec.w_loc as i32,
+                            sink_tokens: spec.sink_tokens as i32,
+                            active_pages: spec.active_pages as i32,
+                            gist_budget: spec.gist_budget as i32,
+                            gist_stride: np.gist_stride as i32,
+                            mass_alpha: 0.35,
+                        };
+                        self.dev.nsa_evict_to_gist(&ep, self.m.call.len()).rt()?;
+                    }
+                }
             }
 
             // Persist trailing exact BF16 local-window tokens `[loc_lo(end)..end)` from shared scratch to 2-page ring.

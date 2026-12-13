@@ -56,6 +56,11 @@ pub struct Slots {
     crs_free: Vec<i32>,
     crs_page_gen: u64,
     tph_done_g: Vec<u32>,
+    nsa_evict_g: Vec<u32>,
+    /// Logical scheduler KV page budget (`config.num_pages`) and per-slot high-water logical page counts for Bounded
+    /// AsymKV, where physical host pages are ring-capped below `logical_num_pages`.
+    logical_num_pages: usize,
+    logical_pages: Vec<usize>,
 }
 
 impl Slots {
@@ -72,6 +77,9 @@ impl Slots {
             crs_free: Vec::new(),
             crs_page_gen: 0,
             tph_done_g: Vec::new(),
+            nsa_evict_g: Vec::new(),
+            logical_num_pages: num_pages,
+            logical_pages: vec![0; max_slots],
         }
     }
 
@@ -88,15 +96,31 @@ impl Slots {
             crs_free: (0..num_crs_pages as i32).rev().collect(),
             crs_page_gen: 0,
             tph_done_g: vec![0; max_slots],
+            nsa_evict_g: Vec::new(),
+            logical_num_pages: num_pages,
+            logical_pages: vec![0; max_slots],
         }
     }
 
     /// `max_slots` empty slots over `num_pages` host-backed global pages plus `num_crs_pages` NSA coarse HBM pages.
+    #[cfg(test)]
     pub fn new_with_nsa(max_slots: usize, num_pages: usize, spec: NsaKvSpec, num_crs_pages: usize) -> Slots {
+        Self::new_with_nsa_logical(max_slots, num_pages, num_pages, spec, num_crs_pages)
+    }
+
+    /// Like [`Self::new_with_nsa`], separating physical ring-capped host pages (`phys_pages`) from the scheduler's
+    /// logical KV pool budget (`logical_num_pages`) when Bounded AsymKV gist eviction is active.
+    pub fn new_with_nsa_logical(
+        max_slots: usize,
+        phys_pages: usize,
+        logical_num_pages: usize,
+        spec: NsaKvSpec,
+        num_crs_pages: usize,
+    ) -> Slots {
         Slots {
             length: vec![0; max_slots],
             pages: vec![Vec::new(); max_slots],
-            free: (0..num_pages as i32).rev().collect(),
+            free: (0..phys_pages as i32).rev().collect(),
             page_gen: 0,
             tph: None,
             nsa: Some(spec),
@@ -104,6 +128,9 @@ impl Slots {
             crs_free: (0..num_crs_pages as i32).rev().collect(),
             crs_page_gen: 0,
             tph_done_g: vec![0; max_slots],
+            nsa_evict_g: vec![spec.sink_g() as u32; max_slots],
+            logical_num_pages,
+            logical_pages: vec![0; max_slots],
         }
     }
 
@@ -144,6 +171,18 @@ impl Slots {
         }
     }
 
+    /// Per-slot evicted chunk watermarks (empty when NSA is disabled).
+    pub fn nsa_evict_g(&self) -> &[u32] {
+        &self.nsa_evict_g
+    }
+
+    /// Updates `slot`'s evicted chunk watermark after a committed call.
+    pub fn set_nsa_evict_g(&mut self, slot: usize, evict_g: u32) {
+        if let Some(d) = self.nsa_evict_g.get_mut(slot) {
+            *d = evict_g;
+        }
+    }
+
     /// Number of slots.
     pub fn count(&self) -> usize {
         self.length.len()
@@ -159,8 +198,18 @@ impl Slots {
         &self.pages[slot]
     }
 
-    /// Free pages.
+    /// Free pages (logical scheduler accounting when Bounded AsymKV ring-caps physical host pages).
     pub fn free_pages(&self) -> usize {
+        if self.nsa.is_some_and(NsaKvSpec::gist_enabled) {
+            let held: usize = self.logical_pages.iter().sum();
+            self.logical_num_pages.saturating_sub(held)
+        } else {
+            self.free.len()
+        }
+    }
+
+    /// Free physical backing pages in the free list.
+    pub fn phys_free_pages(&self) -> usize {
         self.free.len()
     }
 
@@ -183,14 +232,39 @@ impl Slots {
             }
             self.crs_free.extend(cp);
             self.tph_done_g[slot] = 0;
+            if let Some(spec) = self.nsa {
+                self.nsa_evict_g[slot] = spec.sink_g() as u32;
+            }
         }
         self.length[slot] = 0;
+        self.logical_pages[slot] = 0;
     }
 
     /// Shortens `slot` to `len` committed tokens (at most its length): the pages past `ceil(len / PAGE)` go back to the
     /// free list in their order.
     pub fn truncate(&mut self, slot: usize, len: usize) -> Result<(), MetaError> {
         require(len <= self.length[slot], "truncate past the slot's length")?;
+        if let Some(spec) = self.nsa
+            && spec.gist_enabled()
+        {
+            if len == 0 {
+                self.reset(slot);
+                return Ok(());
+            }
+            let evicted = self.nsa_evict_g[slot] as usize;
+            if evicted > spec.sink_g() {
+                require(
+                    spec.end_g(len) >= evicted,
+                    "cannot truncate into evicted NSA gist history",
+                )?;
+                // Once the ring has wrapped, retain its physical ring pages intact; only clamp pooled watermark.
+                let max_done = spec.end_g(len) as u32;
+                self.tph_done_g[slot] = self.tph_done_g[slot].min(max_done);
+                self.length[slot] = len;
+                self.logical_pages[slot] = self.logical_pages[slot].min(len.div_ceil(PAGE));
+                return Ok(());
+            }
+        }
         let keep = len.div_ceil(PAGE).min(self.pages[slot].len());
         let extra = self.pages[slot].split_off(keep);
         if !extra.is_empty() {
@@ -215,8 +289,10 @@ impl Slots {
             self.crs_free.extend(extra_crs);
             let max_done = spec.end_g(len) as u32;
             self.tph_done_g[slot] = self.tph_done_g[slot].min(max_done);
+            self.nsa_evict_g[slot] = self.nsa_evict_g[slot].min(spec.evict_g(len) as u32);
         }
         self.length[slot] = len;
+        self.logical_pages[slot] = self.logical_pages[slot].min(len.div_ceil(PAGE));
         Ok(())
     }
 
@@ -402,6 +478,9 @@ pub struct CallMeta {
     /// NSA Paged-KV sparse prefill-attention items (1 per tile that has far chunks).
     pub pa_nsa_sparse_items: Vec<[i32; 4]>,
     pub pa_nsa_sparse_items2: Vec<[i32; 4]>,
+    /// NSA Paged-KV Bounded AsymKV Tier-2 gist prefill-attention items (1 per tile with evicted gists).
+    pub pa_nsa_gist_items: Vec<[i32; 4]>,
+    pub pa_nsa_gist_items2: Vec<[i32; 4]>,
 }
 
 /// Target-PHOTON decode chunks `(max_coarse_chunks, max_total_chunks)` over the call's decode segments.
@@ -421,9 +500,9 @@ pub fn decode_tph_chunks(call: &[CallSeg], spec: TargetPhotonSpec) -> (usize, us
     (max_c, max_tot)
 }
 
-/// NSA Paged-KV decode chunks `(max_coarse_chunks, max_sparse_chunks, max_total_chunks)` over decode segments.
-pub fn decode_nsa_chunks(call: &[CallSeg], spec: NsaKvSpec) -> (usize, usize, usize) {
-    let (mut max_c, mut max_s, mut max_tot) = (0usize, 0usize, 0usize);
+/// NSA Paged-KV decode chunks `(max_coarse_chunks, max_sparse_chunks, max_gist_chunks, max_total_chunks)` over decode segments.
+pub fn decode_nsa_chunks(call: &[CallSeg], spec: NsaKvSpec) -> (usize, usize, usize, usize) {
+    let (mut max_c, mut max_s, mut max_g, mut max_tot) = (0usize, 0usize, 0usize, 0usize);
     for c in call.iter().filter(|c| c.dec()) {
         // `tph::decode_local_kernel` starts writing at `nch_c_tph`, and `nch_c_act <= nch_c_tph` always holds.
         let n_coarse_tph = spec.tph_coarse_count(c.pos0);
@@ -438,11 +517,13 @@ pub fn decode_nsa_chunks(call: &[CallSeg], spec: NsaKvSpec) -> (usize, usize, us
         let cs_l = if c.pos0 < spec.w_loc { 10 } else { 7 };
         let nch_l = (qlast >> cs_l) - (loc_lo >> cs_l) + 1;
         let nch_s = spec.sparse_partials_at(c.pos0);
+        let nch_g = spec.gist_partials_at(c.pos0);
         max_c = max_c.max(nch_c);
         max_s = max_s.max(nch_s);
-        max_tot = max_tot.max(nch_c + nch_l + nch_s);
+        max_g = max_g.max(nch_g);
+        max_tot = max_tot.max(nch_c + nch_l + nch_s + nch_g);
     }
-    (max_c, max_s, max_tot)
+    (max_c, max_s, max_g, max_tot)
 }
 
 /// Key chunk shift of decode attention: own context only (batch-invariant); sliding window 128 keys.
@@ -562,6 +643,7 @@ pub fn build_call(slots: &mut Slots, segs: &[SegReq], lim: &Limits) -> Result<Ca
     let nsa = slots.nsa();
     require(!segs.is_empty() && segs.len() <= max_slots, "segments")?;
     let mut need_pages = 0usize;
+    let mut need_logical = 0usize;
     let mut need_crs_pages = 0usize;
     let mut t = 0usize;
     let mut nlog = 0usize;
@@ -571,19 +653,32 @@ pub fn build_call(slots: &mut Slots, segs: &[SegReq], lim: &Limits) -> Result<Ca
         require(segs[..i].iter().all(|o| o.slot != s.slot), "one segment per slot")?;
         let end = slots.length(s.slot) + s.m;
         require(end <= MAX_SESSION_TOKENS, "context too long")?;
-        let need = end.div_ceil(PAGE);
+        let logical_need = end.div_ceil(PAGE);
+        need_logical += logical_need.saturating_sub(slots.logical_pages[s.slot]);
+        let need = if let Some(spec) = nsa
+            && spec.gist_enabled()
+        {
+            logical_need.min(spec.host_pages_per_slot())
+        } else {
+            logical_need
+        };
         need_pages += need.saturating_sub(slots.pages(s.slot).len());
         if let Some(spec) = tph {
             let need_crs = spec.coarse_count(end).div_ceil(PAGE);
             need_crs_pages += need_crs.saturating_sub(slots.crs_pages(s.slot).len());
         } else if let Some(spec) = nsa {
-            let need_crs = spec.coarse_count(end).div_ceil(PAGE);
+            let need_crs = if spec.gist_enabled() {
+                spec.coarse_count(end).div_ceil(PAGE).min(spec.crs_ring_len())
+            } else {
+                spec.coarse_count(end).div_ceil(PAGE)
+            };
             need_crs_pages += need_crs.saturating_sub(slots.crs_pages(s.slot).len());
         }
         t += s.m;
         nlog += s.logits.min(s.m);
     }
-    require(need_pages <= slots.free_pages(), "KV page pool exhausted")?;
+    require(need_pages <= slots.phys_free_pages(), "KV page pool exhausted")?;
+    require(need_logical <= slots.free_pages(), "KV page pool exhausted")?;
     if tph.is_some() || nsa.is_some() {
         require(
             need_crs_pages <= slots.free_crs_pages(),
@@ -608,15 +703,30 @@ pub fn build_call(slots: &mut Slots, segs: &[SegReq], lim: &Limits) -> Result<Ca
     }
     let (pa_g, pa_g2, pa_g_far) = pa_items(&call, false, lim)?;
     let (pa_s, pa_s2, _) = pa_items(&call, true, lim)?;
-    let (pa_tph_items, pa_tph_items2, pa_tph_coarse, pa_nsa_sparse_items, pa_nsa_sparse_items2) =
-        if let Some(spec) = tph {
-            let (a, b, nc) = pa_tph_items(&call, spec, lim)?;
-            (a, b, nc, Vec::new(), Vec::new())
-        } else if let Some(spec) = nsa {
-            pa_nsa_items(&call, spec, lim)?
-        } else {
-            (Vec::new(), Vec::new(), 0, Vec::new(), Vec::new())
-        };
+    let (
+        pa_tph_items,
+        pa_tph_items2,
+        pa_tph_coarse,
+        pa_nsa_sparse_items,
+        pa_nsa_sparse_items2,
+        pa_nsa_gist_items,
+        pa_nsa_gist_items2,
+    ) = if let Some(spec) = tph {
+        let (a, b, nc) = pa_tph_items(&call, spec, lim)?;
+        (a, b, nc, Vec::new(), Vec::new(), Vec::new(), Vec::new())
+    } else if let Some(spec) = nsa {
+        pa_nsa_items(&call, spec, lim)?
+    } else {
+        (
+            Vec::new(),
+            Vec::new(),
+            0,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    };
     // Plan shared SWA scratch pages for any prefill segments before taking global KV pages.
     let any_pre = call.iter().any(|c| !c.dec());
     let mut seg_scr: Vec<Option<(usize, usize, usize)>> = Vec::with_capacity(call.len());
@@ -719,6 +829,8 @@ pub fn build_call(slots: &mut Slots, segs: &[SegReq], lim: &Limits) -> Result<Ca
         pa_tph_coarse,
         pa_nsa_sparse_items,
         pa_nsa_sparse_items2,
+        pa_nsa_gist_items,
+        pa_nsa_gist_items2,
     };
     for (i, (s, &c)) in segs.iter().zip(&call).enumerate() {
         let (len0, row) = (c.pos0, c.row0);
@@ -736,11 +848,24 @@ pub fn build_call(slots: &mut Slots, segs: &[SegReq], lim: &Limits) -> Result<Ca
         m.len.push(s.m as i32);
         m.tph_seg_pos0.push(len0 as i32);
         m.tph_seg_end.push((if c.dec() { len0 } else { len0 + s.m }) as i32);
-        slots.reserve(s.slot, (len0 + s.m).div_ceil(PAGE))?;
+        let need_host = if let Some(spec) = nsa
+            && spec.gist_enabled()
+        {
+            (len0 + s.m).div_ceil(PAGE).min(spec.host_pages_per_slot())
+        } else {
+            (len0 + s.m).div_ceil(PAGE)
+        };
+        slots.reserve(s.slot, need_host)?;
+        slots.logical_pages[s.slot] = slots.logical_pages[s.slot].max((len0 + s.m).div_ceil(PAGE));
         if let Some(spec) = tph {
             slots.reserve_crs(s.slot, spec.coarse_count(len0 + s.m).div_ceil(PAGE))?;
         } else if let Some(spec) = nsa {
-            slots.reserve_crs(s.slot, spec.coarse_count(len0 + s.m).div_ceil(PAGE))?;
+            let need_crs = if spec.gist_enabled() {
+                spec.coarse_count(len0 + s.m).div_ceil(PAGE).min(spec.crs_ring_len())
+            } else {
+                spec.coarse_count(len0 + s.m).div_ceil(PAGE)
+            };
+            slots.reserve_crs(s.slot, need_crs)?;
         }
     }
     // row groups by segment kind (consecutive segments of one kind merged): call rows and logit rows
@@ -772,15 +897,44 @@ pub fn build_call(slots: &mut Slots, segs: &[SegReq], lim: &Limits) -> Result<Ca
         let pages = slots.pages(c.slot);
         let crs_pages = slots.crs_pages(c.slot);
         let mut fill = |r: usize| {
-            for (j, &p) in pages.iter().enumerate() {
-                m.pt_g[r * KPT + j] = p;
+            if let Some(spec) = nsa
+                && spec.gist_enabled()
+            {
+                let hring = spec.host_ring_len();
+                if let Some(&p0) = pages.first() {
+                    m.pt_g[r * KPT] = p0;
+                }
+                if pages.len() > 1 {
+                    for j in 1..KPT {
+                        let idx = 1 + ((j - 1) % hring);
+                        if idx < pages.len() {
+                            m.pt_g[r * KPT + j] = pages[idx];
+                        }
+                    }
+                }
+            } else {
+                for (j, &p) in pages.iter().enumerate() {
+                    m.pt_g[r * KPT + j] = p;
+                }
             }
             for j in 0..KPT {
                 m.pt_r[r * KPT + j] = (c.slot * lim.ring + j % lim.ring) as i32;
             }
             if !m.pt_crs.is_empty() {
-                for (j, &p) in crs_pages.iter().enumerate() {
-                    m.pt_crs[r * KPT + j] = p;
+                if let Some(spec) = nsa
+                    && spec.gist_enabled()
+                {
+                    let cring = spec.crs_ring_len();
+                    for j in 0..KPT {
+                        let idx = j % cring;
+                        if idx < crs_pages.len() {
+                            m.pt_crs[r * KPT + j] = crs_pages[idx];
+                        }
+                    }
+                } else {
+                    for (j, &p) in crs_pages.iter().enumerate() {
+                        m.pt_crs[r * KPT + j] = p;
+                    }
                 }
             }
         };
@@ -1018,10 +1172,18 @@ fn pa_tph_items(call: &[CallSeg], spec: TargetPhotonSpec, lim: &Limits) -> Resul
     ))
 }
 
-/// 3-branch NSA Paged-KV prefill-attention work items: coarse splits (`[0..n_coarse_items)`), local splits
-/// (`[n_coarse_items..)`), and sparse exact splits (`pa_nsa_sparse_items`, 1 per tile with far chunks) all sharing
-/// the exact same tile IDs, split counts, and workspace partials so all 3 branches merge seamlessly in `p.ws` / `p.cnt`.
-type NsaItems = (Vec<[i32; 4]>, Vec<[i32; 4]>, usize, Vec<[i32; 4]>, Vec<[i32; 4]>);
+/// 3-branch (+ optional Bounded AsymKV Tier-2 gist) NSA Paged-KV prefill-attention work items: coarse splits
+/// (`[0..n_coarse_items)`), local splits (`[n_coarse_items..)`), sparse exact splits (`pa_nsa_sparse_items`), and
+/// gist splits (`pa_nsa_gist_items`) all sharing the exact same tile IDs, split counts, and workspace partials.
+type NsaItems = (
+    Vec<[i32; 4]>,
+    Vec<[i32; 4]>,
+    usize,
+    Vec<[i32; 4]>,
+    Vec<[i32; 4]>,
+    Vec<[i32; 4]>,
+    Vec<[i32; 4]>,
+);
 fn pa_nsa_items(call: &[CallSeg], spec: NsaKvSpec, lim: &Limits) -> Result<NsaItems, MetaError> {
     struct It {
         a: [i32; 4],
@@ -1055,20 +1217,24 @@ fn pa_nsa_items(call: &[CallSeg], spec: NsaKvSpec, lim: &Limits) -> Result<NsaIt
     let mut it: Vec<It> = Vec::new();
     let mut sp_a: Vec<[i32; 4]> = Vec::new();
     let mut sp_b: Vec<[i32; 4]> = Vec::new();
+    let mut g_a: Vec<[i32; 4]> = Vec::new();
+    let mut g_b: Vec<[i32; 4]> = Vec::new();
     let (mut tile, mut parts) = (0usize, 0usize);
     for (s, c) in call.iter().enumerate() {
         if c.dec() {
             continue;
         }
         let end_g = spec.end_g(c.pos0);
-        let n_far = spec.num_far_chunks(c.pos0);
+        let n_far = spec.active_far_chunks(c.pos0);
         let has_sparse = end_g > 0;
         let has_coarse = spec.coarse_fallback && n_far > spec.k_far();
+        let has_gist = spec.gist_count(c.pos0) > 0;
         let loc_lo = spec.loc_lo(c.pos0);
         let cb1 = if has_coarse { n_far.div_ceil(64) } else { 0 };
         let coarse_cuts = if cb1 > 0 { split_range(0, cb1) } else { Vec::new() };
         let n_crs = coarse_cuts.len().saturating_sub(1);
         let n_sp = usize::from(has_sparse);
+        let n_g = usize::from(has_gist);
         let mut r0 = 0;
         while r0 < 3 * c.m {
             let qmax = c.pos0 + (r0 + 127).min(3 * c.m - 1) / 3;
@@ -1076,7 +1242,7 @@ fn pa_nsa_items(call: &[CallSeg], spec: NsaKvSpec, lim: &Limits) -> Result<NsaIt
             let lb1 = qmax / 64 + 1;
             let loc_cuts = split_range(lb0, lb1);
             let n_loc = loc_cuts.len() - 1;
-            let n_tot = n_crs + n_sp + n_loc;
+            let n_tot = n_crs + n_sp + n_g + n_loc;
             for k in 0..n_crs {
                 it.push(It {
                     a: [s as i32, r0 as i32, coarse_cuts[k] as i32, coarse_cuts[k + 1] as i32],
@@ -1089,10 +1255,14 @@ fn pa_nsa_items(call: &[CallSeg], spec: NsaKvSpec, lim: &Limits) -> Result<NsaIt
                 sp_a.push([s as i32, r0 as i32, 0, 0]);
                 sp_b.push([n_crs as i32, n_tot as i32, parts as i32, tile as i32]);
             }
+            if has_gist {
+                g_a.push([s as i32, r0 as i32, 0, 0]);
+                g_b.push([(n_crs + n_sp) as i32, n_tot as i32, parts as i32, tile as i32]);
+            }
             for k in 0..n_loc {
                 it.push(It {
                     a: [s as i32, r0 as i32, loc_cuts[k] as i32, loc_cuts[k + 1] as i32],
-                    b: [(n_crs + n_sp + k) as i32, n_tot as i32, parts as i32, tile as i32],
+                    b: [(n_crs + n_sp + n_g + k) as i32, n_tot as i32, parts as i32, tile as i32],
                     w: (loc_cuts[k + 1] - loc_cuts[k]) as i64,
                     coarse: false,
                 });
@@ -1107,7 +1277,10 @@ fn pa_nsa_items(call: &[CallSeg], spec: NsaKvSpec, lim: &Limits) -> Result<NsaIt
     it.sort_by(|x, y| y.coarse.cmp(&x.coarse).then(y.a[2].cmp(&x.a[2])).then(y.w.cmp(&x.w)));
     let n_coarse_items = it.iter().take_while(|x| x.coarse).count();
     require(
-        it.len() <= lim.pa_items_cap && tile <= lim.pa_tiles_cap && sp_a.len() <= lim.pa_tiles_cap,
+        it.len() <= lim.pa_items_cap
+            && tile <= lim.pa_tiles_cap
+            && sp_a.len() <= lim.pa_tiles_cap
+            && g_a.len() <= lim.pa_tiles_cap,
         "nsa prefill attention items",
     )?;
     require(parts.max(1) <= lim.pa_partials_cap, "nsa prefill ws")?;
@@ -1117,6 +1290,8 @@ fn pa_nsa_items(call: &[CallSeg], spec: NsaKvSpec, lim: &Limits) -> Result<NsaIt
         n_coarse_items,
         sp_a,
         sp_b,
+        g_a,
+        g_b,
     ))
 }
 
@@ -1778,7 +1953,7 @@ mod tests {
         }
 
         // Decode chunks at 1M tokens: coarse (65,527 < 65,536 -> shift 10 -> 64 chunks) + local (9) + sparse (6 for 4+32 anc + 128 supp)
-        let (mc, ms, mt) = decode_nsa_chunks(
+        let (mc, ms, mg, mt) = decode_nsa_chunks(
             &[CallSeg {
                 slot: 0,
                 row0: 0,
@@ -1788,6 +1963,7 @@ mod tests {
             }],
             spec,
         );
+        assert_eq!(mg, 0);
         assert_eq!(mc, 64);
         assert_eq!(ms, 6);
         assert_eq!(mt, mc + ms + 9);
@@ -1796,5 +1972,98 @@ mod tests {
         s.truncate(0, 500).unwrap();
         assert_eq!(s.crs_pages(0).len(), 0);
         assert_eq!(s.tph_done_g()[0], 0);
+    }
+
+    #[test]
+    fn nsa_bounded_asymkv_ring_bounds_host_and_coarse_pages_to_1m() {
+        use ink_model::nsa_kv::NsaKvSpec;
+        let spec = NsaKvSpec::try_new_with_gist(16, 64, 128, 512, true, 512, 16).expect("valid bounded gist spec");
+        let max_slots = 2;
+        let phys_pages = max_slots * spec.host_pages_per_slot();
+        let logical_pages = 260;
+        let phys_crs = spec.coarse_pages_cap(phys_pages, max_slots);
+        let mut s = Slots::new_with_nsa_logical(max_slots, phys_pages, logical_pages, spec, phys_crs);
+        let lim4 = Limits {
+            max_chunk: 2048,
+            t_max: 2112,
+            swa_scratch_pages: 8,
+            pa_items_cap: 16_384,
+            pa_partials_cap: 16_384,
+            pa_tiles_cap: 512,
+            ..lim()
+        };
+
+        // Prefill 64K tokens in 2K chunks on slot 0 using only `host_pages_per_slot = 23` physical host pages!
+        let mut pos = 0usize;
+        let mut saw_gist_items = false;
+        while pos < 65_536 {
+            let m = build_call(
+                &mut s,
+                &[SegReq {
+                    slot: 0,
+                    m: 2048,
+                    logits: 1,
+                }],
+                &lim4,
+            )
+            .expect("bounded ring prefill must never exhaust pages");
+            if spec.gist_count(pos) > 0 {
+                assert!(
+                    !m.pa_nsa_gist_items.is_empty(),
+                    "expected gist prefill items at pos={pos}"
+                );
+                assert_eq!(m.pa_nsa_gist_items.len(), m.pa_nsa_gist_items2.len());
+                saw_gist_items = true;
+            } else {
+                assert!(
+                    m.pa_nsa_gist_items.is_empty(),
+                    "expected no gist items before eviction at pos={pos}"
+                );
+            }
+            // Host page table never touches page 0 (exact BF16 sink) when wrapping!
+            let p0 = s.pages(0)[0];
+            assert_eq!(m.pt_g[0], p0);
+            if s.pages(0).len() == spec.host_pages_per_slot() {
+                for j in 1..64 {
+                    assert_ne!(m.pt_g[j], p0, "ring must never recycle dedicated sink page 0 at j={j}");
+                }
+            }
+            pos += 2048;
+            s.advance(0, 2048);
+            s.set_tph_done_g(0, spec.end_g(pos) as u32);
+            s.set_nsa_evict_g(0, spec.evict_g(pos) as u32);
+        }
+        assert!(saw_gist_items);
+        // Physical host pages and coarse pages stay strictly capped at ring sizes!
+        assert_eq!(s.pages(0).len(), spec.host_pages_per_slot());
+        assert_eq!(s.crs_pages(0).len(), spec.crs_ring_len());
+        // Slot 1 still has its full independent physical page budget free, while logical `free_pages()` tracks
+        // `logical_pages - ceil(pos / PAGE)` so `adapter::check_pages()` stays in exact lockstep with `ink-sched`.
+        assert_eq!(s.phys_free_pages(), spec.host_pages_per_slot());
+        assert_eq!(s.free_pages(), logical_pages - 64);
+        assert_eq!(s.free_crs_pages(), spec.crs_ring_len());
+
+        // Decode chunks at 1M include `mg = 2` gist partials (512 / 256).
+        let (mc, ms, mg, mt) = decode_nsa_chunks(
+            &[CallSeg {
+                slot: 0,
+                row0: 0,
+                m: 16,
+                pos0: 1_048_500,
+                nlog: 16,
+            }],
+            spec,
+        );
+        assert_eq!(mg, 2);
+        assert_eq!(mt, mc + ms + mg + 9);
+
+        // Truncating into evicted gist history is rejected, while truncating within active window or to 0 succeeds.
+        assert!(s.truncate(0, 1024).is_err());
+        assert!(s.truncate(0, pos - 64).is_ok());
+        assert_eq!(s.free_pages(), logical_pages - 64);
+        assert!(s.truncate(0, 0).is_ok());
+        assert_eq!(s.nsa_evict_g()[0], spec.sink_g() as u32);
+        assert_eq!(s.phys_free_pages(), phys_pages);
+        assert_eq!(s.free_pages(), logical_pages);
     }
 }

@@ -2735,6 +2735,19 @@ impl Dev<'_> {
         }
     }
 
+    /// `nsa::evict_to_gist_kernel`: evicts `[evict_done_g[slot]..evict_g(seg_pos[s]))` from HBM FP8 `crs_k/crs_v` into
+    /// the Bounded AsymKV Tier-2 BF16 gist bank `(gist_k, gist_v, gist_m, gist_log2m)` using exact mass-penalized
+    /// global nearest-key centroid merging (`asymkv_global`). Fast-exits in `<1 us` when no eviction is due.
+    pub fn nsa_evict_to_gist(&self, p: &nsa::GistEvictParams, nseg: usize) -> Result<()> {
+        if nseg == 0 || p.gist_budget <= 0 {
+            return Ok(());
+        }
+        // SAFETY: `p.pt_crs` maps every chunk in `[evict_done_g[slot]..evict_g(seg_pos[s]))` inside `crs_k/crs_v`,
+        // `gist_{k,v,m,log2m}` are visit-sliced for `[max_slots][8][gist_stride]` and `gist_knorm` is sized for
+        // `[max_slots][8][gist_stride][128]`; each CTA `(0, h, s)` owns `(seg_slot[s], h)` exclusively.
+        unsafe { self.k.nsa_evict_to_gist_kernel(self.st, cfg([1, KVH, nseg], 256, 0), p) }
+    }
+
     /// Stage-1 per-head Quest decode scorer (2-pass exact row-max normalized) + deterministic radix top-K selector
     /// and per-`(slot, head)` 4-way HBM cache allocator.
     pub fn nsa_quest_decode(&self, p: &nsa::QuestParams, n: usize, score_blks: usize) -> Result<()> {
@@ -2772,9 +2785,10 @@ impl Dev<'_> {
         }
     }
 
-    /// 3-branch NSA decode/verify attention: masked FP8 coarse + unmodified BF16 local (`tph::decode_local<0,*>`) +
-    /// exact BF16 sparse (HBM cache) + 3-branch config-B combine (`1 <= R <= 16`).
-    #[expect(clippy::too_many_arguments, reason = "3-branch NSA decode launch parameters")]
+    /// 3-branch (+ optional Bounded AsymKV Tier-2 gist) NSA decode/verify attention: masked FP8 coarse + unmodified
+    /// BF16 local (`tph::decode_local<0,*>`) + exact BF16 sparse (HBM cache) + optional BF16 gist (`+log2 m`) +
+    /// config-B combine (`1 <= R <= 16`).
+    #[expect(clippy::too_many_arguments, reason = "4-branch NSA decode launch parameters")]
     pub fn nsa_decode_attn(
         &self,
         p_crs: &nsa::DecodeParams,
@@ -2784,6 +2798,7 @@ impl Dev<'_> {
         grid_x_crs: usize,
         grid_x_loc: usize,
         grid_x_sp: usize,
+        grid_x_gist: usize,
     ) -> Result<()> {
         let r = usize::try_from(p_sp.da.R).unwrap_or(0);
         if !(1..=16).contains(&r) || n == 0 {
@@ -2793,10 +2808,11 @@ impl Dev<'_> {
             });
         }
         let nw = crate::engine::meta::da_variant(r);
+        let has_gist = p_sp.gist_budget > 0;
         // SAFETY: `p_crs` writes unscaled FP32 partials `[0..nch_c)` (pre-scaled by 256.0f), unmodified
-        // `tph::decode_local_kernel<0,*>` writes BF16 partials `[nch_c..nch_c+nch_l)`, `p_sp` reads HBM hot-chunk
-        // cache lines assigned by `quest_select` and writes BF16 partials `[nch_c+nch_l..nch_c+nch_l+nch_s)`, all
-        // bounded by `da_opart`, and `nsa::combine_kernel` merges all `nch_c + nch_l + nch_s <= max_chunks` partials.
+        // `tph::decode_local_kernel<0,*>` writes BF16 partials `[nch_c..nch_c+nch_l)`, `p_sp` writes BF16 sparse
+        // partials `[nch_c+nch_l.. +nch_s)`, optional `decode_gist_kernel*` writes BF16 `+log2 m` gist partials
+        // `[gist_base.. +nch_g)`, all bounded by `da_opart`, and `nsa::combine_kernel` merges all partials.
         unsafe {
             if nw > 3 {
                 let cc = cfg([grid_x_crs.max(1), 8, n], 4 * 32, DA_SMEM16);
@@ -2805,6 +2821,10 @@ impl Dev<'_> {
                 self.k.nsa_decode_coarse_masked_kernel16(self.st, cc, p_crs)?;
                 self.k.tph_decode_local_kernel16_0(self.st, cl, p_loc)?;
                 self.k.nsa_decode_sparse_kernel16(self.st, cs, p_sp)?;
+                if has_gist {
+                    let cg = cfg([grid_x_gist.max(1), 8, n], 4 * 32, DA_SMEM16);
+                    self.k.nsa_decode_gist_kernel16(self.st, cg, p_sp)?;
+                }
             } else {
                 let cc = cfg([grid_x_crs.max(1), 8, n], 4 * 32, DA_SMEM);
                 let cl = cfg([grid_x_loc.max(1), 8, n], 4 * 32, DA_SMEM);
@@ -2813,10 +2833,18 @@ impl Dev<'_> {
                     self.k.nsa_decode_coarse_masked_kernel_true(self.st, cc, p_crs)?;
                     self.k.tph_decode_local_kernel_0_true(self.st, cl, p_loc)?;
                     self.k.nsa_decode_sparse_kernel_true(self.st, cs, p_sp)?;
+                    if has_gist {
+                        let cg = cfg([grid_x_gist.max(1), 8, n], 4 * 32, DA_SMEM);
+                        self.k.nsa_decode_gist_kernel_true(self.st, cg, p_sp)?;
+                    }
                 } else {
                     self.k.nsa_decode_coarse_masked_kernel_false(self.st, cc, p_crs)?;
                     self.k.tph_decode_local_kernel_0_false(self.st, cl, p_loc)?;
                     self.k.nsa_decode_sparse_kernel_false(self.st, cs, p_sp)?;
+                    if has_gist {
+                        let cg = cfg([grid_x_gist.max(1), 8, n], 4 * 32, DA_SMEM);
+                        self.k.nsa_decode_gist_kernel_false(self.st, cg, p_sp)?;
+                    }
                 }
             }
             self.k.nsa_combine_kernel(self.st, cfg([DA_G * r, 8, n], 128, 0), p_sp)
@@ -2865,6 +2893,20 @@ impl Dev<'_> {
         unsafe {
             self.k
                 .nsa_prefill_sparse_kernel(self.st, cfg([nitems, 8, 1], 128, PFA_FAR_SMEM), p)
+        }
+    }
+
+    /// Prefill Branch C-Gist: Bounded AsymKV BF16 gist attention (`nsa::prefill_gist_kernel`), adding per-centroid
+    /// `+log2(m_i)` bias in log2 softmax space and merging unscaled float32 partials into `p.pfa.ws`/`p.pfa.cnt`.
+    pub fn nsa_prefill_gist(&self, p: &nsa::PrefillParams, nitems: usize) -> Result<()> {
+        if nitems == 0 || p.gist_budget <= 0 {
+            return Ok(());
+        }
+        // SAFETY: `p.pfa.items[0..nitems)` are gist tile work items from `meta::pa_nsa_items` sharing tile IDs and
+        // split counts with coarse, sparse, and local splits; `p.gist_{k,v,log2m}` are visit-sliced for `[max_slots][8][gist_stride]`.
+        unsafe {
+            self.k
+                .nsa_prefill_gist_kernel(self.st, cfg([nitems, 8, 1], 128, PFA_FAR_SMEM), p)
         }
     }
 
@@ -3522,14 +3564,7 @@ impl Dev<'_> {
     /// `moe_launch_dev<FMT, MODE>`: for decode calls (`rg <= 64 * topk`) launches `pmoe::moe_gemm_dec<FMT, MODE, 5, 4>`
     /// (BN_DEC=16, 4 warps, NT in {1, 2}); for prefill launches `pmoe::moe_gemm2<FMT, MODE, 3, 8>` (FMT=3 NVFP4_N1S1
     /// 1-byte scales, or FMT=1 MXFP8).
-    pub fn moe_gemm(
-        &self,
-        nvfp4: bool,
-        rg: usize,
-        topk: usize,
-        p13: &pmoe::Params,
-        p2: &pmoe::Params,
-    ) -> Result<()> {
+    pub fn moe_gemm(&self, nvfp4: bool, rg: usize, topk: usize, p13: &pmoe::Params, p2: &pmoe::Params) -> Result<()> {
         if rg <= 64 * topk {
             let grid = ink_model::plan::moe_dec_items_bound(rg);
             let smem = if nvfp4 { MOE_DEC_SMEM_N1S1 } else { MOE_DEC_SMEM_MXFP8 };

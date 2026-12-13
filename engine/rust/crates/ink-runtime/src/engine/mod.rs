@@ -86,7 +86,7 @@ fn retarget(
     e: &mut graphs::Entry,
     chunks: (usize, usize),
     tph_chunks: (usize, usize),
-    nsa_chunks: (usize, usize, usize),
+    nsa_chunks: (usize, usize, usize, usize),
     r: usize,
     n: usize,
     sm_count: usize,
@@ -95,7 +95,7 @@ fn retarget(
 ) -> Res<()> {
     let swa_chunks = e.chunks.1.max(chunks.1);
     let r_try = e.r.max(r);
-    let max_ch = chunks.0.max(swa_chunks).max(tph_chunks.1).max(nsa_chunks.2);
+    let max_ch = chunks.0.max(swa_chunks).max(tph_chunks.1).max(nsa_chunks.3);
     let r_eff = if n * 8 * max_ch * ops::DA_G * r_try * 128 <= opart {
         r_try
     } else {
@@ -149,7 +149,7 @@ fn retarget(
         }
     }
     if upd_nsa {
-        let (gx_c, gx_s, gx_tot) = nsa_chunks;
+        let (gx_c, gx_s, gx_g, gx_tot) = nsa_chunks;
         if n * 8 * gx_tot * ops::DA_G * r_eff * 128 > opart {
             return Err(RuntimeError::request("nsa decode partials"));
         }
@@ -158,12 +158,14 @@ fn retarget(
         let w_c = u32::try_from(meta::pick_workers_warp_n(n, gx_c.max(1), sm_count * 2, da_nw)).rt()?;
         let w_l = u32::try_from(meta::pick_workers_warp_n(n, 10, sm_count * 2, da_nw)).rt()?;
         let w_s = u32::try_from(meta::pick_workers_warp_n(n, gx_s.max(1), sm_count * 2, da_nw)).rt()?;
+        let w_g = u32::try_from(meta::pick_workers_warp_n(n, gx_g.max(1), sm_count * 2, da_nw)).rt()?;
         for dn in &mut e.da_nsa {
             dn.params.da.max_chunks = gx_tot_i32;
             dn.params.da.R = r_i32;
             dn.grid[0] = match dn.kind {
                 graphs::NsaNodeKind::Coarse => w_c,
                 graphs::NsaNodeKind::Sparse => w_s,
+                graphs::NsaNodeKind::Gist => w_g,
                 graphs::NsaNodeKind::Combine => combine_gx,
             };
             e.graph
@@ -472,25 +474,34 @@ impl Engine {
         let tph = tph_loaded.as_ref().map(|(s, _)| *s);
         let nsa = match config.nsa_kv {
             Some(cfg) => Some(
-                NsaKvSpec::try_new(
+                NsaKvSpec::try_new_with_gist(
                     cfg.chunk_size as usize,
                     cfg.topk as usize,
                     cfg.host_gib as usize,
                     cfg.hbm_cache_mib as usize,
                     cfg.coarse_fallback,
+                    cfg.gist_budget as usize,
+                    cfg.active_pages as usize,
                 )
                 .rt()?,
             ),
             None => None,
         };
+        let phys_num_pages = if let Some(spec) = nsa
+            && spec.gist_enabled()
+        {
+            (config.num_pages as usize).min((config.max_slots as usize) * spec.host_pages_per_slot())
+        } else {
+            config.num_pages as usize
+        };
         if let Some(spec) = nsa {
-            let need_host = spec.host_pool_bytes(config.num_pages as usize);
+            let need_host = spec.host_pool_bytes(phys_num_pages);
             let cap_host = spec.host_cap_bytes();
             if need_host > cap_host {
                 return Err(RuntimeError::request(format!(
                     "nsa_kv host backing store for {} pages needs {:.2} GiB, exceeding --nsa-host-gib {} GiB \
                      (reduce --kv-pages or increase --nsa-host-gib)",
-                    config.num_pages,
+                    phys_num_pages,
                     need_host as f64 / 1_073_741_824.0,
                     spec.host_gib,
                 )));
@@ -537,14 +548,17 @@ impl Engine {
                 chunk_size: spec.chunk_size,
                 topk: spec.topk,
                 max_sel: spec.max_sel(),
-                num_crs_pages: spec.coarse_pages_cap(config.num_pages as usize, max_slots),
+                num_crs_pages: spec.coarse_pages_cap(phys_num_pages, max_slots),
                 cache_sets_per_head: spec.cache_sets_per_head(max_slots),
                 cache_lines_per_head: spec.cache_lines_per_head(max_slots),
+                gist_budget: spec.gist_budget,
+                gist_stride: spec.gist_stride(),
+                active_pages: spec.active_pages,
             }
         });
         let mem = MemConfig {
             max_slots: config.max_slots as usize,
-            num_pages: config.num_pages as usize,
+            num_pages: phys_num_pages,
             t_max: config.t_max as usize,
             max_chunk: config.max_chunk as usize,
             logit_rows_max: config.logit_rows_max as usize,
@@ -637,9 +651,13 @@ impl Engine {
             (KernelId::NsaDecodeSparseKernelFalse, DA_SMEM),
             (KernelId::NsaDecodeSparseKernelTrue, DA_SMEM),
             (KernelId::NsaDecodeSparseKernel16, DA_SMEM16),
+            (KernelId::NsaDecodeGistKernelFalse, DA_SMEM),
+            (KernelId::NsaDecodeGistKernelTrue, DA_SMEM),
+            (KernelId::NsaDecodeGistKernel16, DA_SMEM16),
             (KernelId::NsaPrefillQuestTopkKernel, NSA_PF_QUEST_SMEM),
             (KernelId::NsaPrefillCoarseMaskedKernel, PFA_FP8_FAR_SMEM),
             (KernelId::NsaPrefillSparseKernel, PFA_FAR_SMEM),
+            (KernelId::NsaPrefillGistKernel, PFA_FAR_SMEM),
         ] {
             k.function(id).set_max_dynamic_smem(smem).rt()?;
         }
@@ -668,19 +686,27 @@ impl Engine {
             st.memset_zero(&nb.pa_cnt).rt()?;
             st.memset_zero(&nb.sel_cnt).rt()?;
             st.memset_zero(&nb.pf_sel_cnt).rt()?;
+            if let Some(gb) = &nb.gist {
+                st.memset_zero(&gb.evict_done_g).rt()?;
+            }
             let hbm_crs_bytes = 4 * FULL_VISITS * np.num_crs_pages * ink_model::plan::PAGE_ELEMS;
             let hbm_cache_bytes = nb.hbm_cache.bytes();
+            let hbm_gist_bytes = spec.gist_hbm_bytes(mem.max_slots);
             eprintln!(
-                "[engine] nsa_paged_kv v2 C={} K_far={} (max_sel={}) coarse_fallback={} host_pool={:.2} GiB (NUMA node={:?}, bound={}) hbm_coarse={:.2} GiB ({} crs_pages/visit) hbm_cache={:.1} MiB ({} sets x 4 ways + {} overflow/(slot,head))",
+                "[engine] nsa_paged_kv v2 C={} K_far={} (max_sel={}) coarse_fallback={} gist_budget={} active_pages={} host_pool={:.2} GiB ({} pages, NUMA node={:?}, bound={}) hbm_coarse={:.2} GiB ({} crs_pages/visit) hbm_gist={:.1} MiB hbm_cache={:.1} MiB ({} sets x 4 ways + {} overflow/(slot,head))",
                 spec.chunk_size,
                 spec.k_far(),
                 np.max_sel,
                 spec.coarse_fallback,
+                spec.gist_budget,
+                spec.active_pages,
                 host.bytes() as f64 / 1_073_741_824.0,
+                mem.num_pages,
                 host.numa_node(),
                 host.numa_bound(),
                 hbm_crs_bytes as f64 / 1_073_741_824.0,
                 np.num_crs_pages,
+                hbm_gist_bytes as f64 / 1_048_576.0,
                 hbm_cache_bytes as f64 / 1_048_576.0,
                 np.cache_sets_per_head,
                 np.max_sel,
@@ -755,7 +781,13 @@ impl Engine {
         check_free(&ctx, config.graph_mem + HEADROOM, config.kv_fp8, tph, nsa, "the engine")?;
         let slots = match (tph, tph_plan, nsa, nsa_plan) {
             (Some(spec), Some(tp), _, _) => Slots::new_with_tph(mem.max_slots, mem.num_pages, spec, tp.num_crs_pages),
-            (_, _, Some(spec), Some(np)) => Slots::new_with_nsa(mem.max_slots, mem.num_pages, spec, np.num_crs_pages),
+            (_, _, Some(spec), Some(np)) => Slots::new_with_nsa_logical(
+                mem.max_slots,
+                mem.num_pages,
+                config.num_pages as usize,
+                spec,
+                np.num_crs_pages,
+            ),
             _ => Slots::new(mem.max_slots, mem.num_pages),
         };
         Ok(Engine {
@@ -900,13 +932,24 @@ impl Engine {
             }
         } else if let (Some(nb), Some(spec)) = (&a.nsa, self.nsa) {
             let ms = self.mem.max_slots;
-            let (crs_gen, mut done_g_host) = {
+            let (crs_gen, mut done_g_host, mut evict_g_host) = {
                 let slots = self.slots.borrow();
-                (slots.crs_page_gen(), slots.tph_done_g().to_vec())
+                (
+                    slots.crs_page_gen(),
+                    slots.tph_done_g().to_vec(),
+                    slots.nsa_evict_g().to_vec(),
+                )
             };
             done_g_host.extend_from_within(0..ms);
             for c in &m.call {
                 done_g_host[ms + c.slot] = spec.end_g(c.pos0) as u32;
+            }
+            if let Some(gb) = &nb.gist {
+                evict_g_host.extend_from_within(0..ms);
+                for c in &m.call {
+                    evict_g_host[ms + c.slot] = spec.evict_g(c.pos0) as u32;
+                }
+                st.htod(&gb.evict_done_g, &evict_g_host).rt()?;
             }
             if self
                 .pt_crs_sig
@@ -940,6 +983,15 @@ impl Engine {
                 let si2 = nb.pa_sparse_items2.cast::<[i32; 4]>().rt()?;
                 st.htod(&si1.slice(0..nsp).rt()?, &m.pa_nsa_sparse_items).rt()?;
                 st.htod(&si2.slice(0..nsp).rt()?, &m.pa_nsa_sparse_items2).rt()?;
+            }
+            let ngi = m.pa_nsa_gist_items.len();
+            if ngi > 0
+                && let Some(gb) = &nb.gist
+            {
+                let gi1 = gb.pa_gist_items.cast::<[i32; 4]>().rt()?;
+                let gi2 = gb.pa_gist_items2.cast::<[i32; 4]>().rt()?;
+                st.htod(&gi1.slice(0..ngi).rt()?, &m.pa_nsa_gist_items).rt()?;
+                st.htod(&gi2.slice(0..ngi).rt()?, &m.pa_nsa_gist_items2).rt()?;
             }
         }
         let nd = m.dctx.len();
@@ -1056,10 +1108,8 @@ impl Runtime for Engine {
         self.marks.clear();
         let glue = if self.glue == Glue::Reference { 1 } else { 6 };
         let tree_armed = self.spec.tree_armed.take();
-        let tree_active = tree_armed.is_some()
-            && self.tph.is_none()
-            && self.nsa.is_none()
-            && m.call.iter().all(|c| c.dec());
+        let tree_active =
+            tree_armed.is_some() && self.tph.is_none() && self.nsa.is_none() && m.call.iter().all(|c| c.dec());
         let mut key = meta::cache_key(glue, &m.call);
         if tree_active {
             key.push_str(":tree");
@@ -1140,7 +1190,7 @@ impl Runtime for Engine {
         let tph_chunks = self.tph.map_or((0, 0), |spec| meta::decode_tph_chunks(&m.call, spec));
         let nsa_chunks = self
             .nsa
-            .map_or((0, 0, 0), |spec| meta::decode_nsa_chunks(&m.call, spec));
+            .map_or((0, 0, 0, 0), |spec| meta::decode_nsa_chunks(&m.call, spec));
         let r = meta::decode_r(&m.call);
         if graphed {
             if let Some(e) = self.graphs.entry_mut(&key) {
@@ -1284,15 +1334,45 @@ impl Runtime for Engine {
             for fi in 0..ink_model::plan::FULL_VISITS {
                 let kp = a.kpool.slice(fi * g_bytes..(fi + 1) * g_bytes).rt()?;
                 let vp = a.vpool.slice(fi * g_bytes..(fi + 1) * g_bytes).rt()?;
-                dev.kv_compact_tree(s, self.mem.kv_fp8, &kp, &vp, &pt_g_dec, ink_model::plan::KPT, &a.da_ctx, &a.cnt, path_buf)
-                    .rt()?;
+                dev.kv_compact_tree(
+                    s,
+                    self.mem.kv_fp8,
+                    &kp,
+                    &vp,
+                    &pt_g_dec,
+                    ink_model::plan::KPT,
+                    &a.da_ctx,
+                    &a.cnt,
+                    path_buf,
+                )
+                .rt()?;
             }
             let r_elems = ms * self.mem.ring_pages() * ink_model::plan::PAGE_ELEMS;
             for ri in 0..ink_model::plan::RING_VISITS {
-                let kp = a.kring.slice(ri * r_elems..(ri + 1) * r_elems).rt()?.cast::<u8>().rt()?;
-                let vp = a.vring.slice(ri * r_elems..(ri + 1) * r_elems).rt()?.cast::<u8>().rt()?;
-                dev.kv_compact_tree(s, false, &kp, &vp, &pt_r_dec, ink_model::plan::KPT, &a.da_ctx, &a.cnt, path_buf)
+                let kp = a
+                    .kring
+                    .slice(ri * r_elems..(ri + 1) * r_elems)
+                    .rt()?
+                    .cast::<u8>()
                     .rt()?;
+                let vp = a
+                    .vring
+                    .slice(ri * r_elems..(ri + 1) * r_elems)
+                    .rt()?
+                    .cast::<u8>()
+                    .rt()?;
+                dev.kv_compact_tree(
+                    s,
+                    false,
+                    &kp,
+                    &vp,
+                    &pt_r_dec,
+                    ink_model::plan::KPT,
+                    &a.da_ctx,
+                    &a.cnt,
+                    path_buf,
+                )
+                .rt()?;
             }
         }
         let args = glue::CommitArgs {
@@ -1305,9 +1385,7 @@ impl Runtime for Engine {
             row0: a.row0.ptr(),
             slot: a.slot.ptr(),
             cnt: a.cnt.ptr(),
-            path: tree_path_buf
-                .as_ref()
-                .map_or(bytemuck::Zeroable::zeroed(), DevBuf::ptr),
+            path: tree_path_buf.as_ref().map_or(bytemuck::Zeroable::zeroed(), DevBuf::ptr),
             nseg: s as i32,
             nvisits: NVISITS as i32,
         };
@@ -1338,9 +1416,11 @@ impl Runtime for Engine {
                     if is_dec {
                         if k > 0 {
                             slots.set_tph_done_g(slot, spec.end_g(pos0) as u32);
+                            slots.set_nsa_evict_g(slot, spec.evict_g(pos0) as u32);
                         }
                     } else if k == cm {
                         slots.set_tph_done_g(slot, spec.end_g(pos0 + cm) as u32);
+                        slots.set_nsa_evict_g(slot, spec.evict_g(pos0 + cm) as u32);
                     }
                 }
             }

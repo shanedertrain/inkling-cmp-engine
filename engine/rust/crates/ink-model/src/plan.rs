@@ -144,6 +144,12 @@ pub struct NsaKvPlan {
     pub cache_sets_per_head: usize,
     /// Total persistent 4-way cache lines per `(slot, KV head)` (`cache_sets_per_head * 4`).
     pub cache_lines_per_head: usize,
+    /// Bounded AsymKV Tier-2 BF16 gist centroids per `(slot, visit, KV head)` (`0` = disabled).
+    pub gist_budget: usize,
+    /// Per-`(slot, visit, KV head)` buffer stride (`gist_budget + 64` when enabled, else `0`).
+    pub gist_stride: usize,
+    /// Active `1,024`-token exact Quest/host pages retained before eviction into Tier-2 gist (`0` when disabled or pure gist).
+    pub active_pages: usize,
 }
 
 /// Sizes that shape the plan (`EngineConfig`; defaults as in `ink_rt.h`).
@@ -375,6 +381,26 @@ pub struct TargetPhotonBuffers<A: Alloc> {
     pub pa_items2: A::Buf<u8>,
 }
 
+/// Device buffers allocated only when Bounded AsymKV Tier-2 gist eviction is enabled (`gist_budget > 0`).
+#[allow(missing_docs)]
+pub struct NsaGistBuffers<A: Alloc> {
+    /// Per-`(visit, slot, KV head)` BF16 gist keys `[8][max_slots][8][gist_stride][128]`.
+    pub gist_k: A::Buf<Bf16>,
+    /// Per-`(visit, slot, KV head)` BF16 gist values `[8][max_slots][8][gist_stride][128]`.
+    pub gist_v: A::Buf<Bf16>,
+    /// Per-`(visit, slot, KV head)` FP32 token mass `[8][max_slots][8][gist_stride]`.
+    pub gist_m: A::Buf<f32>,
+    /// Per-`(visit, slot, KV head)` FP32 `log2(mass)` attention bias `[8][max_slots][8][gist_stride]`.
+    pub gist_log2m: A::Buf<f32>,
+    /// Shared per-visit scratch of unit-normalized FP16 keys `[max_slots][8][gist_stride][128]` for GPU cosine merges.
+    pub gist_knorm: A::Buf<u16>,
+    /// Dual-watermark evicted chunk counts `[2 * max_slots]` (mirrors `done_g`).
+    pub evict_done_g: A::Buf<u32>,
+    /// Prefill gist split work items (`[pa_tiles_cap]` int4 pairs).
+    pub pa_gist_items: A::Buf<u8>,
+    pub pa_gist_items2: A::Buf<u8>,
+}
+
 /// Device buffers allocated only when opt-in 3-branch NSA Paged-KV is enabled (`0` arena bytes when disabled).
 #[allow(missing_docs)]
 pub struct NsaKvBuffers<A: Alloc> {
@@ -423,6 +449,8 @@ pub struct NsaKvBuffers<A: Alloc> {
     pub pa_sparse_items2: A::Buf<u8>,
     /// Maximum far-chunk capacity per slot for aliasing `score_buf` (`ordered u16 [max_slots][8][max_chunks]`) in `da_opart`.
     pub max_chunks_per_slot: usize,
+    /// Optional Bounded AsymKV Tier-2 gist bank (`None` when `gist_budget == 0`: zero arena bytes).
+    pub gist: Option<NsaGistBuffers<A>>,
 }
 
 /// Every buffer of `Engine::alloc`. Persistent buffers are taken directly from `ar`; lifetime-disjoint per-visit
@@ -563,7 +591,9 @@ impl<A: Alloc> Activations<A> {
     /// [`CudaError::ArenaExhausted`] naming the first buffer that does not fit.
     pub fn alloc_with_cap(ar: &mut A, c: &MemConfig, max_session_tokens: usize) -> Result<Self, CudaError> {
         let (t, s) = (c.t_max, c.max_slots);
-        let da_chunks = decode_chunks_cap(max_session_tokens);
+        let da_chunks = decode_chunks_cap(max_session_tokens)
+            + c.nsa
+                .map_or(0, |np| np.gist_budget.div_ceil(crate::nsa_kv::GIST_PER_PARTIAL));
         let kv_elem = if c.kv_fp8 { 1 } else { 2 };
         let full_visits = if c.nsa.is_some() {
             0
@@ -807,6 +837,31 @@ impl<A: Alloc> Activations<A> {
             let pa_items2 = ar.take::<u8>(pa_items_cap * INT4_BYTES, "nsa pa items2")?;
             let pa_sparse_items = ar.take::<u8>(pa_tiles_cap * INT4_BYTES, "nsa pa sparse items")?;
             let pa_sparse_items2 = ar.take::<u8>(pa_tiles_cap * INT4_BYTES, "nsa pa sparse items2")?;
+            let gist = if np.gist_budget > 0 {
+                let gs = np.gist_stride;
+                let g_vecs = FULL_VISITS * s * KVH * gs * HD;
+                let g_scalars = FULL_VISITS * s * KVH * gs;
+                let gist_k = ar.take::<Bf16>(g_vecs, "nsa gist k")?;
+                let gist_v = ar.take::<Bf16>(g_vecs, "nsa gist v")?;
+                let gist_m = ar.take::<f32>(g_scalars, "nsa gist m")?;
+                let gist_log2m = ar.take::<f32>(g_scalars, "nsa gist log2m")?;
+                let gist_knorm = ar.take::<u16>(s * KVH * gs * HD, "nsa gist knorm")?;
+                let evict_done_g = ar.take::<u32>(2 * s, "nsa evict_done_g")?;
+                let pa_gist_items = ar.take::<u8>(pa_tiles_cap * INT4_BYTES, "nsa pa gist items")?;
+                let pa_gist_items2 = ar.take::<u8>(pa_tiles_cap * INT4_BYTES, "nsa pa gist items2")?;
+                Some(NsaGistBuffers {
+                    gist_k,
+                    gist_v,
+                    gist_m,
+                    gist_log2m,
+                    gist_knorm,
+                    evict_done_g,
+                    pa_gist_items,
+                    pa_gist_items2,
+                })
+            } else {
+                None
+            };
             Some(NsaKvBuffers {
                 crs_kpool,
                 crs_vpool,
@@ -835,6 +890,7 @@ impl<A: Alloc> Activations<A> {
                 pa_sparse_items,
                 pa_sparse_items2,
                 max_chunks_per_slot: max_session_tokens.div_ceil(np.chunk_size),
+                gist,
             })
         } else {
             None
@@ -1154,6 +1210,9 @@ mod tests {
             num_crs_pages: spec.coarse_pages_cap(16_384, 16),
             cache_sets_per_head: spec.cache_sets_per_head(16),
             cache_lines_per_head: spec.cache_lines_per_head(16),
+            gist_budget: 0,
+            gist_stride: 0,
+            active_pages: 0,
         };
         let cfg = MemConfig {
             max_slots: 16,
@@ -1182,6 +1241,36 @@ mod tests {
         assert!(
             cap < 68 * GIB,
             "expected 16x1M NSA arena < 68 GiB, got {:.2} GiB",
+            cap as f64 / GIB as f64
+        );
+        assert!(nb.gist.is_none(), "gist buffers must be None when gist_budget == 0");
+
+        // Bounded AsymKV (P=64 active pages = 64K exact Quest + B=512 BF16 gists): 16 x 1M fits in < 40 GiB HBM and ~35 GiB host RAM!
+        let gspec = NsaKvSpec::try_new_with_gist(16, 64, 64, 512, true, 512, 64).expect("valid gist spec");
+        let gnp = NsaKvPlan {
+            chunk_size: gspec.chunk_size,
+            topk: gspec.topk,
+            max_sel: gspec.max_sel(),
+            num_crs_pages: gspec.coarse_pages_cap(16 * gspec.host_pages_per_slot(), 16),
+            cache_sets_per_head: gspec.cache_sets_per_head(16),
+            cache_lines_per_head: gspec.cache_lines_per_head(16),
+            gist_budget: gspec.gist_budget,
+            gist_stride: gspec.gist_stride(),
+            active_pages: gspec.active_pages,
+        };
+        let gcfg = MemConfig {
+            num_pages: 16 * gspec.host_pages_per_slot(),
+            nsa: Some(gnp),
+            ..cfg
+        };
+        let gcap = gcfg.arena_bytes_capped(1_048_576);
+        let mut gp = ArenaPlan::new(gcap);
+        let ga = Activations::alloc_with_cap(&mut gp, &gcfg, 1_048_576).expect("bounded gist arena alloc");
+        assert!(ga.nsa.expect("nsa bufs").gist.is_some());
+        assert!(
+            gcap + 25 * GIB < cap,
+            "expected bounded gist to save >25 GiB HBM on 16x1M: bounded={:.2} GiB vs unbounded={:.2} GiB",
+            gcap as f64 / GIB as f64,
             cap as f64 / GIB as f64
         );
     }
