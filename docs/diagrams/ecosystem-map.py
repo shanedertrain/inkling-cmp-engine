@@ -9,7 +9,7 @@ def build():
         subtitle="Native NVFP4 Rust engine, FITQ v1.0.3 TensorFold stack, and the photon-forge toolkit",
         note=Note(
             "When to Use Which",
-            "Use inkling-cmp-engine for max speed (2,470-2,624 tok/s c=16), native NVFP4/Derisked weights, 1M BF16/FP8 ctx, PHOTON C=8, and built-in DUNNO thinking controls. Use FITQ v1.0.3 + TensorFold for 15.9 GB checkpoints or 24-48 GB cards.",
+            "Use inkling-cmp-engine for max speed (2,470-2,624 tok/s c=16), native NVFP4/Derisked weights, 1M BF16/FP8 ctx, --nsa-paged-kv (8x1M = 7.95M on 1x 80G, PCIe x16 + host RAM), --target-photon, and built-in DUNNO controls. Use FITQ v1.0.3 + TensorFold for 15.9 GB checkpoints or 24-48 GB cards.",
         ),
         theme=dark(),
     )
@@ -35,7 +35,8 @@ def build():
                     Tiles([
                         "Pure-Rust + sm_80 CUDA",
                         "SLOTS=16 + DFlash2 B=16",
-                        "1M BF16 / 2x1M FP8 ctx",
+                        "NSA Paged-KV: 8x1M (7.95M)",
+                        "Target-PHOTON + 1M BF16/FP8",
                         "DUNNO auto-think + loop",
                         "2,470-2,624 tok/s @180W",
                     ], cols=1),

@@ -64,7 +64,7 @@ def build_chart():
     )
     fig.text(
         0.5, 0.922,
-        "Capacity vs cold-prefill & hardware requirements across Dense BF16 (default), --kv-fp8, --target-photon, and --nsa-paged-kv (all 8/8 global visits, LOCAL:0 spills)",
+        "With DFlash2 B=16 (WiSE70-BF16) speculative decode + lookup 8  |  Dense BF16 (default), --kv-fp8, --target-photon, and --nsa-paged-kv (LOCAL:0 spills)",
         ha="center", fontsize=9.8, color=MUTED,
     )
 
@@ -193,8 +193,8 @@ def build_chart():
     ax3.set_xticks(x3)
     ax3.set_xticklabels(ctx_labels, fontsize=8.5)
     ax3.set_ylim(0, 275)
-    ax3.set_ylabel("Decode Throughput (tok/s, 180 W)", fontsize=9.0)
-    ax3.set_title("3. 524K & 1.00M Decode Speed (1x 80 GiB)", fontsize=11.0, fontweight="bold", pad=10)
+    ax3.set_ylabel("Speculative Decode (tok/s, WiSE70 B=16, 180 W)", fontsize=8.8)
+    ax3.set_title("3. 524K & 1.00M Speculative Decode (WiSE70 B=16, 1x 80 GiB)", fontsize=10.6, fontweight="bold", pad=10)
     ax3.legend(loc="upper left", frameon=True, facecolor=PANEL, edgecolor=BORDER, fontsize=7.6)
 
     # ------------------------------------------------------------------
@@ -239,7 +239,7 @@ def build_chart():
 
     fig.text(
         0.5, 0.036,
-        "Short-ctx zero regression (slots=16, 1M max-len, 180 W): c=1 521.7/342.3/220.9 | c=8 1,805.1/964.5/862.4 | c=16 2,555.1/1,375.6/1,259.9 tok/s  |  <1024: 5/5 bit-exact  |  DUNNO: 5/5 PASS",
+        "Short-ctx WiSE70 B=16 spec decode (slots=16, 1M max-len, 180 W): c=1 521.7/342.3/220.9 | c=8 1,805.1/964.5/862.4 | c=16 2,555.1/1,375.6/1,259.9 tok/s  |  <1024: 5/5 bit-exact",
         ha="center", fontsize=8.5, color=MUTED,
     )
     fig.text(
