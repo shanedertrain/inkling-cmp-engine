@@ -62,3 +62,9 @@ Zero edits to stock kernels (`da::`, `pfa::`, `tph::`, `pmoe::`, `glue::`, `dfla
 - **Single-card `8 × 1.00M` concurrent residency (`80 GiB`, `C=8 K=120`, `--kv-pages 8200 --nsa-host-gib 280`):**
   - **`7,948,751` distinct tokens** (`8` unique ~994K sessions, `0` prefix sharing, unique needles at `10%, 22%, 35%, 50%, 62%, 74%, 85%, 92%` depths) simultaneously resident at **`61.3 GiB` HBM** (`61.6 GiB` peak during `c=8` decode, `63–65 °C` core / `69–71 °C` HBM).
   - Phase-2 simultaneous `c=8` recall: **`8/8` (`100%`) PASS in final content**, **`99.99%`** prefix cache hit across all 8 slots, **`212.3 tok/s` aggregate** (`7,941` tokens in `37.41 s`, `22.6–33.7 tok/s/user`).
+
+## 4. Tradeoffs & Why Dense BF16 Stays Default
+
+1. **Host RAM & PCIe link requirements:** NSA backs every logical page in pinned NUMA host RAM (`32 MiB/page`, e.g., `64 GiB` for `2,048` pages or `256 GiB` for `8,192` pages per card) and streams hot-cache misses over PCIe zero-copy UVA. On PCIe ×1 mining risers (`0.25–0.5 GB/s`) or low-RAM multi-GPU boxes, stay on HBM-only Dense BF16, `--kv-fp8`, or `--target-photon`.
+2. **Cold prefill overhead (`-17%` to `-23%` vs Dense BF16, `-40%` vs Target-PHOTON at `1M`):** `4K` cold prefill is `8,918` vs `10,693 tok/s` Dense; `524K` is `2,790` vs `3,645` Dense / `4,622` Target-PHOTON; `1.00M` is `1,779` vs `2,213` Dense / `2,955` Target-PHOTON, due to PCIe BF16 host spill and 3-branch prefill scoring/gather. Warm multi-turn prefix hits (`99.99%`, `0.77–1.56 s` TTFT) amortize this on conversational/agentic workloads.
+3. **Exactness past `1,024` tokens:** Below `1,024` tokens NSA is `100%` bit-exact (`5/5`); past `1,024` tokens it carries bounded `12.50/10k` greedy spec variance (PASS `<= 15/10k`, `40/40` Leviathan `sdist` PASS), whereas Dense BF16 remains `0 / 8,000` strictly lossless at all lengths and serves as the reference oracle.

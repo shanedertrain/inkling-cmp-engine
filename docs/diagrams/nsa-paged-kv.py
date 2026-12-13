@@ -8,8 +8,8 @@ def build():
         "3-Branch NSA Paged-KV v2.4 (--nsa-paged-kv)",
         subtitle="8x-16x global KV HBM compression across all 8 visits (g0..g7) on frozen weights, 0 stock kernel edits, LOCAL:0 spills",
         note=Note(
-            "Invariance & Exactness",
-            "Below 1,024 tokens: 100% bit-exact to Dense BF16 (5/5). At R=2..16 verify, Row 0 attends only its anchor partition (bit-exact to R=1 -> 40/40 Leviathan sdist, 0 zero-prob draws), while Rows 1..15 add 128 disjoint supplementary chunks.",
+            "Invariance & Tradeoffs",
+            "Below 1,024 tok: 5/5 bit-exact to Dense BF16. Row 0 stays bit-exact to R=1 (40/40 sdist, 0 zero-prob). Tradeoff: needs 32 MiB/pg pinned host RAM + PCIe x16 (not for x1 risers) and -17% to -20% cold prefill vs Dense BF16.",
         ),
         theme=dark(),
     )
