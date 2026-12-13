@@ -19,9 +19,22 @@ use ink_model::{Activations, ExpertFmt, GateTailW, LayerW, MemConfig, Weights};
 use ink_rt_api::{RuntimeError, TapFn, TapType};
 
 use super::meta::{CallMeta, MAX_DEC_ROWS, RowGroup, WINDOW, pick_workers, pick_workers_warp_n};
-use super::ops::{ConvRows, Dev, GateInputs, MgDownGate, MgTcGate, MoeBuild, ProjOut, QkvPost, SLD, res_src, rows};
+use super::ops::{
+    ConvRows, Dev, GateInputs, MgDownGate, MgTcGate, MoeBuild, ProjOut, QkvPost, SLD, res_src, rows_tree,
+};
 use super::{Res, Rt};
 use ink_model::plan::KPT;
+
+/// Device buffers for a 16-node speculative tree-verification forward call.
+pub(super) struct TreeFwd<'e> {
+    pub slot_mask: &'e DevBuf<u16>,
+    pub slot_depth: &'e DevBuf<u8>,
+    pub slot_prev3: &'e DevBuf<i8>,
+    pub seg_mask: &'e DevBuf<u16>,
+    pub seg_depth: &'e DevBuf<u8>,
+    pub seg_prev3: &'e DevBuf<i8>,
+    pub log_pos: &'e DevBuf<i32>,
+}
 
 /// Everything one forward call reads; built per call by the engine.
 pub(super) struct Fwd<'e> {
@@ -58,6 +71,8 @@ pub(super) struct Fwd<'e> {
     pub fine: bool,
     /// The open capture when this call is being captured (its marks become the graph's regions).
     pub capture: Option<&'e Capture<'e>>,
+    /// Active 16-node speculative tree verification buffers (`None` for linear calls).
+    pub tree: Option<TreeFwd<'e>>,
 }
 
 /// Calls above this many rows take the bit-identical prefill glue kernels (`pglue`: warp-per-row AttnRes and norms,
@@ -1320,6 +1335,10 @@ impl Fwd<'_> {
             let l2s = std::f32::consts::LOG2_E / (128.0f32).sqrt(); // da::kLog2e / sqrtf(kD)
             p.sc = if fp8 { l2s * 256.0 } else { l2s };
             p.vscale = if fp8 { 256.0 } else { 1.0 };
+            if let Some(tr) = &self.tree {
+                p.tree_mask = tr.seg_mask.ptr();
+                p.tree_depth = tr.seg_depth.ptr();
+            }
             let gxw = if full {
                 pick_workers_warp_n(n, gx, self.sm_count * 2, if r > 8 { 2.0 } else { 4.0 })
             } else {
@@ -1556,7 +1575,13 @@ impl Fwd<'_> {
                 a.mx_work.clone(),
             )
         };
-        let rws = rows(&a.pos, &a.seg, &a.row0, &a.slot);
+        let rws = rows_tree(
+            &a.pos,
+            &a.seg,
+            &a.row0,
+            &a.slot,
+            self.tree.as_ref().map(|t| t.seg_prev3),
+        );
         let cst = at(&a.conv, v * 3 * SLD)?;
         let (kb, vb) = self.kv(v, l.full)?;
         let pt_buf = if l.full {
@@ -1885,7 +1910,7 @@ impl Fwd<'_> {
             q_scale: &l.q_scale,
             rproj: &a.rproj,
             r_scale: &l.r_scale,
-            pos: &a.pos,
+            pos: self.tree.as_ref().map_or(&a.pos, |tr| tr.log_pos),
             full: l.full,
             fp8,
             q: &a.q,
@@ -2134,6 +2159,24 @@ impl Fwd<'_> {
         let t = self.t();
         let a = self.a;
         let w = self.w;
+        if let Some(tr) = &self.tree {
+            self.dev
+                .tree_prep(
+                    self.m.call.len(),
+                    &a.slot,
+                    &a.row0,
+                    &a.pos,
+                    &a.len,
+                    tr.slot_mask,
+                    tr.slot_depth,
+                    tr.slot_prev3,
+                    tr.seg_mask,
+                    tr.seg_depth,
+                    tr.seg_prev3,
+                    tr.log_pos,
+                )
+                .rt()?;
+        }
         self.mark("embed")?;
         self.dev
             .embed_norm(t, &a.ids, &w.embed, &w.embed_norm, &a.hid[0])

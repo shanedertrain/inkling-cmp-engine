@@ -583,6 +583,8 @@ fn draft_config(ctx: u32) -> DraftConfig {
         verify: VerifyWidth::Full,
         lookup: 0,
         lookup_min: 8,
+        spec_tree: false,
+        spec_tree_temp_x1000: 1800,
     }
 }
 

@@ -220,6 +220,8 @@ fn main() -> Result<()> {
         verify: VerifyWidth::Full,
         lookup: 0,
         lookup_min: 8,
+        spec_tree: false,
+        spec_tree_temp_x1000: 1800,
     };
     let me = Source::this_build();
     let mut record = cli.record.writer_with(

@@ -126,12 +126,31 @@ impl Dev<'_> {
 }
 
 /// `glue::Rows` of the call (row metadata buffers of `Engine::alloc`).
+#[allow(dead_code)]
 pub(super) fn rows(pos: &DevBuf<i32>, seg: &DevBuf<i32>, row0: &DevBuf<i32>, slot: &DevBuf<i32>) -> glue::Rows {
     glue::Rows {
         pos: pos.ptr(),
         seg: seg.ptr(),
         row0: row0.ptr(),
         slot: slot.ptr(),
+        prev3: DevPtr::zeroed(),
+    }
+}
+
+/// `glue::Rows` with optional tree-verify `prev3` ancestor lookup table (`[S * 16 * 3]`).
+pub(super) fn rows_tree(
+    pos: &DevBuf<i32>,
+    seg: &DevBuf<i32>,
+    row0: &DevBuf<i32>,
+    slot: &DevBuf<i32>,
+    prev3: Option<&DevBuf<i8>>,
+) -> glue::Rows {
+    glue::Rows {
+        pos: pos.ptr(),
+        seg: seg.ptr(),
+        row0: row0.ptr(),
+        slot: slot.ptr(),
+        prev3: prev3.map_or(DevPtr::zeroed(), DevBuf::ptr),
     }
 }
 
@@ -3760,6 +3779,197 @@ impl Dev<'_> {
                     K: i(k),
                 },
             )
+        }
+    }
+
+    /// `ink::tree_prep_kernel<<<S, 16>>>`: gathers slot-indexed tree metadata into call-segment order and computes
+    /// logical positions `log_pos[row0[s] + i] = pos[row0[s]] + depth[i]`.
+    #[expect(clippy::too_many_arguments, reason = "the kernel's parameters")]
+    pub fn tree_prep(
+        &self,
+        s: usize,
+        slot: &DevBuf<i32>,
+        row0: &DevBuf<i32>,
+        pos: &DevBuf<i32>,
+        len: &DevBuf<i32>,
+        slot_mask: &DevBuf<u16>,
+        slot_depth: &DevBuf<u8>,
+        slot_prev3: &DevBuf<i8>,
+        seg_mask: &DevBuf<u16>,
+        seg_depth: &DevBuf<u8>,
+        seg_prev3: &DevBuf<i8>,
+        log_pos: &DevBuf<i32>,
+    ) -> Result<()> {
+        need(slot, s, "tree_prep slot")?;
+        need(row0, s, "tree_prep row0")?;
+        need(len, s, "tree_prep len")?;
+        need(seg_mask, s * 16, "tree_prep seg_mask")?;
+        need(seg_depth, s * 16, "tree_prep seg_depth")?;
+        need(seg_prev3, s * 16 * 3, "tree_prep seg_prev3")?;
+        // SAFETY: s blocks x 16 threads read slot[s] < max_slots and write seg_*[s*16 + i] and log_pos[row0[s] + i].
+        unsafe {
+            self.k.ink_tree_prep_kernel(
+                self.st,
+                cfg([s, 1, 1], 16, 0),
+                InkTreePrepKernelArgs {
+                    slot: b(slot),
+                    row0: b(row0),
+                    pos: b(pos),
+                    len: b(len),
+                    slot_mask: b(slot_mask),
+                    slot_depth: b(slot_depth),
+                    slot_prev3: b(slot_prev3),
+                    seg_mask: b(seg_mask),
+                    seg_depth: b(seg_depth),
+                    seg_prev3: b(seg_prev3),
+                    log_pos: b(log_pos),
+                },
+            )
+        }
+    }
+
+    /// `ink::accept_tree_kernel<<<1, 32>>>`: tree-verification accept over `S` segments.
+    #[expect(clippy::too_many_arguments, reason = "the kernel's parameters")]
+    pub fn accept_tree(
+        &self,
+        t: usize,
+        s: usize,
+        k: usize,
+        amax: &DevBuf<i32>,
+        drafts: &DevBuf<i32>,
+        tree_parent: &DevBuf<i8>,
+        rows: (&DevBuf<i32>, &DevBuf<i32>, &DevBuf<i32>),
+        anchor: &DevBuf<i32>,
+        p: &DevBuf<i32>,
+        res: &DevBuf<i32>,
+        tree_path: &DevBuf<i8>,
+        pack: (&DevBuf<i32>, &DevBuf<i32>, &DevBuf<i32>),
+    ) -> Result<()> {
+        let (row0, slot, pos) = rows;
+        let (crow, cpos, csess) = pack;
+        let rs = k + 2;
+        need(amax, t, "accept_tree amax")?;
+        need(row0, s, "accept_tree row0")?;
+        need(slot, s, "accept_tree slot")?;
+        need(pos, t, "accept_tree pos")?;
+        need(res, rs * s + 1, "accept_tree res")?;
+        need(tree_path, s * 16, "accept_tree path")?;
+        let r = s * (k + 1);
+        need(crow, r, "accept_tree crow")?;
+        need(cpos, r, "accept_tree cpos")?;
+        need(csess, r, "accept_tree csess")?;
+        // SAFETY: one warp (>= S) walks each segment's 16-node tree and thread 0 packs commit rows (all checked).
+        unsafe {
+            self.k.ink_accept_tree_kernel(
+                self.st,
+                cfg([1, 1, 1], s.max(1).next_multiple_of(32), 0),
+                InkAcceptTreeKernelArgs {
+                    amax: b(amax),
+                    drafts: b(drafts),
+                    tree_parent: b(tree_parent),
+                    T: i(t),
+                    S: i(s),
+                    row0: b(row0),
+                    slot: b(slot),
+                    pos: b(pos),
+                    anchor: b(anchor),
+                    P: b(p),
+                    res: b(res),
+                    tree_path: b(tree_path),
+                    crow: b(crow),
+                    cpos: b(cpos),
+                    csess: b(csess),
+                    K: i(k),
+                },
+            )
+        }
+    }
+
+    /// `ink::last_feat_tree_kernel<<<S, 256>>>`: copies accepted-path tail feature row per segment.
+    #[expect(clippy::too_many_arguments, reason = "the kernel's parameters")]
+    pub fn last_feat_tree(
+        &self,
+        s: usize,
+        t: usize,
+        rs: usize,
+        feats: &DevBuf<Bf16>,
+        rows: (&DevBuf<i32>, &DevBuf<i32>),
+        res: &DevBuf<i32>,
+        tree_path: &DevBuf<i8>,
+        lastfeat: &DevBuf<Bf16>,
+    ) -> Result<()> {
+        let (row0, slot) = rows;
+        need(feats, t * 4 * H, "last_feat_tree feats")?;
+        need(row0, s, "last_feat_tree row0")?;
+        need(slot, s, "last_feat_tree slot")?;
+        need(res, rs * s + 1, "last_feat_tree res")?;
+        need(tree_path, s * 16, "last_feat_tree path")?;
+        // SAFETY: block s reads feats[row0[s] + tree_path[s*16 + res[s*rs]]] into lastfeat[slot[s]].
+        unsafe {
+            self.k.ink_last_feat_tree_kernel(
+                self.st,
+                cfg([s, 1, 1], 256, 0),
+                InkLastFeatTreeKernelArgs {
+                    feats: b(feats),
+                    row0: b(row0),
+                    slot: b(slot),
+                    res: b(res),
+                    tree_path: b(tree_path),
+                    lastfeat: b(lastfeat),
+                    RS: i(rs),
+                },
+            )
+        }
+    }
+
+    /// `glue::kv_compact_tree_kernel<FP8><<<(S, 8, 1), 128>>>`: compacts accepted tree path K/V rows in-place.
+    #[expect(clippy::too_many_arguments, reason = "the kernel's parameters")]
+    pub fn kv_compact_tree(
+        &self,
+        s: usize,
+        fp8: bool,
+        kpool: &DevBuf<u8>,
+        vpool: &DevBuf<u8>,
+        pt: &DevBuf<i32>,
+        pt_stride: usize,
+        pos0_arr: &DevBuf<i32>,
+        cnt_arr: &DevBuf<i32>,
+        path: &DevBuf<i8>,
+    ) -> Result<()> {
+        need(pos0_arr, s, "kv_compact pos0")?;
+        need(cnt_arr, s, "kv_compact cnt")?;
+        need(path, s * 16, "kv_compact path")?;
+        // SAFETY: ascending k=1..cnt[s]-1 with topological path[k]>=k is in-place safe; all pages allocated by build_call.
+        unsafe {
+            if fp8 {
+                self.k.glue_kv_compact_tree_kernel_true(
+                    self.st,
+                    cfg([s, KVH, 1], HD, 0),
+                    GlueKvCompactTreeKernelTrueArgs {
+                        kpool: b(kpool),
+                        vpool: b(vpool),
+                        pt: b(pt),
+                        pt_stride: i(pt_stride),
+                        pos0_arr: b(pos0_arr),
+                        cnt_arr: b(cnt_arr),
+                        path: b(path),
+                    },
+                )
+            } else {
+                self.k.glue_kv_compact_tree_kernel_false(
+                    self.st,
+                    cfg([s, KVH, 1], HD, 0),
+                    GlueKvCompactTreeKernelFalseArgs {
+                        kpool: b(kpool),
+                        vpool: b(vpool),
+                        pt: b(pt),
+                        pt_stride: i(pt_stride),
+                        pos0_arr: b(pos0_arr),
+                        cnt_arr: b(cnt_arr),
+                        path: b(path),
+                    },
+                )
+            }
         }
     }
 

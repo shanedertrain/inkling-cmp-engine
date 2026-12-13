@@ -38,6 +38,11 @@ type Res<T> = Result<T, RuntimeError>;
 /// Maximum rows processed per chunk in `commit_rows`.
 const COMMIT_CHUNK: usize = 2048;
 
+/// Maximum active batch size for tree_16 speculative verification.
+/// At c <= 4, verify is memory-bandwidth-bound so 16-node trees win;
+/// at c > 4, compute-bound batches fall back to gated chain_16.
+pub const TREE_MAX_BATCH: usize = 4;
+
 /// Shared target embedding/unembedding device buffers (borrowed via `DevBuf` `Arc` clones from `Engine`).
 #[derive(Clone)]
 pub(crate) struct SharedTargetBufs {
@@ -140,6 +145,10 @@ struct State {
     prop_ids: DevBuf<i32>,
     prop_w: DevBuf<u32>,
     conf: DevBuf<f32>,
+    tree_parent: DevBuf<i8>,
+    tree_depth: DevBuf<u8>,
+    tree_mask: DevBuf<u16>,
+    tree_prev3: DevBuf<i8>,
 }
 
 fn shape(n: usize, k: usize, output: Dtype, class: PlanClass) -> GemmShape {
@@ -273,6 +282,8 @@ pub struct RustDFlash2 {
     drafts_api: ApiBuf,
     conf_api: Option<ApiBuf>,
     prop_api: Option<ProposalBufs>,
+    tree_api: Option<ink_rt_api::TreeBufs>,
+    tree_temp: Option<f32>,
     use_top_p: bool,
     draft_temp_scale: f32,
     draft_top_p: Option<f32>,
@@ -587,6 +598,10 @@ impl RustDFlash2 {
             prop_ids: rt(arena.take::<i32>(sessions * drafts * TOP_K, "df2 prop_ids"))?,
             prop_w: rt(arena.take::<u32>(sessions * drafts * TOP_K, "df2 prop_w"))?,
             conf: rt(arena.take::<f32>(sessions * drafts, "df2 conf"))?,
+            tree_parent: rt(arena.take::<i8>(sessions * BLK16, "df2 tree_parent"))?,
+            tree_depth: rt(arena.take::<u8>(sessions * BLK16, "df2 tree_depth"))?,
+            tree_mask: rt(arena.take::<u16>(sessions * BLK16, "df2 tree_mask"))?,
+            tree_prev3: rt(arena.take::<i8>(sessions * BLK16 * 3, "df2 tree_prev3"))?,
         };
         rt(st.memset_zero(&s.anchor))?;
         rt(st.memset_zero(&s.pos))?;
@@ -598,6 +613,10 @@ impl RustDFlash2 {
         rt(st.memset_zero(&s.prop_ids))?;
         rt(st.memset_zero(&s.prop_w))?;
         rt(st.memset_zero(&s.conf))?;
+        rt(st.memset_zero(&s.tree_parent))?;
+        rt(st.memset_zero(&s.tree_depth))?;
+        rt(st.memset_zero(&s.tree_mask))?;
+        rt(st.memset_zero(&s.tree_prev3))?;
 
         // Precompute RoPE tables and normalized mask embedding
         rt(dev.rope_table(&cos_sin, cos_sin_pos, cfg.rope_theta))?;
@@ -648,6 +667,22 @@ impl RustDFlash2 {
             ids: prop_ids_api,
             weights: prop_w_api,
         });
+        let tree_temp = (config.spec_tree && blk == BLK16).then(|| {
+            let t = config.spec_tree_temp_x1000 as f32 / 1000.0;
+            if t > 0.05 && t.is_finite() { t } else { 1.8 }
+        });
+        let tree_api = tree_temp.map(|_| {
+            let mut b = bufs.borrow_mut();
+            ink_rt_api::TreeBufs {
+                parent: b.register(s.tree_parent.cast::<u8>().expect("i8->u8")),
+                depth: b.register(s.tree_depth.cast::<u8>().expect("u8->u8")),
+                mask: b.register(s.tree_mask.cast::<u8>().expect("u16->u8")),
+                prev3: b.register(s.tree_prev3.cast::<u8>().expect("i8->u8")),
+            }
+        });
+        if let Some(tt) = tree_temp {
+            eprintln!("[dflash2] spec_tree enabled (tree_16, temp={tt:.2})");
+        }
         eprintln!(
             "[dflash2] arena used {:.2} GiB (block_size {blk}, sessions {sessions}, max_ctx {max_ctx}, rope_pos {cos_sin_pos}, global_pages {num_pages}, layers {} swa + {} global, shared_target {is_shared}, head {})",
             arena.plan().used() as f64 / 1_073_741_824.0,
@@ -695,6 +730,8 @@ impl RustDFlash2 {
             drafts_api,
             conf_api,
             prop_api,
+            tree_api,
+            tree_temp,
             use_top_p,
             draft_temp_scale,
             draft_top_p,
@@ -1120,28 +1157,49 @@ impl RustDFlash2 {
         mark("topk16")?;
         self.gemm_f32(SEL_RANK, H, PlanClass::Decode, &s.pred_h, &w.sel_proj, &s.hp, drows)?;
         mark("sel_proj")?;
-        dev.selector_walk(
-            &s.cand_ids,
-            &s.unary,
-            &s.row_z,
-            &s.hp,
-            &w.pred_cb,
-            &w.succ_cb,
-            &s.anchor,
-            &s.pos,
-            &s.sel,
-            &s.samp_temp,
-            &s.samp_top_p,
-            &s.samp_seed,
-            &s.drafts,
-            &s.prop_ids,
-            &s.prop_w,
-            &s.conf,
-            self.conf_mode,
-            k,
-            self.sessions,
-            blk,
-        )?;
+        if let Some(tree_temp) = self.tree_temp && k <= TREE_MAX_BATCH {
+            dev.selector_tree_b16(
+                &s.cand_ids,
+                &s.unary,
+                &s.hp,
+                &w.pred_cb,
+                &w.succ_cb,
+                &s.anchor,
+                &s.sel,
+                tree_temp,
+                &s.drafts,
+                &s.tree_parent,
+                &s.tree_depth,
+                &s.tree_mask,
+                &s.tree_prev3,
+                &s.conf,
+                k,
+                self.sessions,
+            )?;
+        } else {
+            dev.selector_walk(
+                &s.cand_ids,
+                &s.unary,
+                &s.row_z,
+                &s.hp,
+                &w.pred_cb,
+                &w.succ_cb,
+                &s.anchor,
+                &s.pos,
+                &s.sel,
+                &s.samp_temp,
+                &s.samp_top_p,
+                &s.samp_seed,
+                &s.drafts,
+                &s.prop_ids,
+                &s.prop_w,
+                &s.conf,
+                self.conf_mode,
+                k,
+                self.sessions,
+                blk,
+            )?;
+        }
         mark("sel_walk")?;
         if let Some(dir) = dump_dir {
             let l_sl = s.logits.slice(0..drows * HEAD_N)?;
@@ -1341,6 +1399,10 @@ impl Drafter for RustDFlash2 {
 
     fn proposal(&self) -> Option<ProposalBufs> {
         self.prop_api
+    }
+
+    fn tree_bufs(&self) -> Option<ink_rt_api::TreeBufs> {
+        self.tree_api
     }
 }
 

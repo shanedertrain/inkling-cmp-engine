@@ -71,6 +71,8 @@ fn dflash2_global_parity_dump() {
         verify: VerifyWidth::Full,
         lookup: 0,
         lookup_min: 8,
+        spec_tree: false,
+        spec_tree_temp_x1000: 1800,
     };
     let mut d = RustDFlash2::new(&cfg).expect("RustDFlash2::new");
 
@@ -167,6 +169,8 @@ fn dflash2_global_bench() {
         verify: VerifyWidth::Full,
         lookup: 0,
         lookup_min: 8,
+        spec_tree: false,
+        spec_tree_temp_x1000: 1800,
     };
     let mut d = RustDFlash2::new(&cfg).expect("RustDFlash2::new");
 
@@ -260,6 +264,8 @@ fn run_246k_pooled_rollback(dflash2_dir: Option<PathBuf>, fold_bin: PathBuf, lab
         verify: VerifyWidth::Full,
         lookup: 0,
         lookup_min: 8,
+        spec_tree: false,
+        spec_tree_temp_x1000: 1800,
     };
     let mut dr = eng.create_drafter(&dcfg).expect("create_drafter");
 

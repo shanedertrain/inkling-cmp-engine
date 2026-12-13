@@ -8,7 +8,7 @@ use ink_cuda::{Bf16, DevPtr, KernelArgs, LaunchCfg, Result, Stream};
 use crate::{CubinInfo, F16, KernelInfo, Kernels, Ptr, push_ptr};
 
 /// Id of the kernel pack this file was generated from (`manifest.json` `kpack_id`).
-pub const KPACK_ID: &str = "3dd5f29fb653d051f9d4f591d6142a74028a75c3ea15a5d44475fe527f409392";
+pub const KPACK_ID: &str = "16c681d51bc02d24f18d047e4ca7ad7cfb2ec5e263c34c0726348e505622e281";
 
 /// FNV-1a 64 of the generator's sources (`xtask/src/kernels/`), checked by `check_fresh.py`: a gen.rs written
 /// by another generator version is stale even when the pack is not.
@@ -19,16 +19,16 @@ pub const CUBINS: [CubinInfo; 2] = [
     CubinInfo {
         tu: "engine",
         file: "pack_engine.cubin",
-        bytes: 33597600,
-        sha256: "3520d410f5ca79128728f0f897a9a628951246ca825da262b37593ba436cc023",
-        fnv1a64: 0x87dab061025946e8,
+        bytes: 35078176,
+        sha256: "fb52fc22f878512e9412bef29edc883009b51a35fa62dbcde0273b4dd230617a",
+        fnv1a64: 0x19a193b5985878ef,
     },
     CubinInfo {
         tu: "drafter",
         file: "pack_drafter.cubin",
-        bytes: 17262032,
-        sha256: "1e1dd0e903df0b547ebc18a4c77f0c4586690f3d41e5283b94626ef5c64fd8e9",
-        fnv1a64: 0x563a202ff2373308,
+        bytes: 17366992,
+        sha256: "7c4442c4d2b498f207ba3b64aa861e17f1a38824d2aa8dfba51985eacc4f62ff",
+        fnv1a64: 0x29c65e511e1f78ef,
     },
 ];
 
@@ -191,6 +191,10 @@ pub enum KernelId {
     GlueBf16ToF32Kernel,
     /// `glue::conv_commit_kernel(glue::CommitArgs)`
     GlueConvCommitKernel,
+    /// `void glue::kv_compact_tree_kernel<false>(unsigned char*, unsigned char*, int const*, int, int const*, int const*, signed char const*)`
+    GlueKvCompactTreeKernelFalse,
+    /// `void glue::kv_compact_tree_kernel<true>(unsigned char*, unsigned char*, int const*, int, int const*, int const*, signed char const*)`
+    GlueKvCompactTreeKernelTrue,
     /// `glue::embed_norm_kernel(int const*, __nv_bfloat16 const*, float const*, __nv_bfloat16*, float)`
     GlueEmbedNormKernel,
     /// `glue::feat_copy_kernel(__nv_bfloat16 const*, float const*, __nv_bfloat16*, int, int)`
@@ -233,6 +237,12 @@ pub enum KernelId {
     GlueSoftcapKernel,
     /// `ink::(anonymous namespace)::accept_kernel(int const*, int const*, int, int, int const*, int const*, int const*, int*, int*, int*, int*, int*, int*, int const*, int)`
     InkAcceptKernel,
+    /// `ink::(anonymous namespace)::tree_prep_kernel(int const*, int const*, int const*, int const*, unsigned short const*, unsigned char const*, signed char const*, unsigned short*, unsigned char*, signed char*, int*)`
+    InkTreePrepKernel,
+    /// `ink::(anonymous namespace)::accept_tree_kernel(int const*, int const*, signed char const*, int, int, int const*, int const*, int const*, int*, int*, int*, signed char*, int*, int*, int*, int)`
+    InkAcceptTreeKernel,
+    /// `ink::(anonymous namespace)::last_feat_tree_kernel(__nv_bfloat16 const*, int const*, int const*, int const*, signed char const*, __nv_bfloat16*, int)`
+    InkLastFeatTreeKernel,
     /// `ink::(anonymous namespace)::argmax_rows_kernel(float const*, int, int, int*)`
     InkArgmaxRowsKernel,
     /// `ink::(anonymous namespace)::gather_feats_kernel(__nv_bfloat16 const*, int const*, int const*, __nv_bfloat16*)`
@@ -917,6 +927,8 @@ pub enum KernelId {
     Df2Topk16ChunkMaxB16Kernel,
     /// `df2::selector_walk_b16_kernel(int const*, float const*, float const*, float const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, int const*, float const*, float const*, unsigned long long const*, int*, int*, unsigned int*, float*, int, int)`
     Df2SelectorWalkB16Kernel,
+    /// `df2::selector_tree_b16_kernel(int const*, float const*, float const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, float, int*, signed char*, unsigned char*, unsigned short*, signed char*, float*, int)`
+    Df2SelectorTreeB16Kernel,
     /// `photon::bounded_local_attn_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, __nv_bfloat16*, float*, float*, int, int, int, int)`
     PhotonBoundedLocalAttnKernel,
     /// `photon::commit_coarse_chunk_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, float const*, __nv_bfloat16*, int, int)`
@@ -938,13 +950,13 @@ pub enum KernelId {
 }
 
 /// Kernel table, in [`KernelId`] order.
-pub static KERNELS: [KernelInfo; 450] = [
+pub static KERNELS: [KernelInfo; 456] = [
     KernelInfo {
         key: "da_combine_kernel",
         tu: 0,
         symbol: "_ZN2da14combine_kernelENS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -952,7 +964,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da20decode_attn_kernel16ILi0EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -960,7 +972,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da20decode_attn_kernel16ILi1EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -968,7 +980,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da18decode_attn_kernelILi0ELb0EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -976,7 +988,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da18decode_attn_kernelILi0ELb1EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -984,7 +996,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da18decode_attn_kernelILi1ELb0EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -992,7 +1004,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da18decode_attn_kernelILi1ELb1EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1000,7 +1012,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi1ELi2EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1008,7 +1020,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi1ELi3EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1016,7 +1028,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi1ELi4EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1024,7 +1036,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi1ELi6EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1032,7 +1044,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi1ELi8EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1040,7 +1052,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi2ELi2EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1048,7 +1060,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi2ELi3EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1056,7 +1068,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi2ELi4EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1064,7 +1076,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi2ELi6EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1072,7 +1084,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi2ELi8EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1080,7 +1092,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi3ELi2EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1088,7 +1100,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi3ELi3EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1096,7 +1108,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi3ELi4EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1104,7 +1116,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi3ELi6EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1112,7 +1124,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi3ELi8EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1120,7 +1132,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi4ELi2EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1128,7 +1140,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi4ELi3EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1136,7 +1148,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi4ELi4EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1144,7 +1156,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi4ELi6EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1152,7 +1164,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi4ELi8EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1160,7 +1172,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi5ELi2EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1168,7 +1180,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi5ELi3EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1176,7 +1188,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi5ELi4EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1184,7 +1196,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi5ELi6EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1192,7 +1204,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi5ELi8EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1200,7 +1212,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi6ELi2EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1208,7 +1220,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi6ELi3EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1216,7 +1228,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi6ELi4EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1224,7 +1236,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi6ELi6EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1232,7 +1244,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi0ELi6ELi8EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1240,7 +1252,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi1ELi2EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1248,7 +1260,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi1ELi3EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1256,7 +1268,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi1ELi4EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1264,7 +1276,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi1ELi6EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1272,7 +1284,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi1ELi8EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1280,7 +1292,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi2ELi2EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1288,7 +1300,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi2ELi3EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1296,7 +1308,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi2ELi4EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1304,7 +1316,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi2ELi6EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1312,7 +1324,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi2ELi8EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1320,7 +1332,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi3ELi2EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1328,7 +1340,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi3ELi3EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1336,7 +1348,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi3ELi4EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1344,7 +1356,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi3ELi6EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1352,7 +1364,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi3ELi8EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1360,7 +1372,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi4ELi2EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1368,7 +1380,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi4ELi3EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1376,7 +1388,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi4ELi4EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1384,7 +1396,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi4ELi6EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1392,7 +1404,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi4ELi8EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1400,7 +1412,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi5ELi2EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1408,7 +1420,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi5ELi3EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1416,7 +1428,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi5ELi4EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1424,7 +1436,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi5ELi6EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1432,7 +1444,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi5ELi8EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1440,7 +1452,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi6ELi2EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1448,7 +1460,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi6ELi3EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1456,7 +1468,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi6ELi4EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1464,7 +1476,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi6ELi6EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1472,7 +1484,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN2da23decode_attn_ring_kernelILi1ELi6ELi8EEEvNS_6ParamsE",
         params: &["da::Params"],
-        param_bytes: 184,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -1492,7 +1504,7 @@ pub static KERNELS: [KernelInfo; 450] = [
             "float*",
             "int",
         ],
-        param_bytes: 108,
+        param_bytes: 116,
         coop: false,
     },
     KernelInfo {
@@ -1592,7 +1604,39 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN4glue18conv_commit_kernelENS_10CommitArgsE",
         params: &["glue::CommitArgs"],
-        param_bytes: 80,
+        param_bytes: 88,
+        coop: false,
+    },
+    KernelInfo {
+        key: "glue_kv_compact_tree_kernel_false",
+        tu: 0,
+        symbol: "_ZN4glue22kv_compact_tree_kernelILb0EEEvPhS1_PKiiS3_S3_PKa",
+        params: &[
+            "unsigned char*",
+            "unsigned char*",
+            "int const*",
+            "int",
+            "int const*",
+            "int const*",
+            "signed char const*",
+        ],
+        param_bytes: 56,
+        coop: false,
+    },
+    KernelInfo {
+        key: "glue_kv_compact_tree_kernel_true",
+        tu: 0,
+        symbol: "_ZN4glue22kv_compact_tree_kernelILb1EEEvPhS1_PKiiS3_S3_PKa",
+        params: &[
+            "unsigned char*",
+            "unsigned char*",
+            "int const*",
+            "int",
+            "int const*",
+            "int const*",
+            "signed char const*",
+        ],
+        param_bytes: 56,
         coop: false,
     },
     KernelInfo {
@@ -1640,7 +1684,7 @@ pub static KERNELS: [KernelInfo; 450] = [
             "__nv_bfloat16*",
             "int",
         ],
-        param_bytes: 92,
+        param_bytes: 100,
         coop: false,
     },
     KernelInfo {
@@ -1663,7 +1707,7 @@ pub static KERNELS: [KernelInfo; 450] = [
             "__nv_bfloat16*",
             "float",
         ],
-        param_bytes: 132,
+        param_bytes: 140,
         coop: false,
     },
     KernelInfo {
@@ -1679,7 +1723,7 @@ pub static KERNELS: [KernelInfo; 450] = [
             "int",
             "glue::Rows",
         ],
-        param_bytes: 80,
+        param_bytes: 88,
         coop: false,
     },
     KernelInfo {
@@ -1695,7 +1739,7 @@ pub static KERNELS: [KernelInfo; 450] = [
             "int",
             "glue::Rows",
         ],
-        param_bytes: 80,
+        param_bytes: 88,
         coop: false,
     },
     KernelInfo {
@@ -1782,7 +1826,7 @@ pub static KERNELS: [KernelInfo; 450] = [
             "int const*",
             "int",
         ],
-        param_bytes: 236,
+        param_bytes: 244,
         coop: false,
     },
     KernelInfo {
@@ -1818,7 +1862,7 @@ pub static KERNELS: [KernelInfo; 450] = [
             "int const*",
             "int",
         ],
-        param_bytes: 236,
+        param_bytes: 244,
         coop: false,
     },
     KernelInfo {
@@ -1929,6 +1973,67 @@ pub static KERNELS: [KernelInfo; 450] = [
             "int",
         ],
         param_bytes: 108,
+        coop: false,
+    },
+    KernelInfo {
+        key: "ink_tree_prep_kernel",
+        tu: 0,
+        symbol: "_ZN3ink47_GLOBAL__N__0f761cec_14_pack_engine_cu_58abf99816tree_prep_kernelEPKiS2_S2_S2_PKtPKhPKaPtPhPaPi",
+        params: &[
+            "int const*",
+            "int const*",
+            "int const*",
+            "int const*",
+            "unsigned short const*",
+            "unsigned char const*",
+            "signed char const*",
+            "unsigned short*",
+            "unsigned char*",
+            "signed char*",
+            "int*",
+        ],
+        param_bytes: 88,
+        coop: false,
+    },
+    KernelInfo {
+        key: "ink_accept_tree_kernel",
+        tu: 0,
+        symbol: "_ZN3ink47_GLOBAL__N__0f761cec_14_pack_engine_cu_58abf99818accept_tree_kernelEPKiS2_PKaiiS2_S2_S2_PiS5_S5_PaS5_S5_S5_i",
+        params: &[
+            "int const*",
+            "int const*",
+            "signed char const*",
+            "int",
+            "int",
+            "int const*",
+            "int const*",
+            "int const*",
+            "int*",
+            "int*",
+            "int*",
+            "signed char*",
+            "int*",
+            "int*",
+            "int*",
+            "int",
+        ],
+        param_bytes: 116,
+        coop: false,
+    },
+    KernelInfo {
+        key: "ink_last_feat_tree_kernel",
+        tu: 0,
+        symbol: "_ZN3ink47_GLOBAL__N__0f761cec_14_pack_engine_cu_58abf99821last_feat_tree_kernelEPK13__nv_bfloat16PKiS5_S5_PKaPS1_i",
+        params: &[
+            "__nv_bfloat16 const*",
+            "int const*",
+            "int const*",
+            "int const*",
+            "signed char const*",
+            "__nv_bfloat16*",
+            "int",
+        ],
+        param_bytes: 52,
         coop: false,
     },
     KernelInfo {
@@ -2359,7 +2464,7 @@ pub static KERNELS: [KernelInfo; 450] = [
             "float",
             "glue::GateIn",
         ],
-        param_bytes: 224,
+        param_bytes: 232,
         coop: false,
     },
     KernelInfo {
@@ -2383,7 +2488,7 @@ pub static KERNELS: [KernelInfo; 450] = [
             "glue::GateIn",
             "int",
         ],
-        param_bytes: 228,
+        param_bytes: 236,
         coop: false,
     },
     KernelInfo {
@@ -2410,7 +2515,7 @@ pub static KERNELS: [KernelInfo; 450] = [
             "__nv_bfloat16*",
             "int",
         ],
-        param_bytes: 220,
+        param_bytes: 228,
         coop: false,
     },
     KernelInfo {
@@ -2433,7 +2538,7 @@ pub static KERNELS: [KernelInfo; 450] = [
             "__nv_bfloat16*",
             "float",
         ],
-        param_bytes: 188,
+        param_bytes: 196,
         coop: false,
     },
     KernelInfo {
@@ -2457,7 +2562,7 @@ pub static KERNELS: [KernelInfo; 450] = [
             "float",
             "int",
         ],
-        param_bytes: 192,
+        param_bytes: 200,
         coop: false,
     },
     KernelInfo {
@@ -2477,7 +2582,7 @@ pub static KERNELS: [KernelInfo; 450] = [
             "float*",
             "__nv_bfloat16*",
         ],
-        param_bytes: 112,
+        param_bytes: 120,
         coop: false,
     },
     KernelInfo {
@@ -2497,7 +2602,7 @@ pub static KERNELS: [KernelInfo; 450] = [
             "float*",
             "__nv_bfloat16*",
         ],
-        param_bytes: 112,
+        param_bytes: 120,
         coop: false,
     },
     KernelInfo {
@@ -2604,7 +2709,7 @@ pub static KERNELS: [KernelInfo; 450] = [
             "__nv_bfloat16*",
             "__nv_bfloat16*",
         ],
-        param_bytes: 104,
+        param_bytes: 112,
         coop: false,
     },
     KernelInfo {
@@ -2727,7 +2832,7 @@ pub static KERNELS: [KernelInfo; 450] = [
             "int const*",
             "int",
         ],
-        param_bytes: 212,
+        param_bytes: 220,
         coop: false,
     },
     KernelInfo {
@@ -2761,7 +2866,7 @@ pub static KERNELS: [KernelInfo; 450] = [
             "int const*",
             "int",
         ],
-        param_bytes: 212,
+        param_bytes: 220,
         coop: false,
     },
     KernelInfo {
@@ -2793,7 +2898,7 @@ pub static KERNELS: [KernelInfo; 450] = [
             "int const*",
             "int",
         ],
-        param_bytes: 204,
+        param_bytes: 212,
         coop: false,
     },
     KernelInfo {
@@ -2825,7 +2930,7 @@ pub static KERNELS: [KernelInfo; 450] = [
             "int const*",
             "int",
         ],
-        param_bytes: 204,
+        param_bytes: 212,
         coop: false,
     },
     KernelInfo {
@@ -3105,7 +3210,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN3tph20decode_coarse_kernelILi0ELb0EEEvNS_12DecodeParamsE",
         params: &["tph::DecodeParams"],
-        param_bytes: 200,
+        param_bytes: 216,
         coop: false,
     },
     KernelInfo {
@@ -3113,7 +3218,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN3tph20decode_coarse_kernelILi0ELb1EEEvNS_12DecodeParamsE",
         params: &["tph::DecodeParams"],
-        param_bytes: 200,
+        param_bytes: 216,
         coop: false,
     },
     KernelInfo {
@@ -3121,7 +3226,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN3tph20decode_coarse_kernelILi1ELb0EEEvNS_12DecodeParamsE",
         params: &["tph::DecodeParams"],
-        param_bytes: 200,
+        param_bytes: 216,
         coop: false,
     },
     KernelInfo {
@@ -3129,7 +3234,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN3tph20decode_coarse_kernelILi1ELb1EEEvNS_12DecodeParamsE",
         params: &["tph::DecodeParams"],
-        param_bytes: 200,
+        param_bytes: 216,
         coop: false,
     },
     KernelInfo {
@@ -3137,7 +3242,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN3tph22decode_coarse_kernel16ILi0EEEvNS_12DecodeParamsE",
         params: &["tph::DecodeParams"],
-        param_bytes: 200,
+        param_bytes: 216,
         coop: false,
     },
     KernelInfo {
@@ -3145,7 +3250,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN3tph22decode_coarse_kernel16ILi1EEEvNS_12DecodeParamsE",
         params: &["tph::DecodeParams"],
-        param_bytes: 200,
+        param_bytes: 216,
         coop: false,
     },
     KernelInfo {
@@ -3153,7 +3258,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN3tph19decode_local_kernelILi0ELb0EEEvNS_12DecodeParamsE",
         params: &["tph::DecodeParams"],
-        param_bytes: 200,
+        param_bytes: 216,
         coop: false,
     },
     KernelInfo {
@@ -3161,7 +3266,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN3tph19decode_local_kernelILi0ELb1EEEvNS_12DecodeParamsE",
         params: &["tph::DecodeParams"],
-        param_bytes: 200,
+        param_bytes: 216,
         coop: false,
     },
     KernelInfo {
@@ -3169,7 +3274,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN3tph19decode_local_kernelILi1ELb0EEEvNS_12DecodeParamsE",
         params: &["tph::DecodeParams"],
-        param_bytes: 200,
+        param_bytes: 216,
         coop: false,
     },
     KernelInfo {
@@ -3177,7 +3282,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN3tph19decode_local_kernelILi1ELb1EEEvNS_12DecodeParamsE",
         params: &["tph::DecodeParams"],
-        param_bytes: 200,
+        param_bytes: 216,
         coop: false,
     },
     KernelInfo {
@@ -3185,7 +3290,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN3tph21decode_local_kernel16ILi0EEEvNS_12DecodeParamsE",
         params: &["tph::DecodeParams"],
-        param_bytes: 200,
+        param_bytes: 216,
         coop: false,
     },
     KernelInfo {
@@ -3193,7 +3298,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN3tph21decode_local_kernel16ILi1EEEvNS_12DecodeParamsE",
         params: &["tph::DecodeParams"],
-        param_bytes: 200,
+        param_bytes: 216,
         coop: false,
     },
     KernelInfo {
@@ -3201,7 +3306,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN3tph14combine_kernelENS_12DecodeParamsE",
         params: &["tph::DecodeParams"],
-        param_bytes: 200,
+        param_bytes: 216,
         coop: false,
     },
     KernelInfo {
@@ -3281,7 +3386,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN3nsa27decode_coarse_masked_kernelILb0EEEvNS_12DecodeParamsE",
         params: &["nsa::DecodeParams"],
-        param_bytes: 256,
+        param_bytes: 272,
         coop: false,
     },
     KernelInfo {
@@ -3289,7 +3394,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN3nsa27decode_coarse_masked_kernelILb1EEEvNS_12DecodeParamsE",
         params: &["nsa::DecodeParams"],
-        param_bytes: 256,
+        param_bytes: 272,
         coop: false,
     },
     KernelInfo {
@@ -3297,7 +3402,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN3nsa29decode_coarse_masked_kernel16ENS_12DecodeParamsE",
         params: &["nsa::DecodeParams"],
-        param_bytes: 256,
+        param_bytes: 272,
         coop: false,
     },
     KernelInfo {
@@ -3305,7 +3410,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN3nsa20decode_sparse_kernelILb0EEEvNS_12DecodeParamsE",
         params: &["nsa::DecodeParams"],
-        param_bytes: 256,
+        param_bytes: 272,
         coop: false,
     },
     KernelInfo {
@@ -3313,7 +3418,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN3nsa20decode_sparse_kernelILb1EEEvNS_12DecodeParamsE",
         params: &["nsa::DecodeParams"],
-        param_bytes: 256,
+        param_bytes: 272,
         coop: false,
     },
     KernelInfo {
@@ -3321,7 +3426,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN3nsa22decode_sparse_kernel16ENS_12DecodeParamsE",
         params: &["nsa::DecodeParams"],
-        param_bytes: 256,
+        param_bytes: 272,
         coop: false,
     },
     KernelInfo {
@@ -3329,7 +3434,7 @@ pub static KERNELS: [KernelInfo; 450] = [
         tu: 0,
         symbol: "_ZN3nsa14combine_kernelENS_12DecodeParamsE",
         params: &["nsa::DecodeParams"],
-        param_bytes: 256,
+        param_bytes: 272,
         coop: false,
     },
     KernelInfo {
@@ -5422,6 +5527,30 @@ pub static KERNELS: [KernelInfo; 450] = [
         coop: false,
     },
     KernelInfo {
+        key: "df2_selector_tree_b16_kernel",
+        tu: 1,
+        symbol: "_ZN3df224selector_tree_b16_kernelEPKiPKfS3_PK13__nv_bfloat16S6_S1_S1_fPiPaPhPtS8_Pfi",
+        params: &[
+            "int const*",
+            "float const*",
+            "float const*",
+            "__nv_bfloat16 const*",
+            "__nv_bfloat16 const*",
+            "int const*",
+            "int const*",
+            "float",
+            "int*",
+            "signed char*",
+            "unsigned char*",
+            "unsigned short*",
+            "signed char*",
+            "float*",
+            "int",
+        ],
+        param_bytes: 116,
+        coop: false,
+    },
+    KernelInfo {
         key: "photon_bounded_local_attn_kernel",
         tu: 1,
         symbol: "_ZN6photon25bounded_local_attn_kernelEPK13__nv_bfloat16S2_S2_S2_S2_S2_S2_PKiS4_PS0_PfS6_iiii",
@@ -5595,7 +5724,7 @@ unsafe impl bytemuck::Pod for RealHead {}
 /// Mirrors of the launch-argument structs of C++ namespace `da`.
 pub mod da {
     use super::*;
-    /// `da::Params`: 184 bytes, align 8 (C++ definition: engine/kernels/pack/structs.def).
+    /// `da::Params`: 200 bytes, align 8 (C++ definition: engine/kernels/pack/structs.def).
     #[repr(C)]
     #[derive(Debug, Clone, Copy)]
     pub struct Params {
@@ -5657,6 +5786,10 @@ pub mod da {
         pub sc: f32,
         /// `float`, offset 180.
         pub vscale: f32,
+        /// `unsigned short const*`, offset 184.
+        pub tree_mask: DevPtr<u16>,
+        /// `unsigned char const*`, offset 192.
+        pub tree_depth: DevPtr<u8>,
     }
     // SAFETY: repr(C) with explicit padding fields, so no padding bytes (checked by the layout assertions:
     // fields tile the size); every field is Zeroable (integers, floats, DevPtr, arrays, other mirrors).
@@ -5732,7 +5865,7 @@ pub mod glue {
     unsafe impl bytemuck::Zeroable for GateIn {}
     // SAFETY: as above; every field is Pod, so every bit pattern is valid; Copy and 'static.
     unsafe impl bytemuck::Pod for GateIn {}
-    /// `glue::Rows`: 32 bytes, align 8 (C++ definition: engine/kernels/pack/structs.def).
+    /// `glue::Rows`: 40 bytes, align 8 (C++ definition: engine/kernels/pack/structs.def).
     #[repr(C)]
     #[derive(Debug, Clone, Copy)]
     pub struct Rows {
@@ -5744,13 +5877,15 @@ pub mod glue {
         pub row0: DevPtr<i32>,
         /// `int const*`, offset 24.
         pub slot: DevPtr<i32>,
+        /// `signed char const*`, offset 32.
+        pub prev3: DevPtr<i8>,
     }
     // SAFETY: repr(C) with explicit padding fields, so no padding bytes (checked by the layout assertions:
     // fields tile the size); every field is Zeroable (integers, floats, DevPtr, arrays, other mirrors).
     unsafe impl bytemuck::Zeroable for Rows {}
     // SAFETY: as above; every field is Pod, so every bit pattern is valid; Copy and 'static.
     unsafe impl bytemuck::Pod for Rows {}
-    /// `glue::CommitArgs`: 80 bytes, align 8 (C++ definition: engine/kernels/pack/structs.def).
+    /// `glue::CommitArgs`: 88 bytes, align 8 (C++ definition: engine/kernels/pack/structs.def).
     #[repr(C)]
     #[derive(Debug, Clone, Copy)]
     pub struct CommitArgs {
@@ -5772,9 +5907,11 @@ pub mod glue {
         pub slot: DevPtr<i32>,
         /// `int const*`, offset 64.
         pub cnt: DevPtr<i32>,
-        /// `int`, offset 72.
+        /// `signed char const*`, offset 72.
+        pub path: DevPtr<i8>,
+        /// `int`, offset 80.
         pub nseg: i32,
-        /// `int`, offset 76.
+        /// `int`, offset 84.
         pub nvisits: i32,
     }
     // SAFETY: repr(C) with explicit padding fields, so no padding bytes (checked by the layout assertions:
@@ -6112,35 +6249,35 @@ pub mod nsa {
     unsafe impl bytemuck::Zeroable for GatherParams {}
     // SAFETY: as above; every field is Pod, so every bit pattern is valid; Copy and 'static.
     unsafe impl bytemuck::Pod for GatherParams {}
-    /// `nsa::DecodeParams`: 256 bytes, align 8 (C++ definition: engine/kernels/pack/structs.def).
+    /// `nsa::DecodeParams`: 272 bytes, align 8 (C++ definition: engine/kernels/pack/structs.def).
     #[repr(C)]
     #[derive(Debug, Clone, Copy)]
     pub struct DecodeParams {
         /// `da::Params`, offset 0.
         pub da: da::Params,
-        /// `int const*`, offset 184.
+        /// `int const*`, offset 200.
         pub da_slot: DevPtr<i32>,
-        /// `int const*`, offset 192.
-        pub sel_cid: DevPtr<i32>,
-        /// `unsigned int const*`, offset 200.
-        pub sel_loc: DevPtr<u32>,
         /// `int const*`, offset 208.
+        pub sel_cid: DevPtr<i32>,
+        /// `unsigned int const*`, offset 216.
+        pub sel_loc: DevPtr<u32>,
+        /// `int const*`, offset 224.
         pub sel_cnt: DevPtr<i32>,
-        /// `unsigned char const*`, offset 216.
+        /// `unsigned char const*`, offset 232.
         pub hbm_cache: DevPtr<u8>,
-        /// `int`, offset 224.
-        pub head_total_lines: i32,
-        /// `int`, offset 228.
-        pub chunk_size: i32,
-        /// `int`, offset 232.
-        pub w_loc: i32,
-        /// `int`, offset 236.
-        pub sink_tokens: i32,
         /// `int`, offset 240.
-        pub topk: i32,
+        pub head_total_lines: i32,
         /// `int`, offset 244.
+        pub chunk_size: i32,
+        /// `int`, offset 248.
+        pub w_loc: i32,
+        /// `int`, offset 252.
+        pub sink_tokens: i32,
+        /// `int`, offset 256.
+        pub topk: i32,
+        /// `int`, offset 260.
         pub coarse_fallback: i32,
-        /// `float`, offset 248.
+        /// `float`, offset 264.
         pub log2_c: f32,
         /// Padding the C++ compiler inserts (explicit, so the mirror has no padding bytes).
         pub _pad0: [u8; 4],
@@ -6689,19 +6826,19 @@ pub mod s2f {
 /// Mirrors of the launch-argument structs of C++ namespace `tph`.
 pub mod tph {
     use super::*;
-    /// `tph::DecodeParams`: 200 bytes, align 8 (C++ definition: engine/kernels/pack/structs.def).
+    /// `tph::DecodeParams`: 216 bytes, align 8 (C++ definition: engine/kernels/pack/structs.def).
     #[repr(C)]
     #[derive(Debug, Clone, Copy)]
     pub struct DecodeParams {
         /// `da::Params`, offset 0.
         pub da: da::Params,
-        /// `int`, offset 184.
+        /// `int`, offset 200.
         pub chunk_size: i32,
-        /// `int`, offset 188.
+        /// `int`, offset 204.
         pub w_loc: i32,
-        /// `int`, offset 192.
+        /// `int`, offset 208.
         pub sink_tokens: i32,
-        /// `float`, offset 196.
+        /// `float`, offset 212.
         pub log2_c: f32,
     }
     // SAFETY: repr(C) with explicit padding fields, so no padding bytes (checked by the layout assertions:
@@ -6733,7 +6870,7 @@ pub mod tph {
 
 // Layout assertions: size, alignment and every field offset equal the C++ compiler's (layout.json).
 const _: () = {
-    assert!(std::mem::size_of::<da::Params>() == 184);
+    assert!(std::mem::size_of::<da::Params>() == 200);
     assert!(std::mem::align_of::<da::Params>() == 8);
     assert!(std::mem::offset_of!(da::Params, k) == 0);
     assert!(std::mem::offset_of!(da::Params, v) == 8);
@@ -6761,6 +6898,8 @@ const _: () = {
     assert!(std::mem::offset_of!(da::Params, out32) == 168);
     assert!(std::mem::offset_of!(da::Params, sc) == 176);
     assert!(std::mem::offset_of!(da::Params, vscale) == 180);
+    assert!(std::mem::offset_of!(da::Params, tree_mask) == 184);
+    assert!(std::mem::offset_of!(da::Params, tree_depth) == 192);
     assert!(std::mem::size_of::<pfa::Seg>() == 16);
     assert!(std::mem::align_of::<pfa::Seg>() == 4);
     assert!(std::mem::offset_of!(pfa::Seg, q0) == 0);
@@ -6791,13 +6930,13 @@ const _: () = {
     assert!(std::mem::offset_of!(pfa::Params, cnt) == 152);
     assert!(std::mem::offset_of!(pfa::Params, window) == 160);
     assert!(std::mem::offset_of!(pfa::Params, qk_scale) == 164);
-    assert!(std::mem::size_of::<tph::DecodeParams>() == 200);
+    assert!(std::mem::size_of::<tph::DecodeParams>() == 216);
     assert!(std::mem::align_of::<tph::DecodeParams>() == 8);
     assert!(std::mem::offset_of!(tph::DecodeParams, da) == 0);
-    assert!(std::mem::offset_of!(tph::DecodeParams, chunk_size) == 184);
-    assert!(std::mem::offset_of!(tph::DecodeParams, w_loc) == 188);
-    assert!(std::mem::offset_of!(tph::DecodeParams, sink_tokens) == 192);
-    assert!(std::mem::offset_of!(tph::DecodeParams, log2_c) == 196);
+    assert!(std::mem::offset_of!(tph::DecodeParams, chunk_size) == 200);
+    assert!(std::mem::offset_of!(tph::DecodeParams, w_loc) == 204);
+    assert!(std::mem::offset_of!(tph::DecodeParams, sink_tokens) == 208);
+    assert!(std::mem::offset_of!(tph::DecodeParams, log2_c) == 212);
     assert!(std::mem::size_of::<tph::PrefillParams>() == 184);
     assert!(std::mem::align_of::<tph::PrefillParams>() == 8);
     assert!(std::mem::offset_of!(tph::PrefillParams, pfa) == 0);
@@ -6873,21 +7012,21 @@ const _: () = {
     assert!(std::mem::offset_of!(nsa::GatherParams, g_visit) == 64);
     assert!(std::mem::offset_of!(nsa::GatherParams, chunk_size) == 68);
     assert!(std::mem::offset_of!(nsa::GatherParams, head_total_lines) == 72);
-    assert!(std::mem::size_of::<nsa::DecodeParams>() == 256);
+    assert!(std::mem::size_of::<nsa::DecodeParams>() == 272);
     assert!(std::mem::align_of::<nsa::DecodeParams>() == 8);
     assert!(std::mem::offset_of!(nsa::DecodeParams, da) == 0);
-    assert!(std::mem::offset_of!(nsa::DecodeParams, da_slot) == 184);
-    assert!(std::mem::offset_of!(nsa::DecodeParams, sel_cid) == 192);
-    assert!(std::mem::offset_of!(nsa::DecodeParams, sel_loc) == 200);
-    assert!(std::mem::offset_of!(nsa::DecodeParams, sel_cnt) == 208);
-    assert!(std::mem::offset_of!(nsa::DecodeParams, hbm_cache) == 216);
-    assert!(std::mem::offset_of!(nsa::DecodeParams, head_total_lines) == 224);
-    assert!(std::mem::offset_of!(nsa::DecodeParams, chunk_size) == 228);
-    assert!(std::mem::offset_of!(nsa::DecodeParams, w_loc) == 232);
-    assert!(std::mem::offset_of!(nsa::DecodeParams, sink_tokens) == 236);
-    assert!(std::mem::offset_of!(nsa::DecodeParams, topk) == 240);
-    assert!(std::mem::offset_of!(nsa::DecodeParams, coarse_fallback) == 244);
-    assert!(std::mem::offset_of!(nsa::DecodeParams, log2_c) == 248);
+    assert!(std::mem::offset_of!(nsa::DecodeParams, da_slot) == 200);
+    assert!(std::mem::offset_of!(nsa::DecodeParams, sel_cid) == 208);
+    assert!(std::mem::offset_of!(nsa::DecodeParams, sel_loc) == 216);
+    assert!(std::mem::offset_of!(nsa::DecodeParams, sel_cnt) == 224);
+    assert!(std::mem::offset_of!(nsa::DecodeParams, hbm_cache) == 232);
+    assert!(std::mem::offset_of!(nsa::DecodeParams, head_total_lines) == 240);
+    assert!(std::mem::offset_of!(nsa::DecodeParams, chunk_size) == 244);
+    assert!(std::mem::offset_of!(nsa::DecodeParams, w_loc) == 248);
+    assert!(std::mem::offset_of!(nsa::DecodeParams, sink_tokens) == 252);
+    assert!(std::mem::offset_of!(nsa::DecodeParams, topk) == 256);
+    assert!(std::mem::offset_of!(nsa::DecodeParams, coarse_fallback) == 260);
+    assert!(std::mem::offset_of!(nsa::DecodeParams, log2_c) == 264);
     assert!(std::mem::size_of::<nsa::PrefillParams>() == 256);
     assert!(std::mem::align_of::<nsa::PrefillParams>() == 8);
     assert!(std::mem::offset_of!(nsa::PrefillParams, pfa) == 0);
@@ -7004,13 +7143,14 @@ const _: () = {
     assert!(std::mem::offset_of!(glue::GateIn, g) == 16);
     assert!(std::mem::offset_of!(glue::GateIn, gs) == 24);
     assert!(std::mem::offset_of!(glue::GateIn, qsel) == 32);
-    assert!(std::mem::size_of::<glue::Rows>() == 32);
+    assert!(std::mem::size_of::<glue::Rows>() == 40);
     assert!(std::mem::align_of::<glue::Rows>() == 8);
     assert!(std::mem::offset_of!(glue::Rows, pos) == 0);
     assert!(std::mem::offset_of!(glue::Rows, seg) == 8);
     assert!(std::mem::offset_of!(glue::Rows, row0) == 16);
     assert!(std::mem::offset_of!(glue::Rows, slot) == 24);
-    assert!(std::mem::size_of::<glue::CommitArgs>() == 80);
+    assert!(std::mem::offset_of!(glue::Rows, prev3) == 32);
+    assert!(std::mem::size_of::<glue::CommitArgs>() == 88);
     assert!(std::mem::align_of::<glue::CommitArgs>() == 8);
     assert!(std::mem::offset_of!(glue::CommitArgs, convx) == 0);
     assert!(std::mem::offset_of!(glue::CommitArgs, convx_kstride) == 8);
@@ -7021,8 +7161,9 @@ const _: () = {
     assert!(std::mem::offset_of!(glue::CommitArgs, row0) == 48);
     assert!(std::mem::offset_of!(glue::CommitArgs, slot) == 56);
     assert!(std::mem::offset_of!(glue::CommitArgs, cnt) == 64);
-    assert!(std::mem::offset_of!(glue::CommitArgs, nseg) == 72);
-    assert!(std::mem::offset_of!(glue::CommitArgs, nvisits) == 76);
+    assert!(std::mem::offset_of!(glue::CommitArgs, path) == 72);
+    assert!(std::mem::offset_of!(glue::CommitArgs, nseg) == 80);
+    assert!(std::mem::offset_of!(glue::CommitArgs, nvisits) == 84);
     assert!(std::mem::size_of::<glue::MgTail>() == 192);
     assert!(std::mem::align_of::<glue::MgTail>() == 8);
     assert!(std::mem::offset_of!(glue::MgTail, gd) == 0);
@@ -7302,6 +7443,16 @@ pub(crate) const RUST_LAYOUTS: &[crate::RustLayout] = &[
                 "vscale",
                 std::mem::offset_of!(da::Params, vscale),
                 std::mem::size_of::<f32>(),
+            ),
+            (
+                "tree_mask",
+                std::mem::offset_of!(da::Params, tree_mask),
+                std::mem::size_of::<DevPtr<u16>>(),
+            ),
+            (
+                "tree_depth",
+                std::mem::offset_of!(da::Params, tree_depth),
+                std::mem::size_of::<DevPtr<u8>>(),
             ),
         ],
     },
@@ -8451,6 +8602,11 @@ pub(crate) const RUST_LAYOUTS: &[crate::RustLayout] = &[
                 std::mem::offset_of!(glue::Rows, slot),
                 std::mem::size_of::<DevPtr<i32>>(),
             ),
+            (
+                "prev3",
+                std::mem::offset_of!(glue::Rows, prev3),
+                std::mem::size_of::<DevPtr<i8>>(),
+            ),
         ],
     },
     crate::RustLayout {
@@ -8502,6 +8658,11 @@ pub(crate) const RUST_LAYOUTS: &[crate::RustLayout] = &[
                 "cnt",
                 std::mem::offset_of!(glue::CommitArgs, cnt),
                 std::mem::size_of::<DevPtr<i32>>(),
+            ),
+            (
+                "path",
+                std::mem::offset_of!(glue::CommitArgs, path),
+                std::mem::size_of::<DevPtr<i8>>(),
             ),
             (
                 "nseg",
@@ -9356,6 +9517,42 @@ pub struct GlueBf16ToF32KernelArgs<'a> {
     pub n: i32,
 }
 
+/// Arguments of [`Kernels::glue_kv_compact_tree_kernel_false`] by C++ parameter name (`void glue::kv_compact_tree_kernel<false>(unsigned char*, unsigned char*, int const*, int, int const*, int const*, signed char const*)`).
+pub struct GlueKvCompactTreeKernelFalseArgs<'a> {
+    /// `unsigned char*`
+    pub kpool: Ptr<'a, u8>,
+    /// `unsigned char*`
+    pub vpool: Ptr<'a, u8>,
+    /// `int const*`
+    pub pt: Ptr<'a, i32>,
+    /// `int`
+    pub pt_stride: i32,
+    /// `int const*`
+    pub pos0_arr: Ptr<'a, i32>,
+    /// `int const*`
+    pub cnt_arr: Ptr<'a, i32>,
+    /// `signed char const*`
+    pub path: Ptr<'a, i8>,
+}
+
+/// Arguments of [`Kernels::glue_kv_compact_tree_kernel_true`] by C++ parameter name (`void glue::kv_compact_tree_kernel<true>(unsigned char*, unsigned char*, int const*, int, int const*, int const*, signed char const*)`).
+pub struct GlueKvCompactTreeKernelTrueArgs<'a> {
+    /// `unsigned char*`
+    pub kpool: Ptr<'a, u8>,
+    /// `unsigned char*`
+    pub vpool: Ptr<'a, u8>,
+    /// `int const*`
+    pub pt: Ptr<'a, i32>,
+    /// `int`
+    pub pt_stride: i32,
+    /// `int const*`
+    pub pos0_arr: Ptr<'a, i32>,
+    /// `int const*`
+    pub cnt_arr: Ptr<'a, i32>,
+    /// `signed char const*`
+    pub path: Ptr<'a, i8>,
+}
+
 /// Arguments of [`Kernels::glue_embed_norm_kernel`] by C++ parameter name (`glue::embed_norm_kernel(int const*, __nv_bfloat16 const*, float const*, __nv_bfloat16*, float)`).
 pub struct GlueEmbedNormKernelArgs<'a> {
     /// `int const*`
@@ -9806,6 +10003,86 @@ pub struct InkAcceptKernelArgs<'a> {
     pub forced: Ptr<'a, i32>,
     /// `int`
     pub K: i32,
+}
+
+/// Arguments of [`Kernels::ink_tree_prep_kernel`] by C++ parameter name (`ink::(anonymous namespace)::tree_prep_kernel(int const*, int const*, int const*, int const*, unsigned short const*, unsigned char const*, signed char const*, unsigned short*, unsigned char*, signed char*, int*)`).
+pub struct InkTreePrepKernelArgs<'a> {
+    /// `int const*`
+    pub slot: Ptr<'a, i32>,
+    /// `int const*`
+    pub row0: Ptr<'a, i32>,
+    /// `int const*`
+    pub pos: Ptr<'a, i32>,
+    /// `int const*`
+    pub len: Ptr<'a, i32>,
+    /// `unsigned short const*`
+    pub slot_mask: Ptr<'a, u16>,
+    /// `unsigned char const*`
+    pub slot_depth: Ptr<'a, u8>,
+    /// `signed char const*`
+    pub slot_prev3: Ptr<'a, i8>,
+    /// `unsigned short*`
+    pub seg_mask: Ptr<'a, u16>,
+    /// `unsigned char*`
+    pub seg_depth: Ptr<'a, u8>,
+    /// `signed char*`
+    pub seg_prev3: Ptr<'a, i8>,
+    /// `int*`
+    pub log_pos: Ptr<'a, i32>,
+}
+
+/// Arguments of [`Kernels::ink_accept_tree_kernel`] by C++ parameter name (`ink::(anonymous namespace)::accept_tree_kernel(int const*, int const*, signed char const*, int, int, int const*, int const*, int const*, int*, int*, int*, signed char*, int*, int*, int*, int)`).
+pub struct InkAcceptTreeKernelArgs<'a> {
+    /// `int const*`
+    pub amax: Ptr<'a, i32>,
+    /// `int const*`
+    pub drafts: Ptr<'a, i32>,
+    /// `signed char const*`
+    pub tree_parent: Ptr<'a, i8>,
+    /// `int`
+    pub T: i32,
+    /// `int`
+    pub S: i32,
+    /// `int const*`
+    pub row0: Ptr<'a, i32>,
+    /// `int const*`
+    pub slot: Ptr<'a, i32>,
+    /// `int const*`
+    pub pos: Ptr<'a, i32>,
+    /// `int*`
+    pub anchor: Ptr<'a, i32>,
+    /// `int*`
+    pub P: Ptr<'a, i32>,
+    /// `int*`
+    pub res: Ptr<'a, i32>,
+    /// `signed char*`
+    pub tree_path: Ptr<'a, i8>,
+    /// `int*`
+    pub crow: Ptr<'a, i32>,
+    /// `int*`
+    pub cpos: Ptr<'a, i32>,
+    /// `int*`
+    pub csess: Ptr<'a, i32>,
+    /// `int`
+    pub K: i32,
+}
+
+/// Arguments of [`Kernels::ink_last_feat_tree_kernel`] by C++ parameter name (`ink::(anonymous namespace)::last_feat_tree_kernel(__nv_bfloat16 const*, int const*, int const*, int const*, signed char const*, __nv_bfloat16*, int)`).
+pub struct InkLastFeatTreeKernelArgs<'a> {
+    /// `__nv_bfloat16 const*`
+    pub feats: Ptr<'a, Bf16>,
+    /// `int const*`
+    pub row0: Ptr<'a, i32>,
+    /// `int const*`
+    pub slot: Ptr<'a, i32>,
+    /// `int const*`
+    pub res: Ptr<'a, i32>,
+    /// `signed char const*`
+    pub tree_path: Ptr<'a, i8>,
+    /// `__nv_bfloat16*`
+    pub lastfeat: Ptr<'a, Bf16>,
+    /// `int`
+    pub RS: i32,
 }
 
 /// Arguments of [`Kernels::ink_argmax_rows_kernel`] by C++ parameter name (`ink::(anonymous namespace)::argmax_rows_kernel(float const*, int, int, int*)`).
@@ -12526,6 +12803,40 @@ pub struct Df2SelectorWalkB16KernelArgs<'a> {
     pub k: i32,
 }
 
+/// Arguments of [`Kernels::df2_selector_tree_b16_kernel`] by C++ parameter name (`df2::selector_tree_b16_kernel(int const*, float const*, float const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, float, int*, signed char*, unsigned char*, unsigned short*, signed char*, float*, int)`).
+pub struct Df2SelectorTreeB16KernelArgs<'a> {
+    /// `int const*`
+    pub cand_ids: Ptr<'a, i32>,
+    /// `float const*`
+    pub unary: Ptr<'a, f32>,
+    /// `float const*`
+    pub hp: Ptr<'a, f32>,
+    /// `__nv_bfloat16 const*`
+    pub pred_cb: Ptr<'a, Bf16>,
+    /// `__nv_bfloat16 const*`
+    pub succ_cb: Ptr<'a, Bf16>,
+    /// `int const*`
+    pub anchor: Ptr<'a, i32>,
+    /// `int const*`
+    pub sel: Ptr<'a, i32>,
+    /// `float`
+    pub tree_temp: f32,
+    /// `int*`
+    pub drafts: Ptr<'a, i32>,
+    /// `signed char*`
+    pub tree_parent: Ptr<'a, i8>,
+    /// `unsigned char*`
+    pub tree_depth: Ptr<'a, u8>,
+    /// `unsigned short*`
+    pub tree_mask: Ptr<'a, u16>,
+    /// `signed char*`
+    pub tree_prev3: Ptr<'a, i8>,
+    /// `float*`
+    pub conf: Ptr<'a, f32>,
+    /// `int`
+    pub k: i32,
+}
+
 /// Arguments of [`Kernels::photon_bounded_local_attn_kernel`] by C++ parameter name (`photon::bounded_local_attn_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, __nv_bfloat16*, float*, float*, int, int, int, int)`).
 pub struct PhotonBoundedLocalAttnKernelArgs<'a> {
     /// `__nv_bfloat16 const*`
@@ -14509,6 +14820,64 @@ impl Kernels {
         unsafe { stream.launch(self.function(KernelId::GlueConvCommitKernel), cfg, &mut args) }
     }
 
+    /// `void glue::kv_compact_tree_kernel<false>(unsigned char*, unsigned char*, int const*, int, int const*, int const*, signed char const*)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn glue_kv_compact_tree_kernel_false(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: GlueKvCompactTreeKernelFalseArgs<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.kpool);
+        push_ptr(&mut args, a.vpool);
+        push_ptr(&mut args, a.pt);
+        args.value(&a.pt_stride);
+        push_ptr(&mut args, a.pos0_arr);
+        push_ptr(&mut args, a.cnt_arr);
+        push_ptr(&mut args, a.path);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::GlueKvCompactTreeKernelFalse), cfg, &mut args) }
+    }
+
+    /// `void glue::kv_compact_tree_kernel<true>(unsigned char*, unsigned char*, int const*, int, int const*, int const*, signed char const*)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn glue_kv_compact_tree_kernel_true(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: GlueKvCompactTreeKernelTrueArgs<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.kpool);
+        push_ptr(&mut args, a.vpool);
+        push_ptr(&mut args, a.pt);
+        args.value(&a.pt_stride);
+        push_ptr(&mut args, a.pos0_arr);
+        push_ptr(&mut args, a.cnt_arr);
+        push_ptr(&mut args, a.path);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::GlueKvCompactTreeKernelTrue), cfg, &mut args) }
+    }
+
     /// `glue::embed_norm_kernel(int const*, __nv_bfloat16 const*, float const*, __nv_bfloat16*, float)` in `pack_engine.cubin`.
     ///
     /// # Safety
@@ -15133,6 +15502,106 @@ impl Kernels {
         // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
         // the kernel's memory contract is the caller's (# Safety).
         unsafe { stream.launch(self.function(KernelId::InkAcceptKernel), cfg, &mut args) }
+    }
+
+    /// `ink::(anonymous namespace)::tree_prep_kernel(int const*, int const*, int const*, int const*, unsigned short const*, unsigned char const*, signed char const*, unsigned short*, unsigned char*, signed char*, int*)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn ink_tree_prep_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: InkTreePrepKernelArgs<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.slot);
+        push_ptr(&mut args, a.row0);
+        push_ptr(&mut args, a.pos);
+        push_ptr(&mut args, a.len);
+        push_ptr(&mut args, a.slot_mask);
+        push_ptr(&mut args, a.slot_depth);
+        push_ptr(&mut args, a.slot_prev3);
+        push_ptr(&mut args, a.seg_mask);
+        push_ptr(&mut args, a.seg_depth);
+        push_ptr(&mut args, a.seg_prev3);
+        push_ptr(&mut args, a.log_pos);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::InkTreePrepKernel), cfg, &mut args) }
+    }
+
+    /// `ink::(anonymous namespace)::accept_tree_kernel(int const*, int const*, signed char const*, int, int, int const*, int const*, int const*, int*, int*, int*, signed char*, int*, int*, int*, int)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn ink_accept_tree_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: InkAcceptTreeKernelArgs<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.amax);
+        push_ptr(&mut args, a.drafts);
+        push_ptr(&mut args, a.tree_parent);
+        args.value(&a.T);
+        args.value(&a.S);
+        push_ptr(&mut args, a.row0);
+        push_ptr(&mut args, a.slot);
+        push_ptr(&mut args, a.pos);
+        push_ptr(&mut args, a.anchor);
+        push_ptr(&mut args, a.P);
+        push_ptr(&mut args, a.res);
+        push_ptr(&mut args, a.tree_path);
+        push_ptr(&mut args, a.crow);
+        push_ptr(&mut args, a.cpos);
+        push_ptr(&mut args, a.csess);
+        args.value(&a.K);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::InkAcceptTreeKernel), cfg, &mut args) }
+    }
+
+    /// `ink::(anonymous namespace)::last_feat_tree_kernel(__nv_bfloat16 const*, int const*, int const*, int const*, signed char const*, __nv_bfloat16*, int)` in `pack_engine.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn ink_last_feat_tree_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: InkLastFeatTreeKernelArgs<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.feats);
+        push_ptr(&mut args, a.row0);
+        push_ptr(&mut args, a.slot);
+        push_ptr(&mut args, a.res);
+        push_ptr(&mut args, a.tree_path);
+        push_ptr(&mut args, a.lastfeat);
+        args.value(&a.RS);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::InkLastFeatTreeKernel), cfg, &mut args) }
     }
 
     /// `ink::(anonymous namespace)::argmax_rows_kernel(float const*, int, int, int*)` in `pack_engine.cubin`.
@@ -23020,6 +23489,43 @@ impl Kernels {
         // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
         // the kernel's memory contract is the caller's (# Safety).
         unsafe { stream.launch(self.function(KernelId::Df2SelectorWalkB16Kernel), cfg, &mut args) }
+    }
+
+    /// `df2::selector_tree_b16_kernel(int const*, float const*, float const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, float, int*, signed char*, unsigned char*, unsigned short*, signed char*, float*, int)` in `pack_drafter.cubin`.
+    ///
+    /// # Safety
+    ///
+    /// The kernel's memory contract holds for these arguments and `cfg` (crate docs, "Safety of the launchers").
+    ///
+    /// # Errors
+    ///
+    /// The driver error of the launch.
+    pub unsafe fn df2_selector_tree_b16_kernel(
+        &self,
+        stream: &Stream,
+        cfg: LaunchCfg,
+        a: Df2SelectorTreeB16KernelArgs<'_>,
+    ) -> Result<()> {
+        let mut args = KernelArgs::new();
+        push_ptr(&mut args, a.cand_ids);
+        push_ptr(&mut args, a.unary);
+        push_ptr(&mut args, a.hp);
+        push_ptr(&mut args, a.pred_cb);
+        push_ptr(&mut args, a.succ_cb);
+        push_ptr(&mut args, a.anchor);
+        push_ptr(&mut args, a.sel);
+        args.value(&a.tree_temp);
+        push_ptr(&mut args, a.drafts);
+        push_ptr(&mut args, a.tree_parent);
+        push_ptr(&mut args, a.tree_depth);
+        push_ptr(&mut args, a.tree_mask);
+        push_ptr(&mut args, a.tree_prev3);
+        push_ptr(&mut args, a.conf);
+        args.value(&a.k);
+        // SAFETY: the arguments match the kernel's parameter list in count, order, size and type (generated
+        // from its C++ signature; offsets and sizes checked against nvcc's KPARAM_INFO by xtask gen-kernels);
+        // the kernel's memory contract is the caller's (# Safety).
+        unsafe { stream.launch(self.function(KernelId::Df2SelectorTreeB16Kernel), cfg, &mut args) }
     }
 
     /// `photon::bounded_local_attn_kernel(__nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, __nv_bfloat16 const*, int const*, int const*, __nv_bfloat16*, float*, float*, int, int, int, int)` in `pack_drafter.cubin`.

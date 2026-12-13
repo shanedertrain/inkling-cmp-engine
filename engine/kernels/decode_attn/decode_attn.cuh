@@ -92,6 +92,8 @@ struct Params {
   float* out32;       // optional [T][24*128] pre-epilogue o (oracle)
   float sc;           // scale * log2e * K dequant fold
   float vscale;       // V dequant fold
+  const uint16_t* tree_mask;   // optional [n][16] ancestor bitmask (nullptr = causal chain)
+  const uint8_t* tree_depth;   // optional [n][16] node depth from pos0 (nullptr = causal chain)
 };
 
 // ------------------------------------------------------------------------------------------- device helpers
@@ -368,18 +370,39 @@ __global__ void __launch_bounds__(kNW * 32, 2) decode_attn_kernel(Params p) {
         const int cc = col < NC ? col : 0;
         return (int)((((size_t)row0 + cc / kG) * kHq + g * kG + cc % kG) * extent);
       };
-      auto fix = [&](float& v, int pc, int key, int roff) {
-        const int d = pc - key;
-        if (pc >= 0 && d >= 0 && d < extent) v = fmaf(bf2f(__ldg(p.rel + roff + d)), kLog2e, v);
-        const bool vis = pc >= 0 && d >= 0 && (!windowed || d < window);
-        v = vis ? v : -INFINITY;
+      auto fix = [&](float& v, int col, int key, int roff) {
+        if (col >= NC) { v = -INFINITY; return; }
+        const int qi = col / kG;
+        if (p.tree_mask) {
+          const int qd = (int)p.tree_depth[s * 16 + qi];
+          const int pc = pos0 + qd;
+          bool vis;
+          int d;
+          if (key < pos0) {
+            d = pc - key;
+            vis = !windowed || d < window;
+          } else {
+            const int kj = key - pos0;
+            vis = kj < R && (((p.tree_mask[s * 16 + qi] >> kj) & 1u) != 0u);
+            d = qd - (kj < 16 ? (int)p.tree_depth[s * 16 + kj] : 0);
+          }
+          if (vis && d >= 0 && d < extent) v = fmaf(bf2f(__ldg(p.rel + roff + d)), kLog2e, v);
+          v = vis ? v : -INFINITY;
+        } else {
+          const int pc = pos0 + qi;
+          const int d = pc - key;
+          if (d >= 0 && d < extent) v = fmaf(bf2f(__ldg(p.rel + roff + d)), kLog2e, v);
+          const bool vis = d >= 0 && (!windowed || d < window);
+          v = vis ? v : -INFINITY;
+        }
       };
       const int k0 = kt + gr, k1 = k0 + 8;
 #pragma unroll
       for (int u = 0; u < NT; ++u) {
         if (!dt[u]) continue;
-        const int pa = cpos(8 * u + ca), pb = cpos(8 * u + cb), ra = reloff(8 * u + ca), rb = reloff(8 * u + cb);
-        fix(sn[u][0], pa, k0, ra), fix(sn[u][1], pb, k0, rb), fix(sn[u][2], pa, k1, ra), fix(sn[u][3], pb, k1, rb);
+        const int ra = reloff(8 * u + ca), rb = reloff(8 * u + cb);
+        fix(sn[u][0], 8 * u + ca, k0, ra), fix(sn[u][1], 8 * u + cb, k0, rb);
+        fix(sn[u][2], 8 * u + ca, k1, ra), fix(sn[u][3], 8 * u + cb, k1, rb);
       }
     }
     // ---- lazy rescale: column c rescales iff its step max exceeds m_c + tau (thr_c = tau, or -inf before the
@@ -758,19 +781,40 @@ __global__ void __launch_bounds__(kNW * 32, 2) decode_attn_kernel16(Params p) {
         const int cc = col < NC ? col : 0;
         return (int)((((size_t)row0 + cc / kG) * kHq + g * kG + cc % kG) * extent);
       };
-      auto fix = [&](float& v, int pc, int key, int roff) {
-        const int d = pc - key;
-        if (pc >= 0 && d >= 0 && d < extent) v = fmaf(bf2f(__ldg(p.rel + roff + d)), kLog2e, v);
-        const bool vis = pc >= 0 && d >= 0 && (!windowed || d < window);
-        v = vis ? v : -INFINITY;
+      auto fix = [&](float& v, int col, int key, int roff) {
+        if (col >= NC) { v = -INFINITY; return; }
+        const int qi = col / kG;
+        if (p.tree_mask) {
+          const int qd = (int)p.tree_depth[s * 16 + qi];
+          const int pc = pos0 + qd;
+          bool vis;
+          int d;
+          if (key < pos0) {
+            d = pc - key;
+            vis = !windowed || d < window;
+          } else {
+            const int kj = key - pos0;
+            vis = kj < R && (((p.tree_mask[s * 16 + qi] >> kj) & 1u) != 0u);
+            d = qd - (kj < 16 ? (int)p.tree_depth[s * 16 + kj] : 0);
+          }
+          if (vis && d >= 0 && d < extent) v = fmaf(bf2f(__ldg(p.rel + roff + d)), kLog2e, v);
+          v = vis ? v : -INFINITY;
+        } else {
+          const int pc = pos0 + qi;
+          const int d = pc - key;
+          if (d >= 0 && d < extent) v = fmaf(bf2f(__ldg(p.rel + roff + d)), kLog2e, v);
+          const bool vis = d >= 0 && (!windowed || d < window);
+          v = vis ? v : -INFINITY;
+        }
       };
       const int k0 = kt + gr, k1 = k0 + 8;
 #pragma unroll
       for (int u = 0; u < NT; ++u) {
         if (!dt[u]) continue;
         const int c0 = col_base + 8 * u;
-        const int pa = cpos(c0 + ca), pb = cpos(c0 + cb), ra = reloff(c0 + ca), rb = reloff(c0 + cb);
-        fix(sn[u][0], pa, k0, ra), fix(sn[u][1], pb, k0, rb), fix(sn[u][2], pa, k1, ra), fix(sn[u][3], pb, k1, rb);
+        const int ra = reloff(c0 + ca), rb = reloff(c0 + cb);
+        fix(sn[u][0], c0 + ca, k0, ra), fix(sn[u][1], c0 + cb, k0, rb);
+        fix(sn[u][2], c0 + ca, k1, ra), fix(sn[u][3], c0 + cb, k1, rb);
       }
     }
     {
@@ -1169,13 +1213,33 @@ __global__ void __launch_bounds__(NWC * 32) decode_attn_ring_kernel(Params p) {
     const bool near = pos0 - kt < extent + 15;
     const bool full = (kt + 15 <= pos0) && (!windowed || kt > qlast - window);
     if (near || !full) {
-      auto fix = [&](float& v, int pc, int key, int roff) {
-        const int d = pc - key;
-        if (pc >= 0 && d >= 0 && d < extent) v = fmaf(bf2f(__ldg(p.rel + roff + d)), kLog2e, v);
-        v = (pc >= 0 && d >= 0 && (!windowed || d < window)) ? v : -INFINITY;
+      auto fix = [&](float& v, int col, int pc_lin, int key, int roff) {
+        if (p.tree_mask) {
+          if (col >= NC) { v = -INFINITY; return; }
+          const int qi = col / kG;
+          const int qd = (int)p.tree_depth[s * 16 + qi];
+          const int pc = pos0 + qd;
+          bool vis;
+          int d;
+          if (key < pos0) {
+            d = pc - key;
+            vis = !windowed || d < window;
+          } else {
+            const int kj = key - pos0;
+            vis = kj < R && (((p.tree_mask[s * 16 + qi] >> kj) & 1u) != 0u);
+            d = qd - (kj < 16 ? (int)p.tree_depth[s * 16 + kj] : 0);
+          }
+          if (vis && d >= 0 && d < extent) v = fmaf(bf2f(__ldg(p.rel + roff + d)), kLog2e, v);
+          v = vis ? v : -INFINITY;
+        } else {
+          const int d = pc_lin - key;
+          if (pc_lin >= 0 && d >= 0 && d < extent) v = fmaf(bf2f(__ldg(p.rel + roff + d)), kLog2e, v);
+          v = (pc_lin >= 0 && d >= 0 && (!windowed || d < window)) ? v : -INFINITY;
+        }
       };
       const int k0 = kt + gr, k1 = k0 + 8;
-      fix(sn[0], pa, k0, ra_off), fix(sn[1], pb, k0, rb_off), fix(sn[2], pa, k1, ra_off), fix(sn[3], pb, k1, rb_off);
+      fix(sn[0], ca, pa, k0, ra_off), fix(sn[1], cb, pb, k0, rb_off);
+      fix(sn[2], ca, pa, k1, ra_off), fix(sn[3], cb, pb, k1, rb_off);
     }
     {
       const float ta = ma + kTau, tb = mb + kTau;

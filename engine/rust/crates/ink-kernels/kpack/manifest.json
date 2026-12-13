@@ -1,17 +1,17 @@
 {
  "format": "ink-kpack-manifest/1",
- "kpack_id": "3dd5f29fb653d051f9d4f591d6142a74028a75c3ea15a5d44475fe527f409392",
+ "kpack_id": "16c681d51bc02d24f18d047e4ca7ad7cfb2ec5e263c34c0726348e505622e281",
  "nvcc": "Cuda compilation tools, release 13.3, V13.3.73",
  "flags": "-O3 -lineinfo -Xptxas -warn-spills -O3 -DNDEBUG -std=c++20 -gencode arch=compute_80,code=sm_80",
- "layout_sha256": "bf392981ee5276e4a1f83193c555146459f30e9713d02cc654a07430a013ef46",
+ "layout_sha256": "e26e65490944ba605fdf744fb6d4e9168f36cedd85c527c9d6fca89ebd1888dd",
  "inputs": [
   {
    "path": "build/kpack/keep_drafter.inc",
-   "sha256": "27a0f67d7c82a198690b332150d288ecd71a87dca2b91f198bce7c97711ee593"
+   "sha256": "2ad0fc2533b280830977e15a1fc07b98f51ec7819595462846aca7c27fb377ba"
   },
   {
    "path": "build/kpack/keep_engine.inc",
-   "sha256": "6d45ea71b209940de5902be7c4dbd84bec41a8e33ad1ba725c14d9325dd8d476"
+   "sha256": "0ab8de12b03783d5ece834622318daafd8ca43d147cf168621bbd4493b3c6581"
   },
   {
    "path": "engine/kernels/common/common.hpp",
@@ -23,11 +23,11 @@
   },
   {
    "path": "engine/kernels/decode_attn/decode_attn.cuh",
-   "sha256": "a3d06404c2087d49e405602c834f1a3096a5207c243c31564dafa2952e7df634"
+   "sha256": "bf6af92560b0de93320c3b432282cfc4fbc7f2c6e5a678c7835957c456559115"
   },
   {
    "path": "engine/kernels/dflash2/dflash2_kernels.cuh",
-   "sha256": "95fbaa9df7da9ab6444ebf56c0170a9b4962f3f8a2bf1dd94463c389ab09375b"
+   "sha256": "ebcbb4256c5da155bd59d5ca8c02c7d27ca092f139f309343550132435c4f9ec"
   },
   {
    "path": "engine/kernels/dflash2/photon_kernels.cuh",
@@ -55,11 +55,11 @@
   },
   {
    "path": "engine/kernels/glue/engine_kernels.cuh",
-   "sha256": "c0a53ab481b43084f9e7028b9bb1dc4bedde658e5bdb13265bae87771f50bd3c"
+   "sha256": "f81b1b74109b4bf9198c42d9ecff852dcfe8108452d71a87aec1e2964f010e81"
   },
   {
    "path": "engine/kernels/glue/glue.cuh",
-   "sha256": "f20d067244c42d70b71f74971dfc52acfeac8163b165a55ad299d50222477e85"
+   "sha256": "4d62804fa6a82cebbac0831ad66c2949698c03ea629069b5003e7c65f3a604cc"
   },
   {
    "path": "engine/kernels/glue/moe_dev.cuh",
@@ -71,7 +71,7 @@
   },
   {
    "path": "engine/kernels/glue/prefill_glue.cuh",
-   "sha256": "080c5bd339eed75d123d40df8ce28b67f3b0e956847137cfd277f5a83d6ab3d3"
+   "sha256": "8de4c9777ce79c61378035cc50e87e04ab65b51c859ffbe08f4fd356bb059452"
   },
   {
    "path": "engine/kernels/glue/target_photon_kernels.cuh",
@@ -83,7 +83,7 @@
   },
   {
    "path": "engine/kernels/pack/keys.toml",
-   "sha256": "b50cca1984d8ae738d3c9898f1c4766a4e163777aa6167b4f21588935c75aee7"
+   "sha256": "f5f3f90ef4de0b3de5cb2c09d649a6ca1adff2efd890a38b86257a654d9e643e"
   },
   {
    "path": "engine/kernels/pack/layout_emit.cpp",
@@ -99,7 +99,7 @@
   },
   {
    "path": "engine/kernels/pack/structs.def",
-   "sha256": "439b434ec8cbb82261dff37741c84a06d60f21cc30bd7c65cf3bd04f45b76f09"
+   "sha256": "8e31235e4facacfa2f6451d3140eae7948fa48381a5d5b2a4ffe46431719b7b2"
   },
   {
    "path": "engine/kernels/prefill_attn/prefill_attn.cuh",
@@ -122,16 +122,16 @@
   {
    "tu": "engine",
    "file": "pack_engine.cubin",
-   "bytes": 33597600,
-   "sha256": "3520d410f5ca79128728f0f897a9a628951246ca825da262b37593ba436cc023",
-   "keys": 225
+   "bytes": 35078176,
+   "sha256": "fb52fc22f878512e9412bef29edc883009b51a35fa62dbcde0273b4dd230617a",
+   "keys": 230
   },
   {
    "tu": "drafter",
    "file": "pack_drafter.cubin",
-   "bytes": 17262032,
-   "sha256": "1e1dd0e903df0b547ebc18a4c77f0c4586690f3d41e5283b94626ef5c64fd8e9",
-   "keys": 225
+   "bytes": 17366992,
+   "sha256": "7c4442c4d2b498f207ba3b64aa861e17f1a38824d2aa8dfba51985eacc4f62ff",
+   "keys": 226
   }
  ]
 }

@@ -1142,6 +1142,8 @@ fn a_verify_segment_past_the_drafter_positions_is_refused() {
         verify: VerifyWidth::Full,
         lookup: 0,
         lookup_min: 8,
+        spec_tree: false,
+        spec_tree_temp_x1000: 1800,
     };
     let mut a = RuntimeAdapter::with_drafter(Box::new(rt), &config, &draft, None).expect("drafter");
     // fill slot 0 with rows below the drafter's positions
