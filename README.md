@@ -29,7 +29,7 @@ Serve Thinking Machines Lab's **[Inkling-2-Mini](https://huggingface.co/thinking
 
 - **Checkpoint:** `thinkingmachines/Inkling-2-Mini` @ `ed40e7da` or drop-in [`Blackfrost-AI/Inkling-2-Mini-Derisked`](https://huggingface.co/Blackfrost-AI/Inkling-2-Mini-Derisked) (native NVFP4 layers 0–19, MXFP8 layers 20–23, `18.98 GB` on GPU; weights mounted read-only and never modified)
 - **API:** OpenAI-compatible `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, `/metrics`; model id `inkling-2-mini`; loopback ports `127.0.0.1:8400..8407`
-- **Engine:** Pure-Rust host stack (`ink-server`, `ink-sched`, `ink-runtime`, `ink-kernels`, `ink-tools`) + embedded byte-reproducible CUDA `sm_80` kernel pack (`450` launchers including `15` zero-spill `nsa::` kernels, `20` `tph::` kernels, and `B=16` DFlash2)
+- **Engine:** Pure-Rust host stack (`ink-server`, `ink-sched`, `ink-runtime`, `ink-kernels`, `ink-tools`) + embedded byte-reproducible CUDA `sm_80` kernel pack (`471` launchers including `20` `nsa::` kernels, `20` `tph::` kernels, and `B=16` DFlash2)
 - **License:** [Apache License 2.0](LICENSE)
 
 ## Contents
@@ -44,6 +44,7 @@ Serve Thinking Machines Lab's **[Inkling-2-Mini](https://huggingface.co/thinking
 - [`--drafter-arch photon` (Target-Anchored PHOTON)](#drafter-arch-photon-target-anchored-photon)
 - [`--target-photon` (Frozen-Backbone Target KV Compression, opt-in)](#target-photon-frozen-backbone-target-kv-compression-opt-in)
 - [`--nsa-paged-kv` (3-Branch NSA Paged-KV, opt-in)](#nsa-paged-kv-3-branch-nsa-paged-kv-opt-in)
+  - [Bounded AsymKV Tier-2 Gist (`--nsa-gist-budget`, `--nsa-active-pages`, opt-in)](#bounded-asymkv-tier-2-gist---nsa-gist-budget---nsa-active-pages-opt-in)
   - [Choosing a KV mode (tradeoffs & hardware requirements)](#choosing-a-kv-mode-tradeoffs--hardware-requirements)
 - [Engine-native thinking controls & loop guard](#engine-native-thinking-controls--loop-guard)
 - [Ecosystem: `photon-forge` & companion `FITQ v1.0.3` stack](#ecosystem-photon-forge--companion-fitq-v103-stack)
@@ -299,9 +300,33 @@ ink-server ... --slots 8 --max-running 8 --kv-pages 8200 --max-model-len 1048576
 | **Cold Prefill `4K` / `524K` / `1.00M` (`180 W`)** | **`10,693`** / `3,645` / `2,213` | `10,577` / **`4,622`** / **`2,955`** | `10,625` / — / `2,770` (`64G`) | `8,918 (-17%)` / `2,790 (-23%)` / `1,779 (-20%)` |
 | **`1.00M` Decode T1 / T2 (`180 W`)** | `114.9` / `71.6 tok/s` | `140.3` / `92.5 tok/s` | `162.1` / **`110.1 tok/s`** | **`176.4` (`+53.5%`)** / `83.9 tok/s` (`+17.2%`) |
 
+### Bounded AsymKV Tier-2 Gist (`--nsa-gist-budget`, `--nsa-active-pages`, opt-in)
+
+Unbounded `--nsa-paged-kv` keeps every exact BF16 page in pinned host RAM (`32 MiB/page`) and every FP8 coarse page in HBM (`2–4 MiB/page`). When host RAM or multi-slot `1M+` HBM is tight, you can opt into **Bounded AsymKV Tier-2 Gist eviction** (`--nsa-gist-budget 64..=2048` step 64, `--nsa-active-pages P`; both `0` = disabled by default, zero arena bytes and zero runtime overhead when omitted):
+
+```bash
+# 32K exact active Quest/BF16 ring + 512 BF16 Tier-2 gists per (slot, visit, KV head):
+NSA_PAGED_KV=1 NSA_CHUNK=16 NSA_TOPK=64 NSA_GIST_BUDGET=512 NSA_ACTIVE_PAGES=32 ./start.sh restart
+
+# Or directly via ink-server:
+ink-server ... --nsa-paged-kv --nsa-chunk 16 --nsa-topk 64 \
+  --nsa-gist-budget 512 --nsa-active-pages 32
+```
+
+- **How it works (4-region partition, zero double-counting):** Keeps the exact BF16 local window (`W_LOC = 1,024`), exact BF16 sink (`[0..64)` on dedicated non-recycled host page `0`), and a ring-capped active window of `active_pages × 1,024` tokens (`Quest + exact BF16 gather + masked FP8 coarse`). As chunks age past the active window, `nsa::evict_to_gist_kernel` merges evicted chunks on-GPU into `<= gist_budget` BF16 centroids via mass-penalized global nearest-key cosine merging (`asymkv_global`, `alpha = 0.35`), attending with exact per-centroid `+log2(m_i)` bias in log2 softmax space (`nsa::decode_gist_kernel*` / `nsa::prefill_gist_kernel`). Physical host RAM and coarse HBM stay strictly O(1) bounded regardless of session length (for `16 × 1M` with `P=64, B=512`: `~35 GiB` host RAM vs `512 GiB`, and `>25 GiB` less GPU HBM).
+- **Honest quality tradeoff (lossy past the active window):** Centroid merging preserves general topic coherence and avoids sliding-window collapse, **but it is lossy for exact verbatim recall** (arbitrary IDs, 7-digit codes, exact quotes) once tokens age past `active_pages × 1,024` tokens into merged centroids. Stay on unbounded `--nsa-paged-kv` (`--nsa-gist-budget 0`) whenever host RAM allows; opt into Bounded AsymKV only when you need a hard O(1) memory ceiling.
+- **Measured on 1× 64 GiB CMP 170HX (`Inkling-2-Mini-Derisked` + `DFlash2`, `--slots 2 --kv-pages 260 --max-model-len 131072 --nsa-chunk 16 --nsa-topk 64`, CUDA graphs on, `0` errors):**
+
+| Arm (`P` active pages, `B` gists) | Host Pool (`pages`) | HBM Coarse + Gist | 8K Greedy Parity | NIAH 16K | NIAH 32K | NIAH 64K | Prefill 16K / 64K / 120K (tok/s) | Decode 16K / 64K / 120K (tok/s) |
+|---|---:|---:|:---:|:---:|:---:|:---:|---:|---:|
+| **`unbounded_v2`** (`0`, `0`) | `8.12 GiB` (`260`) | `0.59 GiB + 0` | ref | **3/3** | **5/5** | **5/5** | **4,680 / 4,348 / 4,040** | 142.1 / 146.0 / 140.6 |
+| **`bounded_p32_b512`** (`32`, `512`) | **`2.44 GiB` (`78`, 3.3×)** | **`0.31 GiB + 38.8 MiB`** | **EXACT** | **3/3** | **5/5** | 3/5 `[F,F,T,T,T]` | 4,181 / 3,546 / 3,265 | 144.3 / **175.6** / **152.7** |
+| **`bounded_p16_b512`** (`16`, `512`) | **`1.44 GiB` (`46`, 5.6×)** | **`0.25 GiB + 38.8 MiB`** | **EXACT** | **3/3** | 3/5 `[F,F,T,T,T]` | 1/5 `[F,F,F,F,T]` | 4,109 / 3,493 / 3,344 | 143.8 / **156.7** / 133.6 |
+| **`pure_asymkv_b512`** (`0`, `512`) | **`0.31 GiB` (`10`, 26×)** | **`0.19 GiB + 38.8 MiB`** | n/a | 0/3 | 0/5 | 0/5 | 4,038 / 3,742 / 3,607 | 115.4 / 124.8 / 119.7 |
+
 ### Choosing a KV mode (tradeoffs & hardware requirements)
 
-Why Dense BF16 remains the default and all four KV modes exist: each mode optimizes a different hardware bottleneck (HBM vs host RAM vs PCIe link width vs cold prefill speed):
+Why Dense BF16 remains the default and all KV modes exist: each mode optimizes a different hardware bottleneck (HBM vs host RAM vs PCIe link width vs cold prefill speed):
 
 | KV Mode | HBM / Page | Host RAM Required | PCIe Requirement | Best At | Main Tradeoff |
 |---|---:|---:|---|---|---|
@@ -309,6 +334,7 @@ Why Dense BF16 remains the default and all four KV modes exist: each mode optimi
 | **`--kv-fp8`** | `16.0 MiB` (`2.0×`) | **`0`** | **Any (PCIe ×1 riser-safe)** | Zero-RAM `2×` HBM boost (`1×1M` on `64 GiB`, `2×1M` on `80 GiB`), faster `131K–246K` FP8 prefill | Lossy FP8 quantization at all lengths (including `<1,024`) |
 | **`--target-photon` (`lossless`)** | `21.5` BF16 / `10.75 MiB` FP8 | **`0`** | **Any (PCIe ×1 riser-safe)** | **Fastest `524K`/`1.00M` cold prefill (`4,622` / `2,955 tok/s`, `+66%` vs NSA)** and warm `1M` T2 (`92.5` / `110.1 tok/s`) with `0` host RAM | Needs a `6.13 MiB` checkpoint-specific `.tpkv` sidecar; only `1.49×` BF16 / `2.98×` FP8 |
 | **`--nsa-paged-kv` (`v2.4`)** | **`4.0 MiB` (`C=8`, `8×`) / `2.0 MiB` (`C=16`, `16×`)** | **`32 MiB/page`** (`64–280 GiB/GPU`) | **PCIe Gen3/4 ×16** (NUMA-pinned; **not for ×1 risers**) | **`8×–16×` HBM residency (`8×1M` = `7.95M` tokens on 1× `80 GiB`)**, frozen weights (no sidecar), fastest `1M` T1 decode (`176.4 tok/s`), `5/5` bit-exact `<1,024`, full coding/needle parity | `-17%` to `-23%` cold prefill vs Dense (`-40%` vs Target-PHOTON at `1M`) from PCIe host spill + 3-branch prefill; requires substantial pinned host RAM; bounded `12.5/10k` greedy spec variance past `1,024` |
+| **`--nsa-paged-kv` + `--nsa-gist-budget B --nsa-active-pages P`** | **O(1) bounded** (`active_pages` ring + `~19.4 MiB/slot` @ `B=512`) | **O(1) bounded** (`(P + 7) × 32 MiB/slot`) | **PCIe Gen3/4 ×16** | Hard O(1) host-RAM & HBM cap for RAM-constrained hosts / `16×1M` workloads; `100%` exact recall inside trailing `P × 1,024` window; faster `64K–120K` decode (`152.7–175.6 tok/s`) | **Lossy for exact verbatim recall past `P × 1,024` tokens** (merged centroids blur exact IDs/needles); `-12%` to `-19%` prefill vs unbounded NSA from on-GPU cosine merges |
 
 *Note: `--nsa-paged-kv` and `--target-photon` are mutually exclusive. Pin host memory to the GPU's local NUMA node (`--cpuset-mems=<node>` in Docker) for peak PCIe Gen4 ×16 zero-copy UVA bandwidth. On low-RAM servers or PCIe ×1 mining-riser rigs, stay on Dense BF16, `--kv-fp8`, or `--target-photon`.*
 
@@ -366,7 +392,9 @@ Key `ink-server` flags (and `scripts/local.sh` / environment overrides):
 | `--prefill-chunk` / `CHUNK` | `8192` (`12288` peak prefill) | Max prefill chunk rows per step (`start.sh` default `8192`) |
 | `--max-running` / `MAX_RUNNING` | `8` (up to `16`) | Max concurrent active sessions per card |
 | `--target-photon` / `TARGET_PHOTON` | off | Opt-in `TFINKPH1` `MlpPooler` sidecar (`.tpkv`) for `8:1` Target-PHOTON KV compression past `1,024` tokens (`--target-photon-profile lossless\|balanced\|all8\|file`) |
-| `--nsa-paged-kv` / `NSA_PAGED_KV=1` | off | Opt-in 3-Branch NSA Paged-KV `v2.4` across all 8/8 global visits (`--nsa-chunk 8\|16`, `--nsa-topk 1..128`, `--nsa-host-gib`, `--nsa-hbm-cache-mib`, `--nsa-no-coarse`; mutually exclusive with `--target-photon`) |
+| `--nsa-paged-kv` / `NSA_PAGED_KV=1` | off | Opt-in 3-Branch NSA Paged-KV `v2.4` across all 8/8 global visits (`--nsa-chunk 8\|16`, `--nsa-topk 1..128`, `--nsa-host-gib`, `--nsa-hbm-cache-mib`, `--nsa-no-coarse-fallback`; mutually exclusive with `--target-photon`) |
+| `--nsa-gist-budget` / `NSA_GIST_BUDGET` | `0` (off) | Opt-in Bounded AsymKV Tier-2 BF16 gist centroids per `(slot, visit, KV head)` (`64..=2048` step 64); requires `--nsa-paged-kv` (O(1) memory cap, lossy past active window) |
+| `--nsa-active-pages` / `NSA_ACTIVE_PAGES` | `0` | Active `1,024`-token exact Quest/BF16 host pages retained per slot before Tier-2 gist eviction (`0` = immediate eviction when `--nsa-gist-budget > 0`; e.g., `32` retains `32K` exact) |
 | `--draft-ctx` / `DCTX` | `262144` | Max speculation context (`262K` paged/pooled; SWA-only drafters such as `WiSE70-BF16` auto-speculate up to `1M`) |
 | `--lookup` / `LOOKUP` | `8` | Lossless verbatim n-gram lookup drafts appended to drafter (`0` disables) |
 | `--verify-call-rows` | `1,2,3,4,6,8,10,12,14,16` | Ptok3 confidence-gated verify widths |
@@ -426,6 +454,7 @@ This engine stands on the shoulders of many open-source projects, researchers, a
   - **EAGLE / EAGLE-2** ([Li et al., 2024](https://arxiv.org/abs/2406.16858)), **Medusa**, **SpecInfer**, **Sequoia**, and **Prompt Lookup Decoding** — speculative drafting, verbatim n-gram lookup, and confidence-gated verification concepts.
   - **PHOTON** ([arXiv:2512.20687](https://arxiv.org/abs/2512.20687)) — hierarchical chunked coarse context and `ContextConverter` prefix expansion that inspired our clean-room Target-Anchored PHOTON drafter (`engine/kernels/dflash2/photon_kernels.cuh` and `engine/rust/crates/ink-runtime/src/photon/`, implemented from scratch from the paper equations).
   - **Native Sparse Attention (NSA)** ([DeepSeek-AI, `arXiv:2502.11089`](https://arxiv.org/abs/2502.11089)) & **Quest** ([Tang et al., `arXiv:2406.10774`](https://arxiv.org/abs/2406.10774)) — 3-branch local + sparse + compressed attention decomposition and query-aware per-page min/max criticality upper bounds that inspired our clean-room 3-Branch NSA Paged-KV (`engine/kernels/glue/nsa_paged_kernels.cuh` and `engine/rust/crates/ink-model/src/nsa_kv.rs`).
+  - **AsymKV / Bounded Mass-Weighted Centroid Merging** ([arXiv:2612.17084](https://arxiv.org/abs/2612.17084)) — mass-weighted centroid merging with `+log(m)` attention bias that inspired our opt-in Tier-2 gist eviction extension (`--nsa-gist-budget`, `--nsa-active-pages`).
   - **Recurloop** ([arXiv:2612.03907](https://arxiv.org/abs/2612.03907)) — looped core, Parcae decay, and 2-stream Dynamic Hyper-Connections ideas explored and ablated during drafter architecture scouting.
   - **SqueezeAILab & contributors (`minseo25`)** — [2DSD](https://github.com/SqueezeAILab/2DSD) (2D Speculative Decoding for variable-loop models), evaluated during architecture scouting.
 - **GPU Kernel & Serving References** (full bibliography in [`docs/ampere/SOURCES.md`](docs/ampere/SOURCES.md)):
