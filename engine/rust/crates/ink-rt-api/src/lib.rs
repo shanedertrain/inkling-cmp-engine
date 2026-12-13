@@ -401,6 +401,19 @@ pub struct ProposalBufs {
     pub weights: DevBuf,
 }
 
+/// Device buffers of a 16-node speculative verification tree (`[sessions][16]`) produced by `DFlash2` (`--spec-tree`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreeBufs {
+    /// Parent node index (`i8 [sessions][16]`, `-1` for root `0`, `0..14` for children).
+    pub parent: DevBuf,
+    /// Depth from root (`u8 [sessions][16]`, `0` for root `0`, `1..15` for children).
+    pub depth: DevBuf,
+    /// Ancestor bitmask (`u16 [sessions][16]`, bit `j` set iff node `j` is an ancestor of node `i` incl. self).
+    pub mask: DevBuf,
+    /// 3-tap short-conv ancestor indices (`i8 [sessions][16][3]`, `<0 => state[3+p]`, `>=0 => row0+p`).
+    pub prev3: DevBuf,
+}
+
 /// Device buffers of one [`SpecRuntime::spec_accept`] call (sizes in `ink_rt.h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AcceptBufs {
@@ -462,6 +475,10 @@ pub struct DraftConfig {
     pub lookup: u32,
     /// Minimum backward verbatim match length `m` required to trigger lookup drafts (default `8`).
     pub lookup_min: u32,
+    /// Enable 16-node best-first speculative tree verification (`--spec-tree`, `DFlash2` `B=16` only).
+    pub spec_tree: bool,
+    /// Calibration temperature (×1000, default `1800` = `1.8`) for `CandidateSelector` tree expansion.
+    pub spec_tree_temp_x1000: u32,
 }
 
 /// How many rows a speculating session verifies.
@@ -714,6 +731,40 @@ pub trait SpecRuntime {
         Err(RuntimeError::request(format!(
             "this runtime does not support Leviathan sampling with prop_k={prop_k}"
         )))
+    }
+    /// Arms or disarms 16-node speculative tree verification for the next [`SpecRuntime::forward_dev`] call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when `bufs` is `Some` and the runtime does not support tree verification.
+    fn set_tree_verify(&mut self, bufs: Option<TreeBufs>) -> Result<(), RuntimeError> {
+        if bufs.is_none() {
+            Ok(())
+        } else {
+            Err(RuntimeError::request(
+                "this runtime does not support speculative tree verification".to_owned(),
+            ))
+        }
+    }
+    /// Tree-verification acceptance of the last forward call (greedy when `params` is `None`, target-sampled when
+    /// `params` is `Some`): walks the 16-node tree along target choices, packs accepted-path target features, and
+    /// records the accepted path for [`Runtime::commit`] KV compaction and conv-state commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError`] when the last call was not a tree verify call or a buffer is too small.
+    fn spec_accept_tree(
+        &mut self,
+        bufs: &AcceptBufs,
+        tree: &TreeBufs,
+        k: usize,
+        params: Option<&[DeviceSampling]>,
+        res: &mut Vec<i32>,
+    ) -> Result<(), RuntimeError> {
+        let _ = (bufs, tree, k, params, res);
+        Err(RuntimeError::request(
+            "this runtime does not support speculative tree verification".to_owned(),
+        ))
     }
     /// The probability-gated verify width of slots `0..n` (`engine.hpp` `verify_widths`): 1 + the leading drafts whose
     /// `conf` (f32 `[n][7]`, [`Drafter::conf`]) is at or above `tau` (the log of a probability), rounded up to 1 / 2 / 4
@@ -1282,6 +1333,10 @@ pub trait Drafter: std::fmt::Debug {
     /// Sparse proposal distribution buffers (`[sessions][7][16]`) written by the drafter for exact Leviathan rejection
     /// sampling; `None` when the drafter does not expose a proposal distribution.
     fn proposal(&self) -> Option<ProposalBufs> {
+        None
+    }
+    /// 16-node speculative tree metadata buffers (`[sessions][16]`) when `--spec-tree` is enabled on a `B=16` drafter.
+    fn tree_bufs(&self) -> Option<TreeBufs> {
         None
     }
 }

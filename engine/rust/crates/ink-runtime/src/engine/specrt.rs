@@ -48,11 +48,22 @@ struct ProbeScratch {
     _arena: Arena,
 }
 
+/// Lazily allocated tiny device scratch for 16-node speculative tree verification (outside the planned arena).
+#[derive(Debug)]
+pub(super) struct TreeScratch {
+    pub seg_mask: DevBuf<u16>,
+    pub seg_depth: DevBuf<u8>,
+    pub seg_prev3: DevBuf<i8>,
+    pub seg_path: DevBuf<i8>,
+    pub log_pos: DevBuf<i32>,
+    _arena: Arena,
+}
+
 /// The engine's speculation state.
 #[derive(Debug, Default)]
 pub(super) struct SpecState {
     /// Device buffers handed out as ranges, shared with the drafter.
-    bufs: Rc<RefCell<DevBufs>>,
+    pub(super) bufs: Rc<RefCell<DevBufs>>,
     /// Per segment of the call being made by `forward_dev`: its device token ids.
     dev_ids: Vec<Option<DevBuf<i32>>>,
     /// The drafter was created (one per engine, as the C ABI).
@@ -68,6 +79,14 @@ pub(super) struct SpecState {
     width_pack_host: Vec<i32>,
     /// Lazily allocated scratch for [`SamplerProbe::sample_test_rows`].
     probe: Option<ProbeScratch>,
+    /// Lazily allocated scratch for 16-node speculative tree verification (`--spec-tree`).
+    pub(super) tree_scratch: Option<TreeScratch>,
+    /// Armed tree verification buffers for the next `forward_dev` call (cleared after `forward_dev`).
+    pub(super) tree_armed: Option<ink_rt_api::TreeBufs>,
+    /// Whether the last uncommitted forward call ran in tree-verify mode.
+    pub(super) last_tree: bool,
+    /// Whether `spec_accept_tree` populated `tree_scratch.seg_path` for the upcoming `commit`.
+    pub(super) tree_path_ready: bool,
 }
 
 /// `ink::sample_param` (engine/native/src/sample.hpp), bit for bit: the kernel's controls from the request's.
@@ -133,6 +152,16 @@ impl Engine {
     /// `Engine::sample(par)` behind `ink_rt_sample_host` / `ink_rt_spec_accept_sampled`: `params` (one per segment of
     /// the uncommitted last call) to the device, then the sampled token of every logit row into `amax`.
     pub(super) fn sample_rows(&mut self, params: &[DeviceSampling], what: &str) -> Res<()> {
+        self.sample_rows_pos(params, None, what)
+    }
+
+    /// As [`Self::sample_rows`], optionally overriding the per-row positions buffer (logical positions for tree verify).
+    pub(super) fn sample_rows_pos(
+        &mut self,
+        params: &[DeviceSampling],
+        pos_override: Option<&DevBuf<i32>>,
+        what: &str,
+    ) -> Res<()> {
         let Some(m) = self.last.as_ref().filter(|_| !self.committed) else {
             return Err(RuntimeError::request(format!("{what}: no uncommitted forward call")));
         };
@@ -162,9 +191,34 @@ impl Engine {
             return Ok(());
         }
         let a = &self.a;
+        let pos_buf = pos_override.unwrap_or(&a.pos);
         self.spec_dev()
-            .sample(nlog, t, nseg, &a.logits, par, &a.logit_rows, (&a.pos, &a.seg), &a.amax)
+            .sample(nlog, t, nseg, &a.logits, par, &a.logit_rows, (pos_buf, &a.seg), &a.amax)
             .rt()
+    }
+
+    pub(super) fn ensure_tree_scratch(&mut self) -> Res<()> {
+        if self.spec.tree_scratch.is_some() {
+            return Ok(());
+        }
+        let ms = self.mem.max_slots;
+        let tmax = self.mem.t_max;
+        let bytes = ms * 16 * (2 + 1 + 3 + 1) + tmax * 4 + 4096;
+        let mut arena = Arena::new(&self.ctx, &self.st, bytes).rt()?;
+        let seg_mask = arena.take::<u16>(ms * 16, "tree seg_mask").rt()?;
+        let seg_depth = arena.take::<u8>(ms * 16, "tree seg_depth").rt()?;
+        let seg_prev3 = arena.take::<i8>(ms * 16 * 3, "tree seg_prev3").rt()?;
+        let seg_path = arena.take::<i8>(ms * 16, "tree seg_path").rt()?;
+        let log_pos = arena.take::<i32>(tmax, "tree log_pos").rt()?;
+        self.spec.tree_scratch = Some(TreeScratch {
+            seg_mask,
+            seg_depth,
+            seg_prev3,
+            seg_path,
+            log_pos,
+            _arena: arena,
+        });
+        Ok(())
     }
 
     /// `ink_rt_spec_accept` / `ink_rt_spec_accept_sampled` / `spec_accept_leviathan`: argmax, coupled-seed sampled, or
@@ -425,6 +479,104 @@ impl SpecRuntime for Engine {
         res: &mut Vec<i32>,
     ) -> Res<()> {
         self.accept_rows(bufs, Some((prop, prop_k)), k, Some(params), res)
+    }
+
+    fn set_tree_verify(&mut self, bufs: Option<ink_rt_api::TreeBufs>) -> Res<()> {
+        if bufs.is_some() {
+            self.ensure_tree_scratch()?;
+        }
+        self.spec.tree_armed = bufs;
+        Ok(())
+    }
+
+    fn spec_accept_tree(
+        &mut self,
+        bufs: &AcceptBufs,
+        tree: &ink_rt_api::TreeBufs,
+        k: usize,
+        params: Option<&[DeviceSampling]>,
+        res: &mut Vec<i32>,
+    ) -> Res<()> {
+        if !(1..=MAX_DRAFTS).contains(&k) {
+            return Err(RuntimeError::request(format!(
+                "spec_accept_tree: k must be 1..{MAX_DRAFTS}"
+            )));
+        }
+        if !self.spec.last_tree {
+            return Err(RuntimeError::request("spec_accept_tree: last call was not tree verify"));
+        }
+        let Some(m) = self.last.as_ref().filter(|_| !self.committed) else {
+            return Err(RuntimeError::request("spec_accept_tree: no uncommitted forward call"));
+        };
+        let mut top = 0;
+        for c in &m.call {
+            if c.m == 0 || c.m > k + 1 || c.nlog != c.m {
+                return Err(RuntimeError::request(
+                    "spec_accept_tree: every segment must have 1..k+1 rows with logits",
+                ));
+            }
+            top = top.max(c.slot + 1);
+        }
+        let (s, t, nlog) = (m.call.len(), m.t, m.lrows.len());
+        let rs = k + 2;
+        let r = s * (k + 1);
+        if let Some(params) = params {
+            let log_pos = self
+                .spec
+                .tree_scratch
+                .as_ref()
+                .expect("tree_scratch allocated")
+                .log_pos
+                .clone();
+            self.sample_rows_pos(params, Some(&log_pos), "ink_rt_spec_accept_tree")?;
+        } else {
+            self.spec_dev().argmax(nlog, &self.a.logits, &self.a.amax).rt()?;
+        }
+        let b = self.spec.bufs.clone();
+        let b = b.borrow();
+        let drafts = b.typed::<i32>(bufs.drafts, top * k, "tree drafts")?;
+        let tree_parent = b.typed::<i8>(tree.parent, top * 16, "tree parent")?;
+        let anchor = b.typed::<i32>(bufs.anchor, top, "tree anchor")?;
+        let p = b.typed::<i32>(bufs.pos, top, "tree P")?;
+        let res_dev = b.typed::<i32>(bufs.res, rs * s + 1, "tree res_dev")?;
+        let crow = b.typed::<i32>(bufs.crow, r, "tree crow")?;
+        let cpos = b.typed::<i32>(bufs.cpos, r, "tree cpos")?;
+        let csess = b.typed::<i32>(bufs.csess, r, "tree csess")?;
+        let lastfeat = b.typed::<ink_cuda::Bf16>(bufs.lastfeat, top * FEAT_ROW_BYTES / 2, "tree lastfeat")?;
+        let cfeats = b.typed::<ink_cuda::Bf16>(bufs.cfeats, r * FEAT_ROW_BYTES / 2, "tree cfeats")?;
+        drop(b);
+        let seg_path = self
+            .spec
+            .tree_scratch
+            .as_ref()
+            .expect("tree_scratch allocated")
+            .seg_path
+            .clone();
+        let (a, dev) = (&self.a, self.spec_dev());
+        let rows = (&a.row0, &a.slot, &a.pos);
+        dev.accept_tree(
+            t,
+            s,
+            k,
+            &a.amax,
+            &drafts,
+            &tree_parent,
+            rows,
+            &anchor,
+            &p,
+            &res_dev,
+            &seg_path,
+            (&crow, &cpos, &csess),
+        )
+        .rt()?;
+        dev.last_feat_tree(s, t, rs, &a.feats, (&a.row0, &a.slot), &res_dev, &seg_path, &lastfeat)
+            .rt()?;
+        let count = res_dev.slice(rs * s..rs * s + 1).rt()?;
+        dev.gather_feats(r, t, &a.feats, &crow, Some(&count), &cfeats).rt()?;
+        self.spec.tree_path_ready = true;
+        res.clear();
+        res.resize(rs * s + 1, 0);
+        self.st.dtoh(res, &res_dev).rt()
     }
 
     fn verify_widths(&mut self, conf: ApiBuf, tau: f32, n: usize, widths: ApiBuf, out: &mut Vec<i32>) -> Res<()> {

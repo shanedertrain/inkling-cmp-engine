@@ -182,5 +182,79 @@ __global__ void __launch_bounds__(256) proj_split_kernel(const bf16* f, int ld, 
   }
 }
 
+// Gather slot-indexed tree metadata into call-segment order [S * 16] and compute logical positions
+// log_pos[row0[s] + i] = pos[row0[s]] + slot_depth[slot[s] * 16 + i]. Grid: (S), Block: 16.
+__global__ void tree_prep_kernel(const int* slot, const int* row0, const int* pos, const int* len,
+                                 const uint16_t* slot_mask, const uint8_t* slot_depth, const signed char* slot_prev3,
+                                 uint16_t* seg_mask, uint8_t* seg_depth, signed char* seg_prev3, int* log_pos) {
+  const int s = blockIdx.x, i = threadIdx.x;
+  const int q = slot[s], r0 = row0[s], m = len[s];
+  const uint16_t mk = slot_mask[q * 16 + i];
+  const uint8_t dp = slot_depth[q * 16 + i];
+  seg_mask[s * 16 + i] = mk;
+  seg_depth[s * 16 + i] = dp;
+#pragma unroll
+  for (int j = 0; j < 3; ++j) seg_prev3[(s * 16 + i) * 3 + j] = slot_prev3[(q * 16 + i) * 3 + j];
+  if (i < m) log_pos[r0 + i] = pos[r0] + (int)dp;
+}
+
+// Tree-verification accept: walks from root node 0 following target tokens amax[r0 + cur] among children of cur
+// (nodes j > cur with tree_parent[q * 16 + j] == cur and drafts[q * K + j - 1] == target_tok).
+// Writes tree_path[s * 16 + 0..a] (accepted node indices in 0..k) and packs crow/cpos/csess along the accepted path.
+__global__ void accept_tree_kernel(const int* amax, const int* drafts, const signed char* tree_parent, int T, int S,
+                                   const int* row0, const int* slot, const int* pos, int* anchor, int* P, int* res,
+                                   signed char* tree_path, int* crow, int* cpos, int* csess, int K) {
+  const int s = threadIdx.x, RS = K + 2;
+  if (s < S) {
+    const int r0 = row0[s], q = slot[s];
+    const int k = (s + 1 < S ? row0[s + 1] : T) - r0 - 1;
+    int cur = 0, a = 0;
+    tree_path[s * 16 + 0] = 0;
+    while (a < k) {
+      const int target_tok = amax[r0 + cur];
+      int next_node = -1;
+      for (int j = cur + 1; j <= k; ++j) {
+        if ((int)tree_parent[q * 16 + j] == cur && drafts[q * K + (j - 1)] == target_tok) {
+          next_node = j;
+          break;
+        }
+      }
+      if (next_node < 0) break;
+      res[s * RS + 1 + a] = target_tok;
+      ++a;
+      cur = next_node;
+      tree_path[s * 16 + a] = (signed char)cur;
+    }
+    const int bonus = amax[r0 + cur];
+    res[s * RS] = a;
+    res[s * RS + 1 + a] = bonus;
+    anchor[q] = bonus;
+    P[q] = pos[r0] + a + 1;
+  }
+  __syncthreads();
+  if (s == 0) {
+    int n = 0;
+    for (int x = 0; x < S; ++x) {
+      const int a = res[x * RS];
+      for (int j = 0; j <= a; ++j) {
+        crow[n] = row0[x] + (int)tree_path[x * 16 + j];
+        cpos[n] = pos[row0[x]] + j;
+        csess[n] = slot[x];
+        ++n;
+      }
+    }
+    res[S * RS] = n;
+  }
+}
+
+// lastfeat[slot[s]] = feats[row0[s] + tree_path[s * 16 + res[s * RS]]]
+__global__ void last_feat_tree_kernel(const bf16* feats, const int* row0, const int* slot, const int* res,
+                                      const signed char* tree_path, bf16* lastfeat, int RS) {
+  const int s = blockIdx.x;
+  const int node = (int)tree_path[s * 16 + res[s * RS]];
+  const bf16* src = feats + (size_t)(row0[s] + node) * 4 * H;
+  for (int c = threadIdx.x; c < 4 * H; c += blockDim.x) lastfeat[(size_t)slot[s] * 4 * H + c] = src[c];
+}
+
 }  // namespace
 }  // namespace ink

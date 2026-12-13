@@ -2446,4 +2446,158 @@ __global__ void selector_walk_b16_kernel(const int* __restrict__ cand_ids,
   }
 }
 
+// 11-tree16. Best-first 16-node speculative tree builder over DRAFTS16 = 15 draft positions using CandidateSelector.
+// Grid: (k), Block: 512 (16 warps). Produces drafts [slots][15], tree_parent [slots][16], tree_depth [slots][16],
+// tree_mask [slots][16], tree_prev3 [slots][16][3], and optional conf [slots][15].
+__global__ void selector_tree_b16_kernel(const int* __restrict__ cand_ids,
+                                         const float* __restrict__ unary,
+                                         const float* __restrict__ hp,
+                                         const __nv_bfloat16* __restrict__ pred_cb,
+                                         const __nv_bfloat16* __restrict__ succ_cb,
+                                         const int* __restrict__ anchor,
+                                         const int* __restrict__ sel,
+                                         float tree_temp,
+                                         int* __restrict__ drafts,
+                                         signed char* __restrict__ tree_parent,
+                                         unsigned char* __restrict__ tree_depth,
+                                         unsigned short* __restrict__ tree_mask,
+                                         signed char* __restrict__ tree_prev3,
+                                         float* __restrict__ conf,
+                                         int k) {
+  int bi = blockIdx.x;
+  if (bi >= k) return;
+  int s = sel[bi];
+  int wid = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+
+  __shared__ float sh_ph[SEL_RANK];
+  __shared__ float sh_sc[TOP_K];
+  __shared__ int sh_id[TOP_K];
+  __shared__ int node_tok[16];
+  __shared__ signed char node_par[16];
+  __shared__ unsigned char node_dep[16];
+  __shared__ float node_lp[16];
+  __shared__ float fr_lp[240];
+  __shared__ int fr_tok[240];
+  __shared__ signed char fr_par[240];
+  __shared__ unsigned char fr_dep[240];
+  __shared__ unsigned char fr_used[240];
+  __shared__ int n_fr;
+  __shared__ int cur_tok;
+  __shared__ int cur_dep;
+
+  if (threadIdx.x == 0) {
+    node_tok[0] = anchor[s];
+    node_par[0] = -1;
+    node_dep[0] = 0;
+    node_lp[0] = 0.0f;
+    n_fr = 0;
+    cur_tok = anchor[s];
+    cur_dep = 0;
+  }
+  __syncthreads();
+
+  const float inv_t = (tree_temp > 1e-4f) ? (1.0f / tree_temp) : 1.0f;
+
+  for (int step = 0; step < DRAFTS16; ++step) {
+    int d = cur_dep;
+    if (d < DRAFTS16) {
+      int pred = cur_tok;
+      int row = bi * DRAFTS16 + d;
+      if (threadIdx.x < SEL_RANK) {
+        sh_ph[threadIdx.x] =
+            __bfloat162float(pred_cb[(size_t)pred * SEL_RANK + threadIdx.x]) * hp[(size_t)row * SEL_RANK + threadIdx.x];
+      }
+      __syncthreads();
+
+      int cid = cand_ids[(size_t)row * TOP_K + wid];
+      const __nv_bfloat16* scb = succ_cb + (size_t)cid * SEL_RANK;
+      float dot = 0.0f;
+#pragma unroll
+      for (int u = 0; u < 8; ++u) {
+        int idx = lane + u * 32;
+        dot += sh_ph[idx] * __bfloat162float(scb[idx]);
+      }
+      dot = warp_sum(dot);
+      if (lane == 0) {
+        float uv = unary[(size_t)row * TOP_K + wid];
+        float sc = uv + dot;
+        sh_sc[wid] = SOFTCAP * tanhf(sc / SOFTCAP);
+        sh_id[wid] = cid;
+      }
+      __syncthreads();
+
+      if (threadIdx.x == 0) {
+        float mx = sh_sc[0];
+        for (int c = 1; c < TOP_K; ++c) mx = fmaxf(mx, sh_sc[c]);
+        float z = 0.0f;
+        for (int c = 0; c < TOP_K; ++c) z += expf((sh_sc[c] - mx) * inv_t);
+        float log_z = logf(fmaxf(z, 1e-30f));
+        float base_lp = node_lp[step];
+        int nf = n_fr;
+        for (int c = 0; c < TOP_K; ++c) {
+          if (nf < 240) {
+            fr_lp[nf] = base_lp + (sh_sc[c] - mx) * inv_t - log_z;
+            fr_tok[nf] = sh_id[c];
+            fr_par[nf] = (signed char)step;
+            fr_dep[nf] = (unsigned char)(d + 1);
+            fr_used[nf] = 0;
+            ++nf;
+          }
+        }
+        n_fr = nf;
+      }
+    }
+    if (threadIdx.x == 0) {
+      int best = -1;
+      float best_lp = -1e30f;
+      int nf = n_fr;
+      for (int i = 0; i < nf; ++i) {
+        if (!fr_used[i] && fr_lp[i] > best_lp) {
+          best_lp = fr_lp[i];
+          best = i;
+        }
+      }
+      if (best >= 0) {
+        fr_used[best] = 1;
+        node_tok[step + 1] = fr_tok[best];
+        node_par[step + 1] = fr_par[best];
+        node_dep[step + 1] = fr_dep[best];
+        node_lp[step + 1] = fr_lp[best];
+      } else {
+        node_tok[step + 1] = node_tok[step];
+        node_par[step + 1] = (signed char)step;
+        node_dep[step + 1] = (unsigned char)(step + 1);
+        node_lp[step + 1] = -1e20f;
+      }
+      cur_tok = node_tok[step + 1];
+      cur_dep = (int)node_dep[step + 1];
+    }
+    __syncthreads();
+  }
+
+  if (threadIdx.x == 0) {
+    unsigned short masks[16];
+    masks[0] = 1u;
+    for (int i = 1; i < 16; ++i) {
+      masks[i] = (unsigned short)(masks[(int)node_par[i]] | (1u << i));
+    }
+    for (int i = 0; i < 16; ++i) {
+      tree_parent[(size_t)s * 16 + i] = node_par[i];
+      tree_depth[(size_t)s * 16 + i] = node_dep[i];
+      tree_mask[(size_t)s * 16 + i] = masks[i];
+      int p1 = (int)node_par[i];
+      int p2 = (p1 >= 0) ? (int)node_par[p1] : (p1 - 1);
+      int p3 = (p2 >= 0) ? (int)node_par[p2] : (p2 - 1);
+      tree_prev3[((size_t)s * 16 + i) * 3 + 0] = (signed char)p3;
+      tree_prev3[((size_t)s * 16 + i) * 3 + 1] = (signed char)p2;
+      tree_prev3[((size_t)s * 16 + i) * 3 + 2] = (signed char)p1;
+    }
+    for (int i = 0; i < DRAFTS16; ++i) {
+      drafts[(size_t)s * DRAFTS16 + i] = node_tok[i + 1];
+      if (conf) conf[(size_t)s * DRAFTS16 + i] = 1.0f;
+    }
+  }
+}
+
 }  // namespace df2

@@ -354,25 +354,31 @@ __global__ void rel_logits_kernel(const bf16* rel, const bf16* proj, bf16* out) 
 // ---------------------------------------------------------------------------------------------- short convs
 // Row metadata of a forward call.
 struct Rows {
-  const int* pos;    // [T] absolute position
-  const int* seg;    // [T] segment index
-  const int* row0;   // [S] first row of the segment
-  const int* slot;   // [S] session slot
+  const int* pos;            // [T] absolute position (physical KV slot)
+  const int* seg;            // [T] segment index
+  const int* row0;           // [S] first row of the segment
+  const int* slot;           // [S] session slot
+  const signed char* prev3;  // optional [S * 16 * 3] tree ancestor indices (<0 => state[3+p], >=0 => row0+p)
 };
 // ext element j (0..3) for row t of channel c: (i + j < 3) ? state[i + j] : x[row0 + i + j - 3], i = t - row0
 constexpr int SLD = 6656;   // conv state row stride (k 1024 | v 1024 | attn 2304 | mlp 2304)
-__device__ __forceinline__ float ext_at(const bf16* x, int ldx, const bf16* st, int t, int i, int j, int c, int C) {
+__device__ __forceinline__ float ext_at(const bf16* x, int ldx, const bf16* st, int t, int s, int i, int j, int c,
+                                        const signed char* prev3) {
+  if (prev3) {
+    if (j == 3) return ld(x + (size_t)t * ldx + c);
+    const int p = (int)prev3[(s * 16 + i) * 3 + j];
+    return p < 0 ? ld(st + (size_t)(3 + p) * SLD + c) : ld(x + (size_t)(t - i + p) * ldx + c);
+  }
   const int e = i + j;
-  (void)C;
   return e < 3 ? ld(st + (size_t)e * SLD + c) : ld(x + (size_t)(t - i + e - 3) * ldx + c);
 }
 // state of (slot, visit, kind): conv_state + ((slot * nvisits + visit) * 3) * 6656 + kind offset; C channels, rows 3
 // static conv + residual: out = (w0 e0 + w1 e1 + w2 e2 + w3 e3 + x) * fp32(1/sqrt 5), unrounded (ref static_conv_ext)
-__device__ __forceinline__ float static_conv(const float* w, const bf16* x, int ldx, const bf16* st, int t, int i, int c,
-                                             int C) {
-  float acc = __fmul_rn(w[c * 4 + 0], ext_at(x, ldx, st, t, i, 0, c, C));
+__device__ __forceinline__ float static_conv(const float* w, const bf16* x, int ldx, const bf16* st, int t, int s, int i,
+                                             int c, const signed char* prev3) {
+  float acc = __fmul_rn(w[c * 4 + 0], ext_at(x, ldx, st, t, s, i, 0, c, prev3));
 #pragma unroll
-  for (int j = 1; j < 4; ++j) acc = __fadd_rn(acc, __fmul_rn(w[c * 4 + j], ext_at(x, ldx, st, t, i, j, c, C)));
+  for (int j = 1; j < 4; ++j) acc = __fadd_rn(acc, __fmul_rn(w[c * 4 + j], ext_at(x, ldx, st, t, s, i, j, c, prev3)));
   return __fmul_rn(__fadd_rn(acc, ld(x + (size_t)t * ldx + c)), (float)(1.0 / 2.23606797749979));
 }
 // hidden conv (attn / mlp, C = H): y = bf16(conv). mode 0: out_bf = y. mode 1 (mlp): out_bf = bf16(partial32 + y).
@@ -387,9 +393,9 @@ __global__ void __launch_bounds__(256) hidden_conv_kernel(const bf16* __restrict
   const int s = R.seg[t], i = t - R.row0[s];
   const bf16* st = state + (size_t)R.slot[s] * st_slot_stride;
   const float4 wv = *reinterpret_cast<const float4*>(w + (size_t)c * 4);
-  const float x0 = ext_at(x, H, st, t, i, 0, c, H);
-  const float x1 = ext_at(x, H, st, t, i, 1, c, H);
-  const float x2 = ext_at(x, H, st, t, i, 2, c, H);
+  const float x0 = ext_at(x, H, st, t, s, i, 0, c, R.prev3);
+  const float x1 = ext_at(x, H, st, t, s, i, 1, c, R.prev3);
+  const float x2 = ext_at(x, H, st, t, s, i, 2, c, R.prev3);
   const float x3 = ld(x + (size_t)t * H + c);
   float acc = __fmul_rn(wv.x, x0);
   acc = __fadd_rn(acc, __fmul_rn(wv.y, x1));
@@ -412,15 +418,15 @@ __global__ void kv_conv_kernel(const bf16* kx, const bf16* vx, const bf16* kst, 
   const bf16* vs = vst + (size_t)R.slot[s] * st_slot_stride;
   float ck, cv;
   if (!full) {
-    ck = static_conv(kw, kx, 1024, ks, t, i, c, 1024);
-    cv = static_conv(vw, vx, 1024, vs, t, i, c, 1024);
+    ck = static_conv(kw, kx, 1024, ks, t, s, i, c, R.prev3);
+    cv = static_conv(vw, vx, 1024, vs, t, s, i, c, R.prev3);
   } else {
     auto dyn = [&](const float* sw, const bf16* x, const bf16* st, const bf16* dy) {
       float out = 0.f;
 #pragma unroll
       for (int lag = 0; lag < 4; ++lag) {
         const float w = __fadd_rn(sw[lag * 1024 + c], ld(dy + (size_t)t * 32 + g * 4 + lag));
-        const float xt = ext_at(x, 1024, st, t, i, 3 - lag, c, 1024);
+        const float xt = ext_at(x, 1024, st, t, s, i, 3 - lag, c, R.prev3);
         out = lag == 0 ? __fmul_rn(w, xt) : __fmaf_rn(w, xt, out);
       }
       return __fmul_rn(__fadd_rn(out, ld(x + (size_t)t * 1024 + c)), (float)(1.0 / 3.0));
@@ -448,6 +454,7 @@ struct CommitArgs {
   const int* row0;
   const int* slot;
   const int* cnt;            // [S] rows committed
+  const signed char* path;   // optional [S * 16] accepted tree node indices per segment (nullptr = linear)
   int nseg, nvisits;
 };
 __global__ void conv_commit_kernel(CommitArgs a) {
@@ -464,10 +471,44 @@ __global__ void conv_commit_kernel(CommitArgs a) {
 #pragma unroll
   for (int r = 0; r < 3; ++r) {
     const int e = cnt + r;
-    nv[r] = e < 3 ? st[(size_t)e * SLD + c] : x[(size_t)(r0 + e - 3) * C + c];
+    const int idx = (e >= 3 && a.path) ? (int)a.path[s * 16 + (e - 3)] : (e - 3);
+    nv[r] = e < 3 ? st[(size_t)e * SLD + c] : x[(size_t)(r0 + idx) * C + c];
   }
 #pragma unroll
   for (int r = 0; r < 3; ++r) st[(size_t)r * SLD + c] = nv[r];
+}
+
+// In-place KV cache compaction for tree verification: for each segment s and KV head g, copies accepted path
+// nodes KV[pos0 + path[s*16 + k]] -> KV[pos0 + k] for k = 1..cnt[s]-1 in ascending order. Safe in-place because
+// topological tree ordering guarantees path[k] >= k for all k. Grid: (nseg, KVH, 1), Block: 128.
+template <bool FP8>
+__global__ void kv_compact_tree_kernel(uint8_t* kpool, uint8_t* vpool, const int* pt, int pt_stride,
+                                       const int* pos0_arr, const int* cnt_arr, const signed char* path) {
+  const int s = blockIdx.x, g = blockIdx.y, d = threadIdx.x;
+  const int cnt = cnt_arr[s];
+  if (cnt <= 1) return;
+  const int pos0 = pos0_arr[s];
+  const signed char* spath = path + s * 16;
+  constexpr size_t elem = FP8 ? 1 : 2;
+  for (int k = 1; k < cnt; ++k) {
+    const int src_node = (int)spath[k];
+    if (src_node != k) {
+      const int src_pos = pos0 + src_node;
+      const int dst_pos = pos0 + k;
+      const int src_page = pt[(size_t)s * pt_stride + (src_pos >> 10)];
+      const int dst_page = pt[(size_t)s * pt_stride + (dst_pos >> 10)];
+      const size_t src_off = ((((size_t)src_page * KVH + g) * 1024 + (src_pos & 1023)) * HD + d) * elem;
+      const size_t dst_off = ((((size_t)dst_page * KVH + g) * 1024 + (dst_pos & 1023)) * HD + d) * elem;
+      if constexpr (FP8) {
+        kpool[dst_off] = kpool[src_off];
+        vpool[dst_off] = vpool[src_off];
+      } else {
+        *reinterpret_cast<uint16_t*>(kpool + dst_off) = *reinterpret_cast<const uint16_t*>(kpool + src_off);
+        *reinterpret_cast<uint16_t*>(vpool + dst_off) = *reinterpret_cast<const uint16_t*>(vpool + src_off);
+      }
+    }
+    __syncthreads();
+  }
 }
 
 // ---------------------------------------------------------------------------------------------- residual
@@ -599,7 +640,7 @@ __global__ void attn_conv_partial_kernel(const bf16* x, const float* w, const bf
     const int t = (int)(k / H), c = (int)(k % H);
     const int s = R.seg[t], r0 = R.row0[s];
     const bf16* st = state + (size_t)R.slot[s] * st_slot_stride;
-    const float yy = rr16(static_conv(w, x, H, st, t, t - r0, c, H));
+    const float yy = rr16(static_conv(w, x, H, st, t, s, t - r0, c, R.prev3));
     y_out[k] = r16(yy);
     if (block_start) { blk[k] = hidden[k]; partial32[k] = yy; }
     else partial32[k] = __fadd_rn(ld(hidden + k), yy);
@@ -799,15 +840,15 @@ __global__ void __launch_bounds__(128) qkv_post_kernel(const bf16* qproj, const 
   const bf16* vs = vst + (size_t)R.slot[s] * st_slot_stride;
   float ck, cv;
   if (!full) {
-    ck = static_conv(kw, kx, 1024, ks, t, i, c, 1024);
-    cv = static_conv(vw, vx, 1024, vs, t, i, c, 1024);
+    ck = static_conv(kw, kx, 1024, ks, t, s, i, c, R.prev3);
+    cv = static_conv(vw, vx, 1024, vs, t, s, i, c, R.prev3);
   } else {
     auto dyn = [&](const float* sw, const bf16* x, const bf16* st, const bf16* dy) {
       float out = 0.f;
 #pragma unroll
       for (int lag = 0; lag < 4; ++lag) {
         const float w = __fadd_rn(sw[lag * 1024 + c], ld(dy + (size_t)t * 32 + g * 4 + lag));
-        const float xt = ext_at(x, 1024, st, t, i, 3 - lag, c, 1024);
+        const float xt = ext_at(x, 1024, st, t, s, i, 3 - lag, c, R.prev3);
         out = lag == 0 ? __fmul_rn(w, xt) : __fmaf_rn(w, xt, out);
       }
       return __fmul_rn(__fadd_rn(out, ld(x + (size_t)t * 1024 + c)), (float)(1.0 / 3.0));
@@ -876,15 +917,15 @@ __global__ void __launch_bounds__(128) qkv_post_fp8_kernel(
   const bf16* vs = vst + (size_t)R.slot[s] * st_slot_stride;
   float ck, cv;
   if (!full) {
-    ck = static_conv(kw, kx, 1024, ks, t, i, c, 1024);
-    cv = static_conv(vw, vx, 1024, vs, t, i, c, 1024);
+    ck = static_conv(kw, kx, 1024, ks, t, s, i, c, R.prev3);
+    cv = static_conv(vw, vx, 1024, vs, t, s, i, c, R.prev3);
   } else {
     auto dyn = [&](const float* sw, const bf16* x, const bf16* st, const bf16* dy) {
       float out = 0.f;
 #pragma unroll
       for (int lag = 0; lag < 4; ++lag) {
         const float w = __fadd_rn(sw[lag * 1024 + c], ld(dy + (size_t)t * 32 + g * 4 + lag));
-        const float xt = ext_at(x, 1024, st, t, i, 3 - lag, c, 1024);
+        const float xt = ext_at(x, 1024, st, t, s, i, 3 - lag, c, R.prev3);
         out = lag == 0 ? __fmul_rn(w, xt) : __fmaf_rn(w, xt, out);
       }
       return __fmul_rn(__fadd_rn(out, ld(x + (size_t)t * 1024 + c)), (float)(1.0 / 3.0));

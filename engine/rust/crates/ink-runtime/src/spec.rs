@@ -406,7 +406,11 @@ impl Speculation {
         let drafter_k = self.drafter_k;
         let base_verify_rows = self.base_verify_rows;
         let post_lookup_cap = self.draft_k.saturating_sub(drafter_k);
-        if self.lookup_len > 0 {
+        let tree_active = self.drafter.tree_bufs().is_some()
+            && segs.len() <= crate::dflash2::TREE_MAX_BATCH
+            && !segs.iter().any(|g| g.constraint.is_some())
+            && self.trace.is_none();
+        if self.lookup_len > 0 && !tree_active {
             // Single-sync coalesced D2H of both gated widths and drafter drafts.
             sp.verify_widths_and_drafts_k(
                 self.drafter.conf(),
@@ -507,17 +511,22 @@ impl Speculation {
                     }
                 }
             }
-            if filled {
-                sp.upload(self.bufs.drafts, &self.all_drafts)?;
-                if prop_overridden && let Some(pd) = self.prop_drafts_dev {
-                    sp.upload(pd, &self.prop_drafts_host)?;
-                }
-                round_drafts = self.bufs.drafts;
-                round_k = self.draft_k;
-            } else {
-                round_drafts = self.drafter.drafts();
-                round_k = drafter_k;
+        }
+        let use_tree = self.drafter.tree_bufs().filter(|_| tree_active);
+        if filled {
+            sp.upload(self.bufs.drafts, &self.all_drafts)?;
+            if prop_overridden && let Some(pd) = self.prop_drafts_dev {
+                sp.upload(pd, &self.prop_drafts_host)?;
             }
+            round_drafts = self.bufs.drafts;
+            round_k = self.draft_k;
+        } else if use_tree.is_some() {
+            self.widths.fill(self.verify_max_rows as i32);
+            round_drafts = self.drafter.drafts();
+            round_k = drafter_k;
+        } else if self.lookup_len > 0 {
+            round_drafts = self.drafter.drafts();
+            round_k = drafter_k;
         } else {
             if let Some(conf) = self.drafter.conf() {
                 let wbuf = sub(self.wdev, 0, self.slots)?;
@@ -599,6 +608,9 @@ impl Speculation {
             }
         }
         let t1 = Instant::now();
+        if let Some(tb) = use_tree {
+            sp.set_tree_verify(Some(tb))?;
+        }
         #[allow(unsafe_code)] // the runtime's bounds contract
         // SAFETY: the verify ids are each slot's anchor (as for set_state above: < VOCAB), its drafter drafts, and
         // verbatim-copied tokens from the slot's own vocabulary-validated history (negative padding becomes 0 in
@@ -653,7 +665,14 @@ impl Speculation {
         crate::adapter::apply_masks(rt, &pending)?;
         let sp = spec_of(rt)?;
         let t2 = Instant::now();
-        if segs.iter().all(|g| g.sampling.temperature == 0.0) {
+        if let Some(tb) = use_tree {
+            if segs.iter().all(|g| g.sampling.temperature == 0.0) {
+                sp.spec_accept_tree(&round_bufs, &tb, round_k, None, &mut self.res)?;
+            } else {
+                let params: Vec<DeviceSampling> = ord.iter().map(|&i| segs[i].sampling).collect();
+                sp.spec_accept_tree(&round_bufs, &tb, round_k, Some(&params), &mut self.res)?;
+            }
+        } else if segs.iter().all(|g| g.sampling.temperature == 0.0) {
             sp.spec_accept(&round_bufs, round_k, &mut self.res)?;
         } else {
             // one per segment of the call, in call order

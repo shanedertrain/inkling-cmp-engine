@@ -1,5 +1,5 @@
 {"format": "ink-kpack-layout/1", "structs": [
- {"name": "da::Params", "size": 184, "align": 8, "fields": [
+ {"name": "da::Params", "size": 200, "align": 8, "fields": [
   {"name": "k", "type": "unsigned char const*", "offset": 0, "size": 8, "align": 8},
   {"name": "v", "type": "unsigned char const*", "offset": 8, "size": 8, "align": 8},
   {"name": "page_table", "type": "int const*", "offset": 16, "size": 8, "align": 8},
@@ -25,7 +25,9 @@
   {"name": "out", "type": "unsigned short*", "offset": 160, "size": 8, "align": 8},
   {"name": "out32", "type": "float*", "offset": 168, "size": 8, "align": 8},
   {"name": "sc", "type": "float", "offset": 176, "size": 4, "align": 4},
-  {"name": "vscale", "type": "float", "offset": 180, "size": 4, "align": 4}]},
+  {"name": "vscale", "type": "float", "offset": 180, "size": 4, "align": 4},
+  {"name": "tree_mask", "type": "unsigned short const*", "offset": 184, "size": 8, "align": 8},
+  {"name": "tree_depth", "type": "unsigned char const*", "offset": 192, "size": 8, "align": 8}]},
  {"name": "pfa::Seg", "size": 16, "align": 4, "fields": [
   {"name": "q0", "type": "int", "offset": 0, "size": 4, "align": 4},
   {"name": "len", "type": "int", "offset": 4, "size": 4, "align": 4},
@@ -54,12 +56,12 @@
   {"name": "cnt", "type": "int*", "offset": 152, "size": 8, "align": 8},
   {"name": "window", "type": "int", "offset": 160, "size": 4, "align": 4},
   {"name": "qk_scale", "type": "float", "offset": 164, "size": 4, "align": 4}]},
- {"name": "tph::DecodeParams", "size": 200, "align": 8, "fields": [
-  {"name": "da", "type": "da::Params", "offset": 0, "size": 184, "align": 8},
-  {"name": "chunk_size", "type": "int", "offset": 184, "size": 4, "align": 4},
-  {"name": "w_loc", "type": "int", "offset": 188, "size": 4, "align": 4},
-  {"name": "sink_tokens", "type": "int", "offset": 192, "size": 4, "align": 4},
-  {"name": "log2_c", "type": "float", "offset": 196, "size": 4, "align": 4}]},
+ {"name": "tph::DecodeParams", "size": 216, "align": 8, "fields": [
+  {"name": "da", "type": "da::Params", "offset": 0, "size": 200, "align": 8},
+  {"name": "chunk_size", "type": "int", "offset": 200, "size": 4, "align": 4},
+  {"name": "w_loc", "type": "int", "offset": 204, "size": 4, "align": 4},
+  {"name": "sink_tokens", "type": "int", "offset": 208, "size": 4, "align": 4},
+  {"name": "log2_c", "type": "float", "offset": 212, "size": 4, "align": 4}]},
  {"name": "tph::PrefillParams", "size": 184, "align": 8, "fields": [
   {"name": "pfa", "type": "pfa::Params", "offset": 0, "size": 168, "align": 8},
   {"name": "chunk_size", "type": "int", "offset": 168, "size": 4, "align": 4},
@@ -131,20 +133,20 @@
   {"name": "g_visit", "type": "int", "offset": 64, "size": 4, "align": 4},
   {"name": "chunk_size", "type": "int", "offset": 68, "size": 4, "align": 4},
   {"name": "head_total_lines", "type": "int", "offset": 72, "size": 4, "align": 4}]},
- {"name": "nsa::DecodeParams", "size": 256, "align": 8, "fields": [
-  {"name": "da", "type": "da::Params", "offset": 0, "size": 184, "align": 8},
-  {"name": "da_slot", "type": "int const*", "offset": 184, "size": 8, "align": 8},
-  {"name": "sel_cid", "type": "int const*", "offset": 192, "size": 8, "align": 8},
-  {"name": "sel_loc", "type": "unsigned int const*", "offset": 200, "size": 8, "align": 8},
-  {"name": "sel_cnt", "type": "int const*", "offset": 208, "size": 8, "align": 8},
-  {"name": "hbm_cache", "type": "unsigned char const*", "offset": 216, "size": 8, "align": 8},
-  {"name": "head_total_lines", "type": "int", "offset": 224, "size": 4, "align": 4},
-  {"name": "chunk_size", "type": "int", "offset": 228, "size": 4, "align": 4},
-  {"name": "w_loc", "type": "int", "offset": 232, "size": 4, "align": 4},
-  {"name": "sink_tokens", "type": "int", "offset": 236, "size": 4, "align": 4},
-  {"name": "topk", "type": "int", "offset": 240, "size": 4, "align": 4},
-  {"name": "coarse_fallback", "type": "int", "offset": 244, "size": 4, "align": 4},
-  {"name": "log2_c", "type": "float", "offset": 248, "size": 4, "align": 4}]},
+ {"name": "nsa::DecodeParams", "size": 272, "align": 8, "fields": [
+  {"name": "da", "type": "da::Params", "offset": 0, "size": 200, "align": 8},
+  {"name": "da_slot", "type": "int const*", "offset": 200, "size": 8, "align": 8},
+  {"name": "sel_cid", "type": "int const*", "offset": 208, "size": 8, "align": 8},
+  {"name": "sel_loc", "type": "unsigned int const*", "offset": 216, "size": 8, "align": 8},
+  {"name": "sel_cnt", "type": "int const*", "offset": 224, "size": 8, "align": 8},
+  {"name": "hbm_cache", "type": "unsigned char const*", "offset": 232, "size": 8, "align": 8},
+  {"name": "head_total_lines", "type": "int", "offset": 240, "size": 4, "align": 4},
+  {"name": "chunk_size", "type": "int", "offset": 244, "size": 4, "align": 4},
+  {"name": "w_loc", "type": "int", "offset": 248, "size": 4, "align": 4},
+  {"name": "sink_tokens", "type": "int", "offset": 252, "size": 4, "align": 4},
+  {"name": "topk", "type": "int", "offset": 256, "size": 4, "align": 4},
+  {"name": "coarse_fallback", "type": "int", "offset": 260, "size": 4, "align": 4},
+  {"name": "log2_c", "type": "float", "offset": 264, "size": 4, "align": 4}]},
  {"name": "nsa::PrefillParams", "size": 256, "align": 8, "fields": [
   {"name": "pfa", "type": "pfa::Params", "offset": 0, "size": 168, "align": 8},
   {"name": "crs_kmin", "type": "unsigned char const*", "offset": 168, "size": 8, "align": 8},
@@ -251,12 +253,13 @@
   {"name": "g", "type": "__nv_bfloat16*", "offset": 16, "size": 8, "align": 8},
   {"name": "gs", "type": "long long", "offset": 24, "size": 8, "align": 8},
   {"name": "qsel", "type": "int", "offset": 32, "size": 4, "align": 4}]},
- {"name": "glue::Rows", "size": 32, "align": 8, "fields": [
+ {"name": "glue::Rows", "size": 40, "align": 8, "fields": [
   {"name": "pos", "type": "int const*", "offset": 0, "size": 8, "align": 8},
   {"name": "seg", "type": "int const*", "offset": 8, "size": 8, "align": 8},
   {"name": "row0", "type": "int const*", "offset": 16, "size": 8, "align": 8},
-  {"name": "slot", "type": "int const*", "offset": 24, "size": 8, "align": 8}]},
- {"name": "glue::CommitArgs", "size": 80, "align": 8, "fields": [
+  {"name": "slot", "type": "int const*", "offset": 24, "size": 8, "align": 8},
+  {"name": "prev3", "type": "signed char const*", "offset": 32, "size": 8, "align": 8}]},
+ {"name": "glue::CommitArgs", "size": 88, "align": 8, "fields": [
   {"name": "convx", "type": "__nv_bfloat16 const*", "offset": 0, "size": 8, "align": 8},
   {"name": "convx_kstride", "type": "long long", "offset": 8, "size": 8, "align": 8},
   {"name": "convx_vstride", "type": "long long", "offset": 16, "size": 8, "align": 8},
@@ -266,8 +269,9 @@
   {"name": "row0", "type": "int const*", "offset": 48, "size": 8, "align": 8},
   {"name": "slot", "type": "int const*", "offset": 56, "size": 8, "align": 8},
   {"name": "cnt", "type": "int const*", "offset": 64, "size": 8, "align": 8},
-  {"name": "nseg", "type": "int", "offset": 72, "size": 4, "align": 4},
-  {"name": "nvisits", "type": "int", "offset": 76, "size": 4, "align": 4}]},
+  {"name": "path", "type": "signed char const*", "offset": 72, "size": 8, "align": 8},
+  {"name": "nseg", "type": "int", "offset": 80, "size": 4, "align": 4},
+  {"name": "nvisits", "type": "int", "offset": 84, "size": 4, "align": 4}]},
  {"name": "glue::MgTail", "size": 192, "align": 8, "fields": [
   {"name": "gd", "type": "__nv_bfloat16 const* [4]", "offset": 0, "size": 32, "align": 8},
   {"name": "FT", "type": "float const* [4]", "offset": 32, "size": 32, "align": 8},

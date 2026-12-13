@@ -9,7 +9,8 @@ use ink_kernels::{
     Df2GroupedConvInB16KernelArgs, Df2GroupedConvInKernelArgs, Df2GroupedConvOutResNormB16KernelArgs,
     Df2GroupedConvOutResNormKernelArgs, Df2KvNormRopeStoreGlobalE4m3KernelArgs, Df2KvNormRopeStoreKernelArgs,
     Df2QkvNormRopeBlkB16KernelArgs, Df2QkvNormRopeBlkKernelArgs, Df2RmsNormB16KernelArgs, Df2RmsNormKernelArgs,
-    Df2RopeTableKernelArgs, Df2SelectorWalkB16KernelArgs, Df2SelectorWalkKernelArgs, Df2SiluMulKernelArgs,
+    Df2RopeTableKernelArgs, Df2SelectorTreeB16KernelArgs, Df2SelectorWalkB16KernelArgs, Df2SelectorWalkKernelArgs,
+    Df2SiluMulKernelArgs,
     Df2SwaAttnReduceB16KernelArgs, Df2SwaAttnReduceKernelArgs, Df2SwaAttnSplitB16KernelArgs, Df2SwaAttnSplitKernelArgs,
     Df2Topk16ChunkMaxB16KernelArgs, Df2Topk16ChunkMaxKernelArgs, Df2Topk16FilterKernelArgs, Df2Topk16Stage2KernelArgs,
     F16, KernelId, Kernels, Ptr, S2fPermuteFragI8Args, S2fQuantRowsI8Args, s2f,
@@ -956,6 +957,63 @@ impl Dev<'_> {
                     detail: format!("unsupported block_size {blk}"),
                 }),
             }
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn selector_tree_b16(
+        &self,
+        cand_ids: &DevBuf<i32>,
+        unary: &DevBuf<f32>,
+        hp: &DevBuf<f32>,
+        pred_cb: &DevBuf<Bf16>,
+        succ_cb: &DevBuf<Bf16>,
+        anchor: &DevBuf<i32>,
+        sel: &DevBuf<i32>,
+        tree_temp: f32,
+        drafts: &DevBuf<i32>,
+        tree_parent: &DevBuf<i8>,
+        tree_depth: &DevBuf<u8>,
+        tree_mask: &DevBuf<u16>,
+        tree_prev3: &DevBuf<i8>,
+        conf: &DevBuf<f32>,
+        k: usize,
+        sessions: usize,
+    ) -> Result<()> {
+        let draft_n = BLK16 - 1;
+        need(cand_ids, k * draft_n * TOP_K, "df2 tree cand_ids")?;
+        need(unary, k * draft_n * TOP_K, "df2 tree unary")?;
+        need(hp, k * draft_n * SEL_RANK, "df2 tree hp")?;
+        need(sel, k, "df2 tree sel")?;
+        need(drafts, sessions * draft_n, "df2 tree drafts")?;
+        need(tree_parent, sessions * BLK16, "df2 tree_parent")?;
+        need(tree_depth, sessions * BLK16, "df2 tree_depth")?;
+        need(tree_mask, sessions * BLK16, "df2 tree_mask")?;
+        need(tree_prev3, sessions * BLK16 * 3, "df2 tree_prev3")?;
+        need(conf, sessions * draft_n, "df2 tree conf")?;
+        // SAFETY: cand_ids < VALID_VOCAB, anchor[sel[0..k]] < VALID_VOCAB, sel[0..k] < sessions.
+        unsafe {
+            self.k.df2_selector_tree_b16_kernel(
+                self.st,
+                cfg([k, 1, 1], 512),
+                Df2SelectorTreeB16KernelArgs {
+                    cand_ids: Ptr::Buf(cand_ids),
+                    unary: Ptr::Buf(unary),
+                    hp: Ptr::Buf(hp),
+                    pred_cb: Ptr::Buf(pred_cb),
+                    succ_cb: Ptr::Buf(succ_cb),
+                    anchor: Ptr::Buf(anchor),
+                    sel: Ptr::Buf(sel),
+                    tree_temp,
+                    drafts: Ptr::Buf(drafts),
+                    tree_parent: Ptr::Buf(tree_parent),
+                    tree_depth: Ptr::Buf(tree_depth),
+                    tree_mask: Ptr::Buf(tree_mask),
+                    tree_prev3: Ptr::Buf(tree_prev3),
+                    conf: Ptr::Buf(conf),
+                    k: i(k),
+                },
+            )
         }
     }
 }

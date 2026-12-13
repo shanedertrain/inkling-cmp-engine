@@ -267,6 +267,13 @@ struct Cli {
     /// `INK_LOOKUP_MIN`).
     #[arg(long, default_value_t = 8)]
     lookup_min: u32,
+    /// Disable 16-node best-first speculative tree verification (`DFlash2` `B=16`, enabled by default for `c <= 4`,
+    /// also disableable via `INK_SPEC_TREE=0`).
+    #[arg(long, default_value_t = false)]
+    no_spec_tree: bool,
+    /// Calibration temperature for `DFlash2` `CandidateSelector` tree expansion (default `1.2`).
+    #[arg(long, default_value_t = 1.2)]
+    spec_tree_temp: f32,
     /// Engine back end: write one JSON line per speculative round (slots, sequences, positions, drafts, accepts).
     #[arg(long)]
     spec_trace: Option<PathBuf>,
@@ -656,6 +663,8 @@ fn engine_backend(cli: &Cli) -> Result<(EngineBackend, Source)> {
             verify,
             lookup,
             lookup_min,
+            spec_tree: !cli.no_spec_tree && !std::env::var("INK_SPEC_TREE").is_ok_and(|v| v == "0"),
+            spec_tree_temp_x1000: (cli.spec_tree_temp * 1000.0).round() as u32,
         })
     } else {
         let dspark_kv = if std::env::var("INK_DSPARK_KV_BF16").is_ok_and(|v| v != "0") {
@@ -675,6 +684,8 @@ fn engine_backend(cli: &Cli) -> Result<(EngineBackend, Source)> {
             verify,
             lookup,
             lookup_min,
+            spec_tree: false,
+            spec_tree_temp_x1000: 1200,
         })
     };
     let trace = cli

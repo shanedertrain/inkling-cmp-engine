@@ -233,6 +233,8 @@ fn main() -> Result<()> {
         verify: VerifyWidth::Full,
         lookup: 0,
         lookup_min: 8,
+        spec_tree: false,
+        spec_tree_temp_x1000: 1800,
     })?;
     let rounds = speculate(rt, dr.as_mut(), &prompt, cli.path, cli.draft_ctx as usize, &mut buf)?;
     // round r emits its accepted drafts and a bonus token, the anchor of round r + 1

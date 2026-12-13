@@ -1055,7 +1055,15 @@ impl Runtime for Engine {
         self.fault.after_upload(&self.st, &self.a.ids)?;
         self.marks.clear();
         let glue = if self.glue == Glue::Reference { 1 } else { 6 };
-        let key = meta::cache_key(glue, &m.call);
+        let tree_armed = self.spec.tree_armed.take();
+        let tree_active = tree_armed.is_some()
+            && self.tph.is_none()
+            && self.nsa.is_none()
+            && m.call.iter().all(|c| c.dec());
+        let mut key = meta::cache_key(glue, &m.call);
+        if tree_active {
+            key.push_str(":tree");
+        }
         // the C++ `graphable`: graphs on, no tap, no profile, decode segments only; an armed launch trace runs the
         // call eagerly (the trace of an eager call)
         let graphable =
@@ -1069,7 +1077,30 @@ impl Runtime for Engine {
             self.st.start_trace(&self.arena).rt()?;
         }
         let reference = self.glue == Glue::Reference || self.tap.is_some();
+        let tree_slot_bufs = if let Some(tb) = tree_armed.filter(|_| tree_active) {
+            let b = self.spec.bufs.borrow();
+            let ms = self.mem.max_slots;
+            Some((
+                b.typed::<u16>(tb.mask, ms * 16, "tree mask")?,
+                b.typed::<u8>(tb.depth, ms * 16, "tree depth")?,
+                b.typed::<i8>(tb.prev3, ms * 16 * 3, "tree prev3")?,
+            ))
+        } else {
+            None
+        };
         let mut run = |capture: Option<&Capture<'_>>| {
+            let tree = match (&tree_slot_bufs, &self.spec.tree_scratch) {
+                (Some((sm, sd, sp)), Some(ts)) => Some(forward::TreeFwd {
+                    slot_mask: sm,
+                    slot_depth: sd,
+                    slot_prev3: sp,
+                    seg_mask: &ts.seg_mask,
+                    seg_depth: &ts.seg_depth,
+                    seg_prev3: &ts.seg_prev3,
+                    log_pos: &ts.log_pos,
+                }),
+                _ => None,
+            };
             Fwd {
                 dev: Dev {
                     k: &self.k,
@@ -1101,6 +1132,7 @@ impl Runtime for Engine {
                 marks: self.profile.then_some(&mut self.marks),
                 fine: self.profile && self.profile_fine,
                 capture,
+                tree,
             }
             .run_model()
         };
@@ -1193,6 +1225,8 @@ impl Runtime for Engine {
         let n = m.lrows.len();
         self.last = Some(m);
         self.committed = false;
+        self.spec.last_tree = tree_active;
+        self.spec.tree_path_ready = false;
         Ok(n)
     }
 
@@ -1231,6 +1265,36 @@ impl Runtime for Engine {
         }
         self.st.htod(&a.cnt.slice(0..s).rt()?, &cnt).rt()?;
         let tail_rows = self.mem.conv_tail_rows();
+        let tree_path_buf = if self.spec.tree_path_ready {
+            self.spec.tree_scratch.as_ref().map(|ts| ts.seg_path.clone())
+        } else {
+            None
+        };
+        let dev = Dev {
+            k: &self.k,
+            st: &self.st,
+            sm_count: self.sm_count,
+        };
+        if let Some(ref path_buf) = tree_path_buf {
+            let ms = self.mem.max_slots;
+            let pt_g_dec = a.pt_g.slice(ms * ink_model::plan::KPT..a.pt_g.len()).rt()?;
+            let pt_r_dec = a.pt_r.slice(ms * ink_model::plan::KPT..a.pt_r.len()).rt()?;
+            let g_elem = if self.mem.kv_fp8 { 1usize } else { 2usize };
+            let g_bytes = self.mem.num_pages * ink_model::plan::PAGE_ELEMS * g_elem;
+            for fi in 0..ink_model::plan::FULL_VISITS {
+                let kp = a.kpool.slice(fi * g_bytes..(fi + 1) * g_bytes).rt()?;
+                let vp = a.vpool.slice(fi * g_bytes..(fi + 1) * g_bytes).rt()?;
+                dev.kv_compact_tree(s, self.mem.kv_fp8, &kp, &vp, &pt_g_dec, ink_model::plan::KPT, &a.da_ctx, &a.cnt, path_buf)
+                    .rt()?;
+            }
+            let r_elems = ms * self.mem.ring_pages() * ink_model::plan::PAGE_ELEMS;
+            for ri in 0..ink_model::plan::RING_VISITS {
+                let kp = a.kring.slice(ri * r_elems..(ri + 1) * r_elems).rt()?.cast::<u8>().rt()?;
+                let vp = a.vring.slice(ri * r_elems..(ri + 1) * r_elems).rt()?.cast::<u8>().rt()?;
+                dev.kv_compact_tree(s, false, &kp, &vp, &pt_r_dec, ink_model::plan::KPT, &a.da_ctx, &a.cnt, path_buf)
+                    .rt()?;
+            }
+        }
         let args = glue::CommitArgs {
             convx: a.convx.ptr(),
             convx_kstride: tail_rows as i64,
@@ -1241,16 +1305,15 @@ impl Runtime for Engine {
             row0: a.row0.ptr(),
             slot: a.slot.ptr(),
             cnt: a.cnt.ptr(),
+            path: tree_path_buf
+                .as_ref()
+                .map_or(bytemuck::Zeroable::zeroed(), DevBuf::ptr),
             nseg: s as i32,
             nvisits: NVISITS as i32,
         };
-        Dev {
-            k: &self.k,
-            st: &self.st,
-            sm_count: self.sm_count,
-        }
-        .conv_commit(s, &args)
-        .rt()?;
+        dev.conv_commit(s, &args).rt()?;
+        self.spec.last_tree = false;
+        self.spec.tree_path_ready = false;
         let calls: Vec<(usize, usize, usize, bool, usize)> = m
             .call
             .iter()

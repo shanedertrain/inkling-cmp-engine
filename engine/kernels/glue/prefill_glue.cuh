@@ -293,9 +293,15 @@ __global__ void __launch_bounds__(256) qkv_post_rows_kernel(const bf16* qproj, c
   const bf16* vs = vst + (size_t)R.slot[s] * st_slot_stride;
   const int c0 = g * HD + d0;
   auto ext = [&](const bf16* x, const bf16* st, int j, float (&o)[4]) {
-    const int e = i + j;
-    if (e < 3) ld4(st + (size_t)e * glue::SLD + c0, o);
-    else ld4(x + (size_t)(t + j - 3) * 1024 + c0, o);
+    if (R.prev3) {
+      const int p = (int)R.prev3[(s * 16 + i) * 3 + j];
+      if (p < 0) ld4(st + (size_t)(3 + p) * glue::SLD + c0, o);
+      else ld4(x + (size_t)(r0 + p) * 1024 + c0, o);
+    } else {
+      const int e = i + j;
+      if (e < 3) ld4(st + (size_t)e * glue::SLD + c0, o);
+      else ld4(x + (size_t)(t + j - 3) * 1024 + c0, o);
+    }
   };
   auto conv = [&](const float* w, const bf16* x, const bf16* st, const bf16* dy, float (&out)[4]) {
     float xw[4][4], xt[4];
@@ -425,9 +431,15 @@ __global__ void __launch_bounds__(256) qkv_post_rows_fp8_kernel(
   const bf16* vs = vst + (size_t)R.slot[s] * st_slot_stride;
   const int c0 = g * HD + d0;
   auto ext = [&](const bf16* x, const bf16* st, int j, float (&o)[4]) {
-    const int e = i + j;
-    if (e < 3) ld4(st + (size_t)e * glue::SLD + c0, o);
-    else ld4(x + (size_t)(t + j - 3) * 1024 + c0, o);
+    if (R.prev3) {
+      const int p = (int)R.prev3[(s * 16 + i) * 3 + j];
+      if (p < 0) ld4(st + (size_t)(3 + p) * glue::SLD + c0, o);
+      else ld4(x + (size_t)(r0 + p) * 1024 + c0, o);
+    } else {
+      const int e = i + j;
+      if (e < 3) ld4(st + (size_t)e * glue::SLD + c0, o);
+      else ld4(x + (size_t)(t + j - 3) * 1024 + c0, o);
+    }
   };
   auto conv = [&](const float* w, const bf16* x, const bf16* st, const bf16* dy, float (&out)[4]) {
     float xw[4][4], xt[4];
@@ -550,12 +562,21 @@ __global__ void __launch_bounds__(kConvThreads) conv_rows_kernel(const bf16* x, 
     ld8(x + (size_t)t * H + c0, cur);
     const int s = R.seg[t], i = t - R.row0[s];
     float ex[3][8];
+    if (R.prev3) {
 #pragma unroll
-    for (int j = 0; j < 3; ++j) {
-      if (i + j < 3) ld8(state + (size_t)R.slot[s] * st_slot_stride + (size_t)(i + j) * glue::SLD + c0, ex[j]);
-      else {
+      for (int j = 0; j < 3; ++j) {
+        const int p = (int)R.prev3[(s * 16 + i) * 3 + j];
+        if (p < 0) ld8(state + (size_t)R.slot[s] * st_slot_stride + (size_t)(3 + p) * glue::SLD + c0, ex[j]);
+        else ld8(x + (size_t)(R.row0[s] + p) * H + c0, ex[j]);
+      }
+    } else {
 #pragma unroll
-        for (int e = 0; e < 8; ++e) ex[j][e] = prev[j][e];
+      for (int j = 0; j < 3; ++j) {
+        if (i + j < 3) ld8(state + (size_t)R.slot[s] * st_slot_stride + (size_t)(i + j) * glue::SLD + c0, ex[j]);
+        else {
+#pragma unroll
+          for (int e = 0; e < 8; ++e) ex[j][e] = prev[j][e];
+        }
       }
     }
     float y[8];
@@ -1770,8 +1791,9 @@ __device__ __forceinline__ void conv_partial288(const bf16* __restrict__ ax, con
     ld8(ax + (size_t)t * H + c0, cur);
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
-      if (i + j < 3) ld8(st + (size_t)(i + j) * glue::SLD + c0, ex[j]);
-      else ld8(ax + (size_t)(t + j - 3) * H + c0, ex[j]);
+      const int p = R.prev3 ? (int)R.prev3[(s * 16 + i) * 3 + j] : (i + j - 3);
+      if (p < 0) ld8(st + (size_t)(3 + p) * glue::SLD + c0, ex[j]);
+      else ld8(ax + (size_t)(R.row0[s] + p) * H + c0, ex[j]);
     }
     constexpr float kInv5 = (float)(1.0 / 2.23606797749979);
 #pragma unroll
@@ -2343,12 +2365,21 @@ __global__ void __launch_bounds__(288) conv_ar_norm288_rows_kernel(
     const uint4 cur_u4 = *reinterpret_cast<const uint4*>(ax + o);
     float cur[8], ex[3][8];
     unpack8(cur_u4, cur);
-    const int seg = R.seg[t], i = t - R.row0[seg];
+    const int seg = R.seg[t], r0 = R.row0[seg], i = t - r0;
     const bf16* st = state + (size_t)R.slot[seg] * st_slot_stride;
+    if (R.prev3) {
 #pragma unroll
-    for (int j = 0; j < 3; ++j) {
-      if (i + j < 3) ld8(st + (size_t)(i + j) * glue::SLD + c0, ex[j]);
-      else unpack8(prev[j], ex[j]);
+      for (int j = 0; j < 3; ++j) {
+        const int p = (int)R.prev3[(seg * 16 + i) * 3 + j];
+        if (p < 0) ld8(st + (size_t)(3 + p) * glue::SLD + c0, ex[j]);
+        else ld8(ax + (size_t)(r0 + p) * H + c0, ex[j]);
+      }
+    } else {
+#pragma unroll
+      for (int j = 0; j < 3; ++j) {
+        if (i + j < 3) ld8(st + (size_t)(i + j) * glue::SLD + c0, ex[j]);
+        else unpack8(prev[j], ex[j]);
+      }
     }
     float y[8];
 #pragma unroll
@@ -2440,12 +2471,21 @@ __global__ void __launch_bounds__(288) conv_ar_gate288_rows_kernel(
     const uint4 cur_u4 = *reinterpret_cast<const uint4*>(ax + o);
     float cur[8], ex[3][8];
     unpack8(cur_u4, cur);
-    const int seg = R.seg[t], i = t - R.row0[seg];
+    const int seg = R.seg[t], r0 = R.row0[seg], i = t - r0;
     const bf16* st = state + (size_t)R.slot[seg] * st_slot_stride;
+    if (R.prev3) {
 #pragma unroll
-    for (int j = 0; j < 3; ++j) {
-      if (i + j < 3) ld8(st + (size_t)(i + j) * glue::SLD + c0, ex[j]);
-      else unpack8(prev[j], ex[j]);
+      for (int j = 0; j < 3; ++j) {
+        const int p = (int)R.prev3[(seg * 16 + i) * 3 + j];
+        if (p < 0) ld8(st + (size_t)(3 + p) * glue::SLD + c0, ex[j]);
+        else ld8(ax + (size_t)(r0 + p) * H + c0, ex[j]);
+      }
+    } else {
+#pragma unroll
+      for (int j = 0; j < 3; ++j) {
+        if (i + j < 3) ld8(st + (size_t)(i + j) * glue::SLD + c0, ex[j]);
+        else unpack8(prev[j], ex[j]);
+      }
     }
     float y[8];
 #pragma unroll
@@ -2783,12 +2823,21 @@ __global__ void __launch_bounds__(288) conv_ar_gate288_vmsg_kernel(
     const uint4 cur_u4 = *reinterpret_cast<const uint4*>(ax + o);
     float cur[8], ex[3][8];
     unpack8(cur_u4, cur);
-    const int seg = R.seg[t], i = t - R.row0[seg];
+    const int seg = R.seg[t], r0 = R.row0[seg], i = t - r0;
     const bf16* st = state + (size_t)R.slot[seg] * st_slot_stride;
+    if (R.prev3) {
 #pragma unroll
-    for (int j = 0; j < 3; ++j) {
-      if (i + j < 3) ld8(st + (size_t)(i + j) * glue::SLD + c0, ex[j]);
-      else unpack8(prev[j], ex[j]);
+      for (int j = 0; j < 3; ++j) {
+        const int p = (int)R.prev3[(seg * 16 + i) * 3 + j];
+        if (p < 0) ld8(st + (size_t)(3 + p) * glue::SLD + c0, ex[j]);
+        else ld8(ax + (size_t)(r0 + p) * H + c0, ex[j]);
+      }
+    } else {
+#pragma unroll
+      for (int j = 0; j < 3; ++j) {
+        if (i + j < 3) ld8(st + (size_t)(i + j) * glue::SLD + c0, ex[j]);
+        else unpack8(prev[j], ex[j]);
+      }
     }
     float y[8];
 #pragma unroll
@@ -3064,8 +3113,9 @@ __device__ __forceinline__ void qkv_post_fused_body(
     }
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
-      if (i + j < 3) ld4(st + (size_t)(i + j) * glue::SLD + c0, xw[j]);
-      else ld4(qkvf + (size_t)(t + j - 3) * nt + x_off, xw[j]);
+      const int p = R.prev3 ? (int)R.prev3[(s * 16 + i) * 3 + j] : (i + j - 3);
+      if (p < 0) ld4(st + (size_t)(3 + p) * glue::SLD + c0, xw[j]);
+      else ld4(qkvf + (size_t)(r0 + p) * nt + x_off, xw[j]);
     }
     if (!full) {
       float wv[4][4];
@@ -3409,12 +3459,21 @@ __global__ void __launch_bounds__(kConvThreads) moe_combine_conv_kernel(
     const size_t o = (size_t)t * H + c0;
     if (slen <= 16 || i + 3 >= slen) st4(mx + o, cur);
     float ex[3][4];
+    if (R.prev3) {
 #pragma unroll
-    for (int j = 0; j < 3; ++j) {
-      if (i + j < 3) ld4(state + (size_t)R.slot[s] * st_slot_stride + (size_t)(i + j) * glue::SLD + c0, ex[j]);
-      else {
+      for (int j = 0; j < 3; ++j) {
+        const int p = (int)R.prev3[(s * 16 + i) * 3 + j];
+        if (p < 0) ld4(state + (size_t)R.slot[s] * st_slot_stride + (size_t)(3 + p) * glue::SLD + c0, ex[j]);
+        else combine_row4<K>(my, R.row0[s] + p, c0, ex[j]);
+      }
+    } else {
 #pragma unroll
-        for (int e = 0; e < 4; ++e) ex[j][e] = prev[j][e];
+      for (int j = 0; j < 3; ++j) {
+        if (i + j < 3) ld4(state + (size_t)R.slot[s] * st_slot_stride + (size_t)(i + j) * glue::SLD + c0, ex[j]);
+        else {
+#pragma unroll
+          for (int e = 0; e < 4; ++e) ex[j][e] = prev[j][e];
+        }
       }
     }
     float y[4];

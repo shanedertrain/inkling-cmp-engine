@@ -195,6 +195,12 @@ struct Cli {
     /// Minimum backward verbatim match length `m` required to trigger lookup drafts.
     #[arg(long, default_value_t = 8)]
     lookup_min: u32,
+    /// Enable 16-node best-first speculative tree verification (`DFlash2` `B=16`).
+    #[arg(long, default_value_t = false)]
+    spec_tree: bool,
+    /// Calibration temperature for `DFlash2` `CandidateSelector` tree expansion (default `1.2`).
+    #[arg(long, default_value_t = 1.2)]
+    spec_tree_temp: f32,
 }
 
 /// Rows per prefill call (and size of the row-index ramp).
@@ -699,7 +705,11 @@ impl Spec {
                 })
             })
             .collect::<Result<_>>()?;
+        let use_tree = dr.tree_bufs().filter(|_| self.lookup_len == 0);
         let sp = spec_of(rt)?;
+        if let Some(tb) = use_tree {
+            sp.set_tree_verify(Some(tb))?;
+        }
         #[allow(unsafe_code)] // the runtime's bounds contract
         // SAFETY: the verify ids are the anchors (as for set_state) and the drafter's/lookup drafts (vocabulary ids)
         let fwd = unsafe { sp.forward_dev(&segs) };
@@ -714,7 +724,14 @@ impl Spec {
         }
         let sp = spec_of(rt)?;
         let mut res = Vec::new();
-        if let Some(slot_par) = samp {
+        if let Some(tb) = use_tree {
+            if let Some(slot_par) = samp {
+                let par: Vec<DeviceSampling> = ord.iter().map(|&k| slot_par[act[k]]).collect();
+                sp.spec_accept_tree(&self.bufs, &tb, self.draft_k, Some(&par), &mut res)?;
+            } else {
+                sp.spec_accept_tree(&self.bufs, &tb, self.draft_k, None, &mut res)?;
+            }
+        } else if let Some(slot_par) = samp {
             let par: Vec<DeviceSampling> = ord.iter().map(|&k| slot_par[act[k]]).collect();
             if let Some(mut prop) = dr.proposal() {
                 if prop_overridden {
@@ -1881,6 +1898,8 @@ fn main() -> Result<()> {
         },
         lookup: cli.lookup,
         lookup_min: cli.lookup_min,
+        spec_tree: cli.spec_tree,
+        spec_tree_temp_x1000: (cli.spec_tree_temp * 1000.0).round() as u32,
     })?;
     let trace = cli
         .trace
