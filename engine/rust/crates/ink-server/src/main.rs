@@ -233,6 +233,12 @@ struct Cli {
     /// Engine back end: disable NSA Paged-KV coarse FP8 fallback branch for unselected chunks (ablation).
     #[arg(long)]
     nsa_no_coarse_fallback: bool,
+    /// Engine back end: Bounded AsymKV Tier-2 BF16 gist centroids per `(slot, visit, KV head)` (`0` = disabled; `64..=2048` step 64).
+    #[arg(long, default_value_t = 0)]
+    nsa_gist_budget: u32,
+    /// Engine back end: active `1,024`-token exact Quest/host pages retained before eviction into Tier-2 gist (`0` = immediate eviction when `--nsa-gist-budget > 0`).
+    #[arg(long, default_value_t = 0)]
+    nsa_active_pages: u32,
     /// Engine back end: device memory the captured CUDA graphs may hold, MiB; the engine refuses to
     /// start when the KV pages and the drafter leave less than this (plus a fixed headroom) free.
     #[arg(long, default_value_t = ink_rt_api::DEFAULT_GRAPH_MEM >> 20)]
@@ -600,6 +606,8 @@ fn engine_backend(cli: &Cli) -> Result<(EngineBackend, Source)> {
             host_gib: cli.nsa_host_gib,
             hbm_cache_mib: cli.nsa_hbm_cache_mib,
             coarse_fallback: !cli.nsa_no_coarse_fallback,
+            gist_budget: cli.nsa_gist_budget,
+            active_pages: cli.nsa_active_pages,
         })
     } else {
         None

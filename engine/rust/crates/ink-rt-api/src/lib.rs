@@ -91,6 +91,11 @@ pub struct NsaKvConfig {
     pub hbm_cache_mib: u32,
     /// Include unselected coarse chunks via the FP8 `{k_mean, v_mean}` fallback branch (default `true`).
     pub coarse_fallback: bool,
+    /// Bounded AsymKV Tier-2 BF16 gist centroids per `(slot, visit, KV head)` (`0` = disabled; `64..=2048` step 64).
+    pub gist_budget: u32,
+    /// Active `1,024`-token exact Quest/host pages retained before eviction into the Tier-2 gist bank (`0` = all far
+    /// chunks evicted immediately when `gist_budget > 0`, or unbounded when `gist_budget == 0`).
+    pub active_pages: u32,
 }
 
 impl Default for NsaKvConfig {
@@ -101,6 +106,8 @@ impl Default for NsaKvConfig {
             host_gib: 128,
             hbm_cache_mib: 512,
             coarse_fallback: true,
+            gist_budget: 0,
+            active_pages: 0,
         }
     }
 }

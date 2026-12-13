@@ -26,6 +26,14 @@ pub const PREFILL_TOPK: usize = 128;
 pub const CACHE_WAYS: usize = 4;
 /// Chunks processed per sparse decode attention partial.
 pub const SPARSE_CHUNKS_PER_PARTIAL: usize = 32;
+/// Maximum bounded AsymKV Tier-2 gist centroids per `(slot, visit, KV head)`.
+pub const MAX_GIST_BUDGET: usize = 2048;
+/// Staging slack appended to `gist_budget` so GPU `evict_to_gist_kernel` merges `B + 64 -> B` strictly in-place.
+pub const GIST_BATCH_SLOTS: usize = 64;
+/// Gist centroids processed per decode attention partial (`256` -> `2` partials at `B = 512`, `4` at `B = 1024`).
+pub const GIST_PER_PARTIAL: usize = 256;
+/// Extra ring pages reserved in the pinned host ring beyond `active_pages` to cover alignment + prefill write-ahead.
+pub const HOST_RING_SLACK_PAGES: usize = 6;
 
 /// Verified NSA Paged-KV configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,10 +52,15 @@ pub struct NsaKvSpec {
     pub hbm_cache_mib: usize,
     /// Whether unselected far chunks contribute via the FP8 `{k_mean, v_mean}` fallback branch (recommended true).
     pub coarse_fallback: bool,
+    /// Bounded AsymKV Tier-2 BF16 gist centroids per `(slot, visit, KV head)` (`0` = disabled; `64..=2048`, mult of 64).
+    pub gist_budget: usize,
+    /// Active `1,024`-token exact Quest/host pages retained before eviction into Tier-2 gist (`0` = immediate eviction
+    /// when `gist_budget > 0`, or unbounded when `gist_budget == 0`).
+    pub active_pages: usize,
 }
 
 impl NsaKvSpec {
-    /// Validates and constructs an [`NsaKvSpec`].
+    /// Validates and constructs an [`NsaKvSpec`] without Tier-2 gist eviction (`gist_budget = 0`, `active_pages = 0`).
     ///
     /// # Errors
     ///
@@ -58,6 +71,23 @@ impl NsaKvSpec {
         host_gib: usize,
         hbm_cache_mib: usize,
         coarse_fallback: bool,
+    ) -> Result<Self> {
+        Self::try_new_with_gist(chunk_size, topk, host_gib, hbm_cache_mib, coarse_fallback, 0, 0)
+    }
+
+    /// Validates and constructs an [`NsaKvSpec`] with optional Bounded AsymKV Tier-2 gist eviction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ModelError::Invalid`] if any parameter is out of its supported range.
+    pub fn try_new_with_gist(
+        chunk_size: usize,
+        topk: usize,
+        host_gib: usize,
+        hbm_cache_mib: usize,
+        coarse_fallback: bool,
+        gist_budget: usize,
+        active_pages: usize,
     ) -> Result<Self> {
         if chunk_size != 8 && chunk_size != 16 {
             return Err(invalid(
@@ -80,6 +110,19 @@ impl NsaKvSpec {
                 format!("hbm_cache_mib must be >= 16, got {hbm_cache_mib}"),
             ));
         }
+        if gist_budget > 0 {
+            if !(64..=MAX_GIST_BUDGET).contains(&gist_budget) || !gist_budget.is_multiple_of(64) {
+                return Err(invalid(
+                    "nsa-paged-kv",
+                    format!("gist_budget must be 0 or a multiple of 64 in 64..={MAX_GIST_BUDGET}, got {gist_budget}"),
+                ));
+            }
+        } else if active_pages > 0 {
+            return Err(invalid(
+                "nsa-paged-kv",
+                format!("active_pages ({active_pages}) requires gist_budget > 0"),
+            ));
+        }
         Ok(Self {
             chunk_size,
             topk,
@@ -88,7 +131,58 @@ impl NsaKvSpec {
             host_gib,
             hbm_cache_mib,
             coarse_fallback,
+            gist_budget,
+            active_pages,
         })
+    }
+
+    /// Whether Bounded AsymKV Tier-2 gist eviction is active.
+    #[must_use]
+    pub const fn gist_enabled(self) -> bool {
+        self.gist_budget > 0
+    }
+
+    /// Per-`(slot, visit, head)` stride of the gist buffers (`gist_budget + GIST_BATCH_SLOTS` when enabled, else `0`).
+    #[must_use]
+    pub const fn gist_stride(self) -> usize {
+        if self.gist_budget > 0 {
+            self.gist_budget + GIST_BATCH_SLOTS
+        } else {
+            0
+        }
+    }
+
+    /// Physical host ring length (excluding dedicated sink page `0`) when Tier-2 gist eviction is active (`0` when disabled).
+    #[must_use]
+    pub const fn host_ring_len(self) -> usize {
+        if self.gist_budget == 0 {
+            0
+        } else if self.active_pages == 0 {
+            4
+        } else {
+            self.active_pages + HOST_RING_SLACK_PAGES
+        }
+    }
+
+    /// Maximum physical host pages needed per slot when Tier-2 gist eviction is active (`1` sink page + `host_ring_len`).
+    #[must_use]
+    pub const fn host_pages_per_slot(self) -> usize {
+        if self.gist_budget == 0 {
+            0
+        } else {
+            1 + self.host_ring_len()
+        }
+    }
+
+    /// Maximum physical coarse HBM pages needed per slot when Tier-2 gist eviction is active (`0` when disabled).
+    #[must_use]
+    pub const fn crs_ring_len(self) -> usize {
+        if self.gist_budget == 0 {
+            0
+        } else {
+            let cpp = self.chunks_per_page();
+            ((self.active_pages + 5) * cpp).div_ceil(1024) + 2
+        }
     }
 
     /// Number of chunk groups `[0 .. end_g)` aged out of the exact local window before position `pos`.
@@ -107,6 +201,79 @@ impl NsaKvSpec {
         self.sink_tokens / self.chunk_size
     }
 
+    /// Exclusive upper bound on chunk groups `[sink_g .. evict_g)` evicted into the Tier-2 Bounded AsymKV gist bank.
+    ///
+    /// When `gist_budget == 0`, always returns `sink_g()` (zero eviction). When `active_pages > 0`, `evict_g - sink_g`
+    /// advances in multiples of `chunks_per_page()` (`64` at `C=16`, `128` at `C=8`) so active far scans stay aligned
+    /// to `BK = 64` and `16`-row MMA tiles and never straddle a `1,024`-chunk coarse page boundary.
+    #[must_use]
+    pub const fn evict_g(self, pos: usize) -> usize {
+        let sg = self.sink_g();
+        if self.gist_budget == 0 {
+            return sg;
+        }
+        let eg = self.end_g(pos);
+        if eg <= sg {
+            return sg;
+        }
+        if self.active_pages == 0 {
+            return eg;
+        }
+        let cpp = self.chunks_per_page();
+        let keep = self.active_pages * cpp;
+        let far = eg - sg;
+        if far <= keep {
+            sg
+        } else {
+            let evict_far = ((far - keep) / cpp) * cpp;
+            sg + evict_far
+        }
+    }
+
+    /// Zero-based coarse-pool start index of active (non-evicted) far chunks (`evict_g(pos) - sink_g`).
+    #[must_use]
+    pub const fn start_far(self, pos: usize) -> usize {
+        self.evict_g(pos).saturating_sub(self.sink_g())
+    }
+
+    /// Number of active (non-evicted) far chunks `[evict_g(pos) .. end_g(pos))` eligible for Branch B Quest & Branch C-Active.
+    #[must_use]
+    pub const fn active_far_chunks(self, pos: usize) -> usize {
+        self.end_g(pos).saturating_sub(self.evict_g(pos))
+    }
+
+    /// Number of live BF16 centroids in the Tier-2 Bounded AsymKV gist bank at position `pos` (`min(B, start_far(pos))`).
+    #[must_use]
+    pub const fn gist_count(self, pos: usize) -> usize {
+        if self.gist_budget == 0 {
+            0
+        } else {
+            let evicted = self.start_far(pos);
+            if evicted < self.gist_budget {
+                evicted
+            } else {
+                self.gist_budget
+            }
+        }
+    }
+
+    /// Number of decode attention partials for the Tier-2 Bounded AsymKV gist bank at position `pos`.
+    #[must_use]
+    pub const fn gist_partials_at(self, pos: usize) -> usize {
+        let ng = self.gist_count(pos);
+        if ng == 0 { 0 } else { ng.div_ceil(GIST_PER_PARTIAL) }
+    }
+
+    /// Maximum decode attention partials for the Tier-2 Bounded AsymKV gist bank.
+    #[must_use]
+    pub const fn gist_partials_cap(self) -> usize {
+        if self.gist_budget == 0 {
+            0
+        } else {
+            self.gist_budget.div_ceil(GIST_PER_PARTIAL)
+        }
+    }
+
     /// Effective anchor far-chunk top-K cap (`min(topk, MAX_ANCHOR_TOPK - sink_g)`).
     #[must_use]
     pub const fn k_far(self) -> usize {
@@ -120,12 +287,17 @@ impl NsaKvSpec {
         self.sink_g() + self.k_far() + SPEC_SUPP_TOPK
     }
 
-    /// Effective selected exact BF16 chunk count per KV head at position `pos` (sink + far).
+    /// Effective selected exact BF16 chunk count per KV head at position `pos` (sink + active far).
     #[must_use]
     pub const fn k_eff(self, pos: usize) -> usize {
         let eg = self.end_g(pos);
+        let sg = self.sink_g();
+        if eg <= sg {
+            return eg;
+        }
+        let avail = sg + self.active_far_chunks(pos);
         let ms = self.max_sel();
-        if eg < ms { eg } else { ms }
+        if avail < ms { avail } else { ms }
     }
 
     /// Number of sparse decode attention partials at position `pos` (anchor partials + dedicated spec-supp partials).
@@ -135,10 +307,15 @@ impl NsaKvSpec {
         if eg == 0 {
             return 0;
         }
-        let anc_cap = self.sink_g() + self.k_far();
-        let k_anc = if eg < anc_cap { eg } else { anc_cap };
+        let sg = self.sink_g();
+        if eg <= sg {
+            return eg.div_ceil(SPARSE_CHUNKS_PER_PARTIAL);
+        }
+        let n_act = self.active_far_chunks(pos);
+        let kf = self.k_far();
+        let k_anc = sg + if n_act < kf { n_act } else { kf };
         let n_anc = k_anc.div_ceil(SPARSE_CHUNKS_PER_PARTIAL);
-        let rem = eg.saturating_sub(anc_cap);
+        let rem = n_act.saturating_sub(kf);
         let k_supp = if rem < SPEC_SUPP_TOPK { rem } else { SPEC_SUPP_TOPK };
         let n_supp = if k_supp > 0 {
             k_supp.div_ceil(SPARSE_CHUNKS_PER_PARTIAL)
@@ -198,9 +375,31 @@ impl NsaKvSpec {
     }
 
     /// Coarse HBM page count guaranteed never to exhaust before `num_pages` logical pages across `max_slots`.
+    ///
+    /// When Bounded AsymKV Tier-2 gist eviction is active (`gist_budget > 0`), each slot recycles a fixed ring of
+    /// `crs_ring_len()` coarse HBM pages, so total HBM coarse pages stays strictly `O(max_slots * crs_ring_len())`.
     #[must_use]
     pub const fn coarse_pages_cap(self, num_pages: usize, max_slots: usize) -> usize {
-        num_pages.div_ceil(self.chunk_size) + max_slots
+        if self.gist_budget > 0 {
+            max_slots * self.crs_ring_len()
+        } else {
+            num_pages.div_ceil(self.chunk_size) + max_slots
+        }
+    }
+
+    /// Total GPU HBM bytes required by the Bounded AsymKV Tier-2 gist bank across `max_slots` (`0` when disabled).
+    #[must_use]
+    pub const fn gist_hbm_bytes(self, max_slots: usize) -> u64 {
+        if self.gist_budget == 0 {
+            return 0;
+        }
+        let stride = self.gist_stride() as u64;
+        let slots = max_slots as u64;
+        let visits = FULL_VISITS as u64;
+        let kv_bf16 = visits * slots * 8 * stride * 128 * 2 * 2;
+        let mass_f32 = visits * slots * 8 * stride * 4 * 2;
+        let knorm_f16 = slots * 8 * stride * 128 * 2;
+        kv_bf16 + mass_f32 + knorm_f16
     }
 
     /// Power-of-two number of 4-way sets per `(slot, KV head)` in the persistent GPU HBM hot-chunk cache (`4..=2048`).
@@ -303,5 +502,60 @@ mod tests {
         assert_eq!(s.num_far_chunks(1_048_576), 65_468);
         assert_eq!(s.coarse_count(1_048_576), 65_468);
         assert_eq!(s.k_eff(1_048_576), 196);
+        assert_eq!(s.evict_g(1_048_576), s.sink_g());
+        assert_eq!(s.gist_count(1_048_576), 0);
+        assert_eq!(s.gist_hbm_bytes(16), 0);
+    }
+
+    #[test]
+    fn bounded_asymkv_gist_geometry_and_alignment() {
+        // Hybrid NSA + Bounded AsymKV: C=16, active_pages=16 (16K exact Quest window), B=512 BF16 gists.
+        let s = NsaKvSpec::try_new_with_gist(16, 64, 128, 512, true, 512, 16).expect("valid bounded gist spec");
+        assert!(s.gist_enabled());
+        assert_eq!(s.gist_stride(), 576);
+        assert_eq!(s.host_ring_len(), 22);
+        assert_eq!(s.host_pages_per_slot(), 23);
+        assert_eq!(s.crs_ring_len(), 4);
+        assert_eq!(s.coarse_pages_cap(16_384, 4), 16);
+        assert_eq!(s.gist_partials_cap(), 2);
+
+        // Below 16K + 1024 + 64 + 1024 -> zero evictions, bit-exact parity with unbounded NSA v2.
+        assert_eq!(s.evict_g(16_384), 4);
+        assert_eq!(s.start_far(16_384), 0);
+        assert_eq!(s.gist_count(16_384), 0);
+
+        // First aligned eviction step: far >= keep (1024) + cpp (64) => far = 1088 => end_g = 1092 => pos = 1024 + 1092*16 = 18_496.
+        assert_eq!(s.evict_g(18_495), 4);
+        assert_eq!(s.evict_g(18_496), 68);
+        assert_eq!(s.start_far(18_496), 64);
+        assert_eq!(s.start_far(18_496) % 64, 0);
+        assert_eq!(s.active_far_chunks(18_496), 1024);
+        assert_eq!(s.gist_count(18_496), 64);
+        assert_eq!(s.gist_partials_at(18_496), 1);
+
+        // At 1M tokens: active far stays strictly bounded in [1024..1088), gist_count saturates at 512, alignment holds.
+        let sf = s.start_far(1_048_576);
+        assert_eq!(sf % 64, 0);
+        assert!((1024..1088).contains(&s.active_far_chunks(1_048_576)));
+        assert_eq!(s.gist_count(1_048_576), 512);
+        assert_eq!(s.gist_partials_at(1_048_576), 2);
+        assert_eq!(
+            s.start_far(1_048_576) + s.active_far_chunks(1_048_576),
+            s.num_far_chunks(1_048_576)
+        );
+
+        // Pure Bounded AsymKV (active_pages = 0): every far chunk evicted immediately, active_far = 0.
+        let pure = NsaKvSpec::try_new_with_gist(16, 64, 128, 512, true, 512, 0).expect("valid pure gist spec");
+        assert_eq!(pure.active_far_chunks(65_536), 0);
+        assert_eq!(pure.evict_g(65_536), pure.end_g(65_536));
+        assert_eq!(pure.gist_count(65_536), 512);
+        assert_eq!(pure.k_eff(65_536), pure.sink_g());
+        assert_eq!(pure.host_pages_per_slot(), 5);
+
+        // Invalid gist parameters rejected cleanly.
+        assert!(NsaKvSpec::try_new_with_gist(16, 64, 128, 512, true, 32, 0).is_err());
+        assert!(NsaKvSpec::try_new_with_gist(16, 64, 128, 512, true, 100, 0).is_err());
+        assert!(NsaKvSpec::try_new_with_gist(16, 64, 128, 512, true, 4096, 0).is_err());
+        assert!(NsaKvSpec::try_new_with_gist(16, 64, 128, 512, true, 0, 16).is_err());
     }
 }

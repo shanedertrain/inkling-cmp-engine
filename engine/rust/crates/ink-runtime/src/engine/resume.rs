@@ -145,6 +145,8 @@ pub(super) fn reuse_call_meta(slot: usize, pos: usize) -> CallMeta {
         pa_tph_coarse: 0,
         pa_nsa_sparse_items: Vec::new(),
         pa_nsa_sparse_items2: Vec::new(),
+        pa_nsa_gist_items: Vec::new(),
+        pa_nsa_gist_items2: Vec::new(),
     }
 }
 
