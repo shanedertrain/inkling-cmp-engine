@@ -215,6 +215,12 @@ struct Seq {
     /// Whether this sequence's post-decode KV is clean enough to adopt directly on a later turn (`0081`).
     /// Cleared when forced warn/wrap/loop injection fired or the turn ended on length truncation.
     keep_decoded: bool,
+    /// Optional PHOTON-DSA v2 exact-resolution token spans for initial cold `--nsa-paged-kv` prefill.
+    dsa_exact_spans: Option<Arc<[(u32, u32)]>>,
+    /// Optional PHOTON-DSA v2 pinned logical host pages (`>= 1`) for Bounded AsymKV eviction immunity.
+    dsa_pin_pages: Option<Arc<[u32]>>,
+    /// Optional PHOTON-DSA v2 pinned exact chunk IDs (`[sink_g .. evict_g)`) for Bounded AsymKV eviction immunity.
+    dsa_pin_chunks: Option<Arc<[i32]>>,
 }
 
 impl Seq {
@@ -227,6 +233,9 @@ impl Seq {
         self.num_computed = 0;
         self.cached = 0;
         self.reset_slot_pending = true;
+        self.dsa_exact_spans = None;
+        self.dsa_pin_pages = None;
+        self.dsa_pin_chunks = None;
         self.st = St::Waiting;
     }
 }
@@ -648,6 +657,9 @@ impl Scheduler {
             mask_max_micros: 0,
             think: r.think.filter(ThinkControl::is_active).map(ThinkState::new),
             keep_decoded: true,
+            dsa_exact_spans: None,
+            dsa_pin_pages: None,
+            dsa_pin_chunks: None,
         };
         self.seqs.insert(s.id, s);
         Ok(())
@@ -845,6 +857,8 @@ impl Scheduler {
             s.checkpoint = Some(c);
             s.num_computed = c;
             s.cached = c;
+            s.dsa_pin_pages = p.dsa_pin_pages;
+            s.dsa_pin_chunks = p.dsa_pin_chunks;
             return;
         }
         if let Some((aid, adopt_m)) = reuse.adopt {
@@ -862,6 +876,8 @@ impl Scheduler {
                     self.slot_owner[slot] = Some(id);
                     s.ring_valid = true;
                     s.checkpoint = p.checkpoint;
+                    s.dsa_pin_pages = p.dsa_pin_pages;
+                    s.dsa_pin_chunks = p.dsa_pin_chunks;
                 } else {
                     release_slot(&mut self.slot_owner, &mut p);
                     self.pool.release(&mut s.pages, usable / pg);
@@ -938,6 +954,52 @@ impl Scheduler {
             self.ctr.prefix_queries += s.tokens.len() as u64;
             self.ctr.prefix_hits += s.cached as u64;
             self.ctr.prompt_tokens += s.prompt_len as u64;
+        }
+        if let Some(dsa) = &self.cfg.nsa_dsa {
+            s.dsa_exact_spans =
+                ink_backend::photon_dsa::select_exact_spans(&s.tokens[..s.prompt_len], s.num_computed, dsa);
+        }
+        if s.num_computed == 0
+            && let Some(pin_cfg) = &self.cfg.nsa_dsa_pin
+        {
+            const W_LOC: usize = 1024;
+            const SINK_TOKENS: usize = 64;
+            let c = pin_cfg.chunk_size;
+            let sink_g = SINK_TOKENS / c;
+            // Project up to 4K decode tokens ahead so boundary needles evicted during thinking/decode are also pinned,
+            // while always keeping at least 1,536 tail tokens as the query window.
+            let proj_pos = (s.prompt_len + s.max_new.min(4096)).min(self.cfg.session_cap_tokens as usize);
+            let end_g = if proj_pos >= W_LOC { (proj_pos - W_LOC) / c } else { 0 };
+            let evict_g = if end_g <= sink_g {
+                sink_g
+            } else if pin_cfg.active_pages == 0 {
+                end_g
+            } else {
+                let cpp = 1024 / c;
+                let keep = pin_cfg.active_pages * cpp;
+                let far = end_g - sink_g;
+                if far <= keep {
+                    sink_g
+                } else {
+                    sink_g + ((far - keep) / cpp) * cpp
+                }
+            };
+            let evict_end_tok = ((evict_g * c).min(s.prompt_len.saturating_sub(1536)) / c) * c;
+            if let Some(plan) = ink_backend::photon_dsa::select_pin_plan(
+                &s.tokens[..s.prompt_len],
+                evict_end_tok,
+                SINK_TOKENS,
+                c,
+                pin_cfg.pin_pages,
+                pin_cfg.pin_chunks,
+                &pin_cfg.dsa,
+            ) {
+                s.dsa_pin_pages = Some(plan.pages);
+                s.dsa_pin_chunks = Some(plan.chunks);
+            } else {
+                s.dsa_pin_pages = None;
+                s.dsa_pin_chunks = None;
+            }
         }
         s.admitted_once = true;
         s.st = St::Running;
@@ -1020,6 +1082,13 @@ impl Scheduler {
             } else {
                 None
             },
+            dsa_exact_spans: if kind == SegKind::Prefill && s.generated == 0 {
+                s.dsa_exact_spans.clone()
+            } else {
+                None
+            },
+            dsa_pin_pages: s.dsa_pin_pages.clone(),
+            dsa_pin_chunks: s.dsa_pin_chunks.clone(),
         }
     }
 

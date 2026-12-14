@@ -966,6 +966,16 @@ impl Fwd<'_> {
                     seg_slot: self.a.slot.ptr(),
                     seg_pos: nb.seg_pos0.ptr(),
                     evict_done_g: gb.evict_done_g.ptr(),
+                    pin_cid: if spec.pin_pages > 0 {
+                        gb.pin_cid.ptr()
+                    } else {
+                        bytemuck::Zeroable::zeroed()
+                    },
+                    pin_cnt: if spec.pin_pages > 0 {
+                        gb.pin_cnt.ptr()
+                    } else {
+                        bytemuck::Zeroable::zeroed()
+                    },
                     pt_crs_stride: KPT as i32,
                     chunk_size: spec.chunk_size as i32,
                     w_loc: spec.w_loc as i32,
@@ -1005,6 +1015,10 @@ impl Fwd<'_> {
                 bytemuck::Zeroable::zeroed(),
                 bytemuck::Zeroable::zeroed(),
             ),
+        };
+        let (pin_cid_ptr, pin_cnt_ptr) = match &nb.gist {
+            Some(gb) if spec.pin_pages > 0 => (gb.pin_cid.ptr(), gb.pin_cnt.ptr()),
+            _ => (bytemuck::Zeroable::zeroed(), bytemuck::Zeroable::zeroed()),
         };
         let log2_c = spec.log2_c();
         let head_total_lines = (np.cache_lines_per_head + np.max_sel) as i32;
@@ -1050,6 +1064,8 @@ impl Fwd<'_> {
                 sel_cnt: nb.sel_cnt.ptr(),
                 cache_tags: nb.cache_tags.ptr(),
                 cache_lru: nb.cache_lru.ptr(),
+                pin_cid: pin_cid_ptr,
+                pin_cnt: pin_cnt_ptr,
                 pt_stride: KPT as i32,
                 score_stride: nb.max_chunks_per_slot as i32,
                 cache_sets_per_head: np.cache_sets_per_head as i32,
@@ -1205,6 +1221,8 @@ impl Fwd<'_> {
             nsa_pf.gist_v = gist_v_ptr;
             nsa_pf.gist_log2m = gist_log2_ptr;
             nsa_pf.seg_slot = a.slot.ptr();
+            nsa_pf.pin_cid = pin_cid_ptr;
+            nsa_pf.pin_cnt = pin_cnt_ptr;
             nsa_pf.pt_host_stride = KPT as i32;
             nsa_pf.num_host_pages = self.mem.num_pages as i32;
             nsa_pf.g_visit = g_idx as i32;
@@ -1329,6 +1347,8 @@ impl Fwd<'_> {
                             seg_slot: a.slot.ptr(),
                             seg_pos: nb.seg_end.ptr(),
                             evict_done_g: at(&gb.evict_done_g, ms)?.ptr(),
+                            pin_cid: pin_cid_ptr,
+                            pin_cnt: pin_cnt_ptr,
                             pt_crs_stride: KPT as i32,
                             chunk_size: spec.chunk_size as i32,
                             w_loc: spec.w_loc as i32,

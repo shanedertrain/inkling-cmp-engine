@@ -44,6 +44,21 @@ impl fmt::Debug for WidthHook {
     }
 }
 
+/// Configuration for PHOTON-DSA v2 exact-page eviction pinning under Bounded AsymKV (`--nsa-gist-budget > 0`).
+#[derive(Debug, Clone)]
+pub struct NsaDsaPinConfig {
+    /// NSA chunk size (`8` or `16`).
+    pub chunk_size: usize,
+    /// Active `1,024`-token exact Quest/host pages retained before eviction (`0` = immediate eviction).
+    pub active_pages: usize,
+    /// Maximum non-recycled logical host pages (`>= 1`) pinned per slot (`1..=4`).
+    pub pin_pages: usize,
+    /// Maximum pinned exact chunk IDs per slot (`<= 48`).
+    pub pin_chunks: usize,
+    /// Underlying PHOTON-DSA v2 scoring config.
+    pub dsa: ink_backend::PhotonDsaConfig,
+}
+
 /// Scheduler launch parameters (one scheduler per card).
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -128,6 +143,10 @@ pub struct Config {
     /// Cap on the step's global prefill-attention partials (the engine's workspace), as the runtime reported it.
     /// `None`: the scheduler falls back to the [`crate::pa_partials_cap_fallback`] formula.
     pub pa_partials_cap: Option<usize>,
+    /// Optional PHOTON-DSA v2 selective exact-tile prefill config for `--nsa-paged-kv` (`None` = disabled).
+    pub nsa_dsa: Option<ink_backend::PhotonDsaConfig>,
+    /// Optional PHOTON-DSA v2 exact-page eviction pinning config for Bounded AsymKV (`None` = disabled).
+    pub nsa_dsa_pin: Option<NsaDsaPinConfig>,
 }
 
 impl Default for Config {
@@ -169,6 +188,8 @@ impl Default for Config {
             mask_budget_min_masks: 32,
             mask_ms_mean: 2.0,
             pa_partials_cap: None,
+            nsa_dsa: None,
+            nsa_dsa_pin: None,
         }
     }
 }

@@ -312,6 +312,7 @@ pub struct Engine {
     pt_g_sig: Option<(Vec<(usize, bool)>, u64)>,
     pt_crs_sig: Option<(Vec<(usize, bool)>, u64)>,
     pt_r_sig: Option<Vec<(usize, bool)>>,
+    pin_sig: Option<u64>,
     /// Host copy of a call's allow-masks for `mask_rows`.
     mask_words: Vec<u32>,
     /// The served fail-fast test's device fault (`fault.rs`).
@@ -474,7 +475,7 @@ impl Engine {
         let tph = tph_loaded.as_ref().map(|(s, _)| *s);
         let nsa = match config.nsa_kv {
             Some(cfg) => Some(
-                NsaKvSpec::try_new_with_gist(
+                NsaKvSpec::try_new_with_gist_pin(
                     cfg.chunk_size as usize,
                     cfg.topk as usize,
                     cfg.host_gib as usize,
@@ -482,6 +483,7 @@ impl Engine {
                     cfg.coarse_fallback,
                     cfg.gist_budget as usize,
                     cfg.active_pages as usize,
+                    cfg.pin_pages as usize,
                 )
                 .rt()?,
             ),
@@ -688,18 +690,21 @@ impl Engine {
             st.memset_zero(&nb.pf_sel_cnt).rt()?;
             if let Some(gb) = &nb.gist {
                 st.memset_zero(&gb.evict_done_g).rt()?;
+                st.memset_zero(&gb.pin_cid).rt()?;
+                st.memset_zero(&gb.pin_cnt).rt()?;
             }
             let hbm_crs_bytes = 4 * FULL_VISITS * np.num_crs_pages * ink_model::plan::PAGE_ELEMS;
             let hbm_cache_bytes = nb.hbm_cache.bytes();
             let hbm_gist_bytes = spec.gist_hbm_bytes(mem.max_slots);
             eprintln!(
-                "[engine] nsa_paged_kv v2 C={} K_far={} (max_sel={}) coarse_fallback={} gist_budget={} active_pages={} host_pool={:.2} GiB ({} pages, NUMA node={:?}, bound={}) hbm_coarse={:.2} GiB ({} crs_pages/visit) hbm_gist={:.1} MiB hbm_cache={:.1} MiB ({} sets x 4 ways + {} overflow/(slot,head))",
+                "[engine] nsa_paged_kv v2 C={} K_far={} (max_sel={}) coarse_fallback={} gist_budget={} active_pages={} pin_pages={} host_pool={:.2} GiB ({} pages, NUMA node={:?}, bound={}) hbm_coarse={:.2} GiB ({} crs_pages/visit) hbm_gist={:.1} MiB hbm_cache={:.1} MiB ({} sets x 4 ways + {} overflow/(slot,head))",
                 spec.chunk_size,
                 spec.k_far(),
                 np.max_sel,
                 spec.coarse_fallback,
                 spec.gist_budget,
                 spec.active_pages,
+                spec.pin_pages,
                 host.bytes() as f64 / 1_073_741_824.0,
                 mem.num_pages,
                 host.numa_node(),
@@ -830,6 +835,7 @@ impl Engine {
             pt_g_sig: None,
             pt_crs_sig: None,
             pt_r_sig: None,
+            pin_sig: None,
             mask_words: Vec::new(),
             #[cfg(feature = "fault-inject")]
             fault: fault::Fault::from_env(),
@@ -950,6 +956,26 @@ impl Engine {
                     evict_g_host[ms + c.slot] = spec.evict_g(c.pos0) as u32;
                 }
                 st.htod(&gb.evict_done_g, &evict_g_host).rt()?;
+                if spec.pin_pages > 0 {
+                    let pin_gen = self.slots.borrow().pin_gen();
+                    if self.pin_sig != Some(pin_gen) {
+                        let cap = ink_model::nsa_kv::MAX_PIN_CHUNKS;
+                        let mut pin_cid_host = vec![0i32; ms * cap];
+                        let mut pin_cnt_host = vec![0i32; ms];
+                        {
+                            let slots = self.slots.borrow();
+                            for slot in 0..ms {
+                                let chunks = slots.dsa_pin_chunks(slot);
+                                let n = chunks.len().min(cap);
+                                pin_cnt_host[slot] = n as i32;
+                                pin_cid_host[slot * cap..slot * cap + n].copy_from_slice(&chunks[..n]);
+                            }
+                        }
+                        st.htod(&gb.pin_cid, &pin_cid_host).rt()?;
+                        st.htod(&gb.pin_cnt, &pin_cnt_host).rt()?;
+                        self.pin_sig = Some(pin_gen);
+                    }
+                }
             }
             if self
                 .pt_crs_sig
@@ -1079,6 +1105,19 @@ impl Runtime for Engine {
 
     fn free_pages(&self) -> Res<usize> {
         Ok(self.slots.borrow().free_pages())
+    }
+
+    fn set_dsa_exact_spans(&mut self, slot: usize, spans: Option<std::sync::Arc<[(u32, u32)]>>) {
+        self.slots.borrow_mut().set_dsa_exact_spans(slot, spans);
+    }
+
+    fn set_dsa_pin_plan(
+        &mut self,
+        slot: usize,
+        pages: Option<std::sync::Arc<[u32]>>,
+        chunks: Option<std::sync::Arc<[i32]>>,
+    ) {
+        self.slots.borrow_mut().set_dsa_pin_plan(slot, pages, chunks);
     }
 
     fn forward(&mut self, segs: &[SegIn<'_>]) -> Res<usize> {

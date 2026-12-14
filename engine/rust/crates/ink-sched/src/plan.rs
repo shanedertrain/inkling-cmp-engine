@@ -53,6 +53,13 @@ pub struct Segment {
     /// current state, which the runtime turns into the sampling row's allow-mask. Such a segment has one row when it
     /// decodes. `None`: nothing is masked.
     pub allowed: Option<RowMasks>,
+    /// Optional PHOTON-DSA v2 sorted disjoint exact-resolution token intervals `[lo, hi)` for cold `--nsa-paged-kv`
+    /// prefill (`None` = full 3-branch NSA prefill).
+    pub dsa_exact_spans: Option<Arc<[(u32, u32)]>>,
+    /// Optional PHOTON-DSA v2 sorted logical `1,024`-token host pages (`>= 1`) pinned against Bounded AsymKV eviction.
+    pub dsa_pin_pages: Option<Arc<[u32]>>,
+    /// Optional PHOTON-DSA v2 sorted exact chunk IDs (`[sink_g .. evict_g)`) pinned against Bounded AsymKV eviction.
+    pub dsa_pin_chunks: Option<Arc<[i32]>>,
 }
 
 /// Handle on a constrained request's sampling row: a boxed clone of its [`TokenConstraint`] in the state the plan was

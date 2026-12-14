@@ -339,6 +339,16 @@ impl RuntimeAdapter {
             if g.kind == SegKind::Decode && g.width != 1 {
                 self.check_verify(g)?;
             }
+            self.rt.set_dsa_exact_spans(
+                i,
+                if g.kind == SegKind::Prefill {
+                    g.dsa_exact_spans.clone()
+                } else {
+                    None
+                },
+            );
+            self.rt
+                .set_dsa_pin_plan(i, g.dsa_pin_pages.clone(), g.dsa_pin_chunks.clone());
         }
         Ok(())
     }

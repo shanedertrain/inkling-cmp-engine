@@ -34,6 +34,10 @@ pub const GIST_BATCH_SLOTS: usize = 64;
 pub const GIST_PER_PARTIAL: usize = 256;
 /// Extra ring pages reserved in the pinned host ring beyond `active_pages` to cover alignment + prefill write-ahead.
 pub const HOST_RING_SLACK_PAGES: usize = 6;
+/// Maximum dedicated non-recycled logical `1,024`-token host pages pinned by PHOTON-DSA per slot in Bounded AsymKV.
+pub const MAX_PIN_PAGES: usize = 4;
+/// Maximum exact chunk IDs pinned by PHOTON-DSA per slot in Bounded AsymKV (`48 x 16 = 768` tok at `C=16`).
+pub const MAX_PIN_CHUNKS: usize = 48;
 
 /// Verified NSA Paged-KV configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +61,9 @@ pub struct NsaKvSpec {
     /// Active `1,024`-token exact Quest/host pages retained before eviction into Tier-2 gist (`0` = immediate eviction
     /// when `gist_budget > 0`, or unbounded when `gist_budget == 0`).
     pub active_pages: usize,
+    /// Dedicated non-recycled `1,024`-token host pages per slot for PHOTON-DSA eviction pinning (`0` = disabled,
+    /// `1..=MAX_PIN_PAGES` when `gist_budget > 0`).
+    pub pin_pages: usize,
 }
 
 impl NsaKvSpec {
@@ -89,6 +96,35 @@ impl NsaKvSpec {
         gist_budget: usize,
         active_pages: usize,
     ) -> Result<Self> {
+        Self::try_new_with_gist_pin(
+            chunk_size,
+            topk,
+            host_gib,
+            hbm_cache_mib,
+            coarse_fallback,
+            gist_budget,
+            active_pages,
+            0,
+        )
+    }
+
+    /// Validates and constructs an [`NsaKvSpec`] with optional Bounded AsymKV Tier-2 gist eviction and
+    /// PHOTON-DSA exact-page pinning (`pin_pages` in `0..=MAX_PIN_PAGES`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ModelError::Invalid`] if any parameter is out of its supported range.
+    #[expect(clippy::too_many_arguments, reason = "explicit spec constructor")]
+    pub fn try_new_with_gist_pin(
+        chunk_size: usize,
+        topk: usize,
+        host_gib: usize,
+        hbm_cache_mib: usize,
+        coarse_fallback: bool,
+        gist_budget: usize,
+        active_pages: usize,
+        pin_pages: usize,
+    ) -> Result<Self> {
         if chunk_size != 8 && chunk_size != 16 {
             return Err(invalid(
                 "nsa-paged-kv",
@@ -117,10 +153,28 @@ impl NsaKvSpec {
                     format!("gist_budget must be 0 or a multiple of 64 in 64..={MAX_GIST_BUDGET}, got {gist_budget}"),
                 ));
             }
-        } else if active_pages > 0 {
+            if pin_pages > MAX_PIN_PAGES {
+                return Err(invalid(
+                    "nsa-paged-kv",
+                    format!("pin_pages must be in 0..={MAX_PIN_PAGES}, got {pin_pages}"),
+                ));
+            }
+            if pin_pages > 0 && active_pages > 0 {
+                let cpp = 1024 / chunk_size;
+                let kf = topk.min(MAX_ANCHOR_TOPK - SINK_TOKENS / chunk_size);
+                if active_pages * cpp <= kf {
+                    return Err(invalid(
+                        "nsa-paged-kv",
+                        format!(
+                            "pin_pages ({pin_pages}) with active_pages={active_pages} needs active_pages*(1024/C) > topk ({kf}), or active_pages=0"
+                        ),
+                    ));
+                }
+            }
+        } else if active_pages > 0 || pin_pages > 0 {
             return Err(invalid(
                 "nsa-paged-kv",
-                format!("active_pages ({active_pages}) requires gist_budget > 0"),
+                format!("active_pages ({active_pages}) / pin_pages ({pin_pages}) require gist_budget > 0"),
             ));
         }
         Ok(Self {
@@ -133,6 +187,7 @@ impl NsaKvSpec {
             coarse_fallback,
             gist_budget,
             active_pages,
+            pin_pages,
         })
     }
 
@@ -164,13 +219,13 @@ impl NsaKvSpec {
         }
     }
 
-    /// Maximum physical host pages needed per slot when Tier-2 gist eviction is active (`1` sink page + `host_ring_len`).
+    /// Maximum physical host pages needed per slot when Tier-2 gist eviction is active (`1` sink page + `pin_pages` + `host_ring_len`).
     #[must_use]
     pub const fn host_pages_per_slot(self) -> usize {
         if self.gist_budget == 0 {
             0
         } else {
-            1 + self.host_ring_len()
+            1 + self.pin_pages + self.host_ring_len()
         }
     }
 
@@ -313,7 +368,13 @@ impl NsaKvSpec {
         }
         let n_act = self.active_far_chunks(pos);
         let kf = self.k_far();
-        let k_anc = sg + if n_act < kf { n_act } else { kf };
+        let n_pin_cap = if self.pin_pages > 0 && self.evict_g(pos) > sg {
+            MAX_PIN_CHUNKS
+        } else {
+            0
+        };
+        let n_eff = n_act + n_pin_cap;
+        let k_anc = sg + if n_eff < kf { n_eff } else { kf };
         let n_anc = k_anc.div_ceil(SPARSE_CHUNKS_PER_PARTIAL);
         let rem = n_act.saturating_sub(kf);
         let k_supp = if rem < SPEC_SUPP_TOPK { rem } else { SPEC_SUPP_TOPK };

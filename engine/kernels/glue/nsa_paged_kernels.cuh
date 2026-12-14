@@ -48,6 +48,7 @@ constexpr int kMaxGistBudget = 2048;
 constexpr int kGistBatchSlots = 64;
 constexpr int kMaxGistWork = kMaxGistBudget + kGistBatchSlots;
 constexpr int kGistPerPartial = 256;
+constexpr int kMaxPinChunks = 48;
 constexpr float kAsymKvMassAlpha = 0.35f;
 constexpr uint32_t kNeedCopyBit = 0x80000000u;
 constexpr uint64_t kInvalidTag = 0xffffffffffffffffULL;
@@ -64,6 +65,8 @@ struct GistEvictParams {
   const int* seg_slot;
   const int* seg_pos;
   const uint32_t* evict_done_g;
+  const int* pin_cid;         // [max_slots * kMaxPinChunks] sorted pinned chunk IDs (nullptr when disabled)
+  const int* pin_cnt;         // [max_slots] pinned chunk count <= kMaxPinChunks (nullptr when disabled)
   int pt_crs_stride;
   int chunk_size;
   int w_loc;
@@ -118,6 +121,8 @@ struct QuestParams {
   int* sel_cnt;             // [max_slots * 8] selected count K_tot <= 128
   uint64_t* cache_tags;     // [max_slots * 8 * cache_lines_per_head]
   uint32_t* cache_lru;      // [max_slots * 8 * cache_sets_per_head]
+  const int* pin_cid;       // [max_slots * kMaxPinChunks] sorted pinned chunk IDs (nullptr when disabled)
+  const int* pin_cnt;       // [max_slots] pinned chunk count <= kMaxPinChunks (nullptr when disabled)
   int pt_stride;
   int score_stride;
   int cache_sets_per_head;
@@ -181,6 +186,8 @@ struct PrefillParams {
   const __nv_bfloat16* gist_v;
   const float* gist_log2m;
   const int* seg_slot;
+  const int* pin_cid;         // [max_slots * kMaxPinChunks] sorted pinned chunk IDs (nullptr when disabled)
+  const int* pin_cnt;         // [max_slots] pinned chunk count <= kMaxPinChunks (nullptr when disabled)
   int pt_host_stride;
   int num_host_pages;
   int g_visit;
@@ -404,18 +411,28 @@ __global__ void __launch_bounds__(256, 2) evict_to_gist_kernel(GistEvictParams p
   __shared__ float s_rval[8];
   __shared__ int s_ridx[8];
 
-  int cur_n = calc_gist_count(old_evict, sink_g, B);
+  const int n_pin_raw = (p.pin_cnt != nullptr && p.pin_cid != nullptr) ? min(p.pin_cnt[slot], kMaxPinChunks) : 0;
+  const int* slot_pins = (n_pin_raw > 0) ? (p.pin_cid + (size_t)slot * kMaxPinChunks) : nullptr;
+  int n_prev_pin = 0;
+  for (int i = 0; i < n_pin_raw; ++i) {
+    const int pc = slot_pins[i];
+    if (pc >= sink_g && pc < old_evict) ++n_prev_pin;
+  }
+  const int prev_ingested = max(0, (old_evict - sink_g) - n_prev_pin);
+  int cur_n = min(B, prev_ingested);
   int g_cursor = old_evict;
 
   while (g_cursor < new_evict) {
-    // Stage up to `kGistBatchSlots` (or remaining free capacity below B) incoming chunks into [cur_n .. cur_n + batch).
-    const int cap_add = (cur_n < B) ? min(B - cur_n, new_evict - g_cursor) : min(kGistBatchSlots, new_evict - g_cursor);
-    const int add_n = (cap_add > 0) ? cap_add : 1;
-    for (int bi = 0; bi < add_n; ++bi) {
-      const int idx = (g_cursor + bi) - sink_g;
+    // Stage up to `kGistBatchSlots` (or remaining free capacity below B) incoming non-pinned chunks into [cur_n ..).
+    const int max_add = (cur_n < B) ? (B - cur_n) : kGistBatchSlots;
+    int add_n = 0;
+    while (g_cursor < new_evict && add_n < max_add) {
+      const int g_id = g_cursor++;
+      if (n_pin_raw > 0 && cid_in_sorted(slot_pins, n_pin_raw, g_id)) continue;
+      const int idx = g_id - sink_g;
       const int page = ptc[idx >> kPageShift];
       const size_t src_off = (size_t)page * kFp8PageBytes + (size_t)h * kFp8HeadBytes + (size_t)(idx & kPageMask) * kDim;
-      const int dst_slot = cur_n + bi;
+      const int dst_slot = cur_n + add_n;
       if (tid < kDim) {
         gk[(size_t)dst_slot * kDim + tid] = __float2bfloat16_rn(e4m3_to_f32(p.crs_k[src_off + tid]));
       } else {
@@ -423,9 +440,10 @@ __global__ void __launch_bounds__(256, 2) evict_to_gist_kernel(GistEvictParams p
         gv[(size_t)dst_slot * kDim + d] = __float2bfloat16_rn(e4m3_to_f32(p.crs_v[src_off + d]));
       }
       if (tid == 0) gm[dst_slot] = c_mass;
+      ++add_n;
     }
+    if (add_n == 0) break;
     cur_n += add_n;
-    g_cursor += add_n;
     __syncthreads();
 
     // If within budget, continue ingesting remaining chunks (log2_m updated once at the end).
@@ -605,9 +623,22 @@ __global__ void __launch_bounds__(256, 2) evict_to_gist_kernel(GistEvictParams p
     }
   }
 
-  // Write exact `log2(m_i)` bias for all live gist centroids `[0 .. cur_n)`.
+  // Write exact `log2(m_i)` bias for live gist centroids `[0 .. cur_n)` and safe masked zeros
+  // for any skipped-pin trailing slots `[cur_n .. calc_gist_count(new_evict, sink_g, B))`.
+  const int nom_n = calc_gist_count(new_evict, sink_g, B);
   for (int i = tid; i < cur_n; i += 256) {
     glog2[i] = log2f(fmaxf(gm[i], 1.f));
+  }
+  for (int i = cur_n; i < nom_n; ++i) {
+    if (tid < kDim) {
+      gk[(size_t)i * kDim + tid] = __float2bfloat16_rn(0.f);
+    } else {
+      gv[(size_t)i * kDim + (tid - kDim)] = __float2bfloat16_rn(0.f);
+    }
+    if (tid == 0) {
+      gm[i] = 0.f;
+      glog2[i] = -INFINITY;
+    }
   }
 }
 
@@ -1123,7 +1154,23 @@ __global__ void __launch_bounds__(256, 2) quest_select_decode_kernel(QuestParams
   const int evict_g = calc_evict_g(pos0, p.w_loc, p.chunk_size, p.sink_tokens, p.active_pages, p.gist_budget);
   const int n_far = max(0, end_g - evict_g);
   const int k_far = min(p.topk, kMaxAnchorTopK - sink_g);
-  const int k_anc = (end_g <= sink_g) ? end_g : ((n_far <= k_far) ? (sink_g + n_far) : (sink_g + k_far));
+  const int slot = p.da_slot[s];
+  const int n_pin_raw = (p.pin_cnt != nullptr && p.pin_cid != nullptr) ? min(p.pin_cnt[slot], kMaxPinChunks) : 0;
+  const int* slot_pins = (n_pin_raw > 0) ? (p.pin_cid + (size_t)slot * kMaxPinChunks) : nullptr;
+  int pin_lo = 0;
+  int n_pin_ev = 0;
+  if (n_pin_raw > 0 && evict_g > sink_g) {
+    while (pin_lo < n_pin_raw && slot_pins[pin_lo] < sink_g) ++pin_lo;
+    for (int i = pin_lo; i < n_pin_raw; ++i) {
+      if (slot_pins[i] < evict_g) ++n_pin_ev;
+      else break;
+    }
+    if (n_pin_ev > k_far) n_pin_ev = k_far;
+  }
+  const int k_far_act = k_far - n_pin_ev;
+  const int k_anc = (end_g <= sink_g)
+                        ? end_g
+                        : ((n_far <= k_far_act) ? (sink_g + n_pin_ev + n_far) : (sink_g + k_far));
   const int k_supp = (R > 1 && n_far > k_far) ? min(kSpecSuppTopK, n_far - k_far) : 0;
   const int K_tot = k_anc + k_supp;
 
@@ -1136,118 +1183,128 @@ __global__ void __launch_bounds__(256, 2) quest_select_decode_kernel(QuestParams
   __shared__ uint32_t s_tcnt[256];
   __shared__ uint8_t s_used[kMaxCacheSets];
 
-  if (n_far <= k_far) {
-    // Fast path: exact BF16 sink [0..min(end_g, sink_g)) + all active far [evict_g..end_g), already sorted ascending.
+  if (n_far <= k_far_act) {
+    // Fast path: exact BF16 sink + evicted pinned chunks + all active far [evict_g..end_g), already sorted ascending.
     for (int i = tid; i < K_tot; i += 256) {
-      s_sel[i] = (i < sink_g) ? i : (evict_g + (i - sink_g));
+      if (i < sink_g) s_sel[i] = i;
+      else if (i < sink_g + n_pin_ev) s_sel[i] = slot_pins[pin_lo + (i - sink_g)];
+      else s_sel[i] = evict_g + (i - sink_g - n_pin_ev);
     }
     __syncthreads();
   } else {
     uint32_t* sc32 = reinterpret_cast<uint32_t*>(p.score_buf) + sg_idx * p.score_stride;
-
-    // --- Step A: Anchor row 0's exact Top-k_far (low 16 bits of sc32[idx]).
-    s_hist[tid] = 0;
-    __syncthreads();
-    for (int idx = tid; idx < n_far; idx += 256) {
-      atomicAdd(&s_hist[(sc32[idx] & 0xffffu) >> 8], 1u);
-    }
-    __syncthreads();
-    if (tid == 0) {
-      int acc = 0, hi_cut = 0;
-      for (int b = 255; b >= 0; --b) {
-        const int c = static_cast<int>(s_hist[b]);
-        if (acc + c >= k_far) {
-          hi_cut = b;
-          s_cut[0] = hi_cut;
-          s_cut[2] = acc;
-          break;
-        }
-        acc += c;
-      }
-    }
-    __syncthreads();
-    const int hi_cut = s_cut[0];
-
-    s_hist[tid] = 0;
-    __syncthreads();
-    for (int idx = tid; idx < n_far; idx += 256) {
-      const uint16_t key = static_cast<uint16_t>(sc32[idx] & 0xffffu);
-      if ((key >> 8) == hi_cut) atomicAdd(&s_hist[key & 0xffu], 1u);
-    }
-    __syncthreads();
-    if (tid == 0) {
-      int acc = s_cut[2], lo_cut = 0;
-      for (int b = 255; b >= 0; --b) {
-        const int c = static_cast<int>(s_hist[b]);
-        if (acc + c >= k_far) {
-          lo_cut = b;
-          s_cut[1] = lo_cut;
-          s_cut[2] = acc;
-          s_cut[3] = k_far - acc;
-          break;
-        }
-        acc += c;
-      }
-    }
-    __syncthreads();
-    const uint16_t full_cut = static_cast<uint16_t>((hi_cut << 8) | s_cut[1]);
-    const int strict_total = s_cut[2];
-    const int tie_budget = s_cut[3];
-
     const int c_lo = (int)((long long)tid * n_far / 256);
     const int c_hi = (int)((long long)(tid + 1) * n_far / 256);
-    uint32_t my_strict = 0, my_tie = 0;
-    for (int idx = c_lo; idx < c_hi; ++idx) {
-      const uint16_t key = static_cast<uint16_t>(sc32[idx] & 0xffffu);
-      if (key > full_cut) ++my_strict;
-      else if (key == full_cut) ++my_tie;
-    }
-    s_hist[tid] = my_strict;
-    s_tcnt[tid] = my_tie;
-    __syncthreads();
-    if (tid == 0) {
-      uint32_t ps = 0, pt = 0;
-      for (int i = 0; i < 256; ++i) {
-        const uint32_t cs = s_hist[i], ct = s_tcnt[i];
-        s_hist[i] = ps;
-        s_tcnt[i] = pt;
-        ps += cs;
-        pt += ct;
-      }
-    }
-    __syncthreads();
 
-    if (tid < sink_g) s_sel[tid] = tid;
-    uint32_t out_s = s_hist[tid];
-    uint32_t out_t = s_tcnt[tid];
-    for (int idx = c_lo; idx < c_hi; ++idx) {
-      const uint16_t key = static_cast<uint16_t>(sc32[idx] & 0xffffu);
-      if (key > full_cut) {
-        s_sel[sink_g + out_s++] = evict_g + idx;
-        if (k_supp > 0) sc32[idx] = 0u;  // mark anchor-selected so Step B skips it (valid spec keys >= 0x040f)
-      } else if (key == full_cut && out_t < static_cast<uint32_t>(tie_budget)) {
-        s_sel[sink_g + strict_total + out_t++] = evict_g + idx;
-        if (k_supp > 0) sc32[idx] = 0u;
+    // --- Step A: Anchor row 0's exact sink + evicted pinned chunks + Top-k_far_act active far (low 16 bits of sc32).
+    if (k_far_act == 0) {
+      if (tid < sink_g) s_sel[tid] = tid;
+      else if (tid < sink_g + n_pin_ev) s_sel[tid] = slot_pins[pin_lo + (tid - sink_g)];
+      __syncthreads();
+    } else {
+      s_hist[tid] = 0;
+      __syncthreads();
+      for (int idx = tid; idx < n_far; idx += 256) {
+        atomicAdd(&s_hist[(sc32[idx] & 0xffffu) >> 8], 1u);
       }
-    }
-    if (tid >= k_anc && tid < kMaxAnchorTopK) s_sel[tid] = 0x7fffffff;
-    __syncthreads();
+      __syncthreads();
+      if (tid == 0) {
+        int acc = 0, hi_cut = 0;
+        for (int b = 255; b >= 0; --b) {
+          const int c = static_cast<int>(s_hist[b]);
+          if (acc + c >= k_far_act) {
+            hi_cut = b;
+            s_cut[0] = hi_cut;
+            s_cut[2] = acc;
+            break;
+          }
+          acc += c;
+        }
+      }
+      __syncthreads();
+      const int hi_cut = s_cut[0];
 
-    // Sort anchor partition s_sel[0..128) ascending — 100% bit-identical to R == 1.
-    for (int size = 2; size <= kMaxAnchorTopK; size <<= 1) {
-      for (int stride = size >> 1; stride > 0; stride >>= 1) {
-        if (tid < kMaxAnchorTopK) {
-          const int ixj = tid ^ stride;
-          if (ixj > tid) {
-            const bool asc = (tid & size) == 0;
-            const int a = s_sel[tid], b = s_sel[ixj];
-            if ((asc && a > b) || (!asc && a < b)) {
-              s_sel[tid] = b;
-              s_sel[ixj] = a;
+      s_hist[tid] = 0;
+      __syncthreads();
+      for (int idx = tid; idx < n_far; idx += 256) {
+        const uint16_t key = static_cast<uint16_t>(sc32[idx] & 0xffffu);
+        if ((key >> 8) == hi_cut) atomicAdd(&s_hist[key & 0xffu], 1u);
+      }
+      __syncthreads();
+      if (tid == 0) {
+        int acc = s_cut[2], lo_cut = 0;
+        for (int b = 255; b >= 0; --b) {
+          const int c = static_cast<int>(s_hist[b]);
+          if (acc + c >= k_far_act) {
+            lo_cut = b;
+            s_cut[1] = lo_cut;
+            s_cut[2] = acc;
+            s_cut[3] = k_far_act - acc;
+            break;
+          }
+          acc += c;
+        }
+      }
+      __syncthreads();
+      const uint16_t full_cut = static_cast<uint16_t>((hi_cut << 8) | s_cut[1]);
+      const int strict_total = s_cut[2];
+      const int tie_budget = s_cut[3];
+
+      uint32_t my_strict = 0, my_tie = 0;
+      for (int idx = c_lo; idx < c_hi; ++idx) {
+        const uint16_t key = static_cast<uint16_t>(sc32[idx] & 0xffffu);
+        if (key > full_cut) ++my_strict;
+        else if (key == full_cut) ++my_tie;
+      }
+      s_hist[tid] = my_strict;
+      s_tcnt[tid] = my_tie;
+      __syncthreads();
+      if (tid == 0) {
+        uint32_t ps = 0, pt = 0;
+        for (int i = 0; i < 256; ++i) {
+          const uint32_t cs = s_hist[i], ct = s_tcnt[i];
+          s_hist[i] = ps;
+          s_tcnt[i] = pt;
+          ps += cs;
+          pt += ct;
+        }
+      }
+      __syncthreads();
+
+      if (tid < sink_g) s_sel[tid] = tid;
+      else if (tid < sink_g + n_pin_ev) s_sel[tid] = slot_pins[pin_lo + (tid - sink_g)];
+      uint32_t out_s = s_hist[tid];
+      uint32_t out_t = s_tcnt[tid];
+      const int far_base = sink_g + n_pin_ev;
+      for (int idx = c_lo; idx < c_hi; ++idx) {
+        const uint16_t key = static_cast<uint16_t>(sc32[idx] & 0xffffu);
+        if (key > full_cut) {
+          s_sel[far_base + out_s++] = evict_g + idx;
+          if (k_supp > 0) sc32[idx] = 0u;  // mark anchor-selected so Step B skips it (valid spec keys >= 0x040f)
+        } else if (key == full_cut && out_t < static_cast<uint32_t>(tie_budget)) {
+          s_sel[far_base + strict_total + out_t++] = evict_g + idx;
+          if (k_supp > 0) sc32[idx] = 0u;
+        }
+      }
+      if (tid >= k_anc && tid < kMaxAnchorTopK) s_sel[tid] = 0x7fffffff;
+      __syncthreads();
+
+      // Sort anchor partition s_sel[0..128) ascending — 100% bit-identical to R == 1.
+      for (int size = 2; size <= kMaxAnchorTopK; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+          if (tid < kMaxAnchorTopK) {
+            const int ixj = tid ^ stride;
+            if (ixj > tid) {
+              const bool asc = (tid & size) == 0;
+              const int a = s_sel[tid], b = s_sel[ixj];
+              if ((asc && a > b) || (!asc && a < b)) {
+                s_sel[tid] = b;
+                s_sel[ixj] = a;
+              }
             }
           }
+          __syncthreads();
         }
-        __syncthreads();
       }
     }
 
@@ -1366,7 +1423,6 @@ __global__ void __launch_bounds__(256, 2) quest_select_decode_kernel(QuestParams
   __syncthreads();
 
   if (tid == 0) {
-    const int slot = p.da_slot[s];
     const size_t sh_idx = (size_t)slot * kHkv + g;
     const int* pth = p.pt_host + (size_t)s * p.pt_stride;
     uint64_t* tags = p.cache_tags + sh_idx * p.cache_lines_per_head;
@@ -3291,10 +3347,48 @@ __global__ void __launch_bounds__(128, 2) prefill_quest_topk_kernel(const Prefil
   const int k_far = min(np.pf_topk, kPrefillTopK - sink_g);
   int* out_cid = np.pf_sel_cid + tg_idx * kPrefillTopK;
 
-  if (n_far <= k_far) {
-    // Fast path: exact BF16 sink [0..min(end_g, sink_g)) + all active far [evict_g..end_g), already sorted ascending.
-    const int k_tot = (end_g <= sink_g) ? end_g : (sink_g + n_far);
-    if (tid < k_tot) out_cid[tid] = (tid < sink_g) ? tid : (evict_g + (tid - sink_g));
+  if (it.z != 0) {
+    // PHOTON-DSA fast coarse+sink prefill tile: keep exact BF16 sink [0..min(end_g, sink_g)) only,
+    // skipping O(n_far) Quest scan and host-RAM sparse far gathers while coarse_masked covers all far chunks.
+    const int k_tot = min(end_g, sink_g);
+    if (tid < k_tot) out_cid[tid] = tid;
+    if (tid == 0) np.pf_sel_cnt[tg_idx] = k_tot;
+    return;
+  }
+
+  int n_pin_ev = 0;
+  {
+    const int slot = np.seg_slot[it.x];
+    const int n_pin_raw = (np.pin_cnt != nullptr && np.pin_cid != nullptr) ? min(np.pin_cnt[slot], kMaxPinChunks) : 0;
+    if (n_pin_raw > 0 && evict_g > sink_g) {
+      const int* slot_pins = np.pin_cid + (size_t)slot * kMaxPinChunks;
+      for (int i = 0; i < n_pin_raw; ++i) {
+        const int pc = slot_pins[i];
+        if (pc >= sink_g && pc < evict_g) ++n_pin_ev;
+      }
+      if (n_pin_ev > k_far) n_pin_ev = k_far;
+    }
+  }
+  const int k_far_act = k_far - n_pin_ev;
+
+  if (n_far <= k_far_act || k_far_act == 0) {
+    // Fast path: exact BF16 sink + evicted pinned chunks + all active far [evict_g..end_g), already sorted ascending.
+    const int take_far = (n_far <= k_far_act) ? n_far : 0;
+    const int k_tot = (end_g <= sink_g) ? end_g : (sink_g + n_pin_ev + take_far);
+    if (tid < k_tot) {
+      if (tid < sink_g) {
+        out_cid[tid] = tid;
+      } else if (tid < sink_g + n_pin_ev) {
+        const int slot = np.seg_slot[it.x];
+        const int n_pin_raw = min(np.pin_cnt[slot], kMaxPinChunks);
+        const int* slot_pins = np.pin_cid + (size_t)slot * kMaxPinChunks;
+        int pin_lo = 0;
+        while (pin_lo < n_pin_raw && slot_pins[pin_lo] < sink_g) ++pin_lo;
+        out_cid[tid] = slot_pins[pin_lo + (tid - sink_g)];
+      } else {
+        out_cid[tid] = evict_g + (tid - sink_g - n_pin_ev);
+      }
+    }
     if (tid == 0) np.pf_sel_cnt[tg_idx] = k_tot;
     return;
   }
@@ -3497,12 +3591,12 @@ __global__ void __launch_bounds__(128, 2) prefill_quest_topk_kernel(const Prefil
         __syncthreads();
       }
     }
-    if (tid >= k_far) s_cand[tid] = 0ULL;
+    if (tid >= k_far_act) s_cand[tid] = 0ULL;
     __syncthreads();
   }
 
-  // Extract selected far cids into s_sel_i[0..128) and bitonic-sort ascending.
-  const int my_cid = (tid < k_far) ? static_cast<int>(~static_cast<uint32_t>(s_cand[tid] & 0xffffffffu)) : 0x7fffffff;
+  // Extract selected active far cids into s_sel_i[0..128) and bitonic-sort ascending.
+  const int my_cid = (tid < k_far_act) ? static_cast<int>(~static_cast<uint32_t>(s_cand[tid] & 0xffffffffu)) : 0x7fffffff;
   __syncthreads();
   int* s_sel_i = reinterpret_cast<int*>(s_cand);
   s_sel_i[tid] = my_cid;
@@ -3522,9 +3616,19 @@ __global__ void __launch_bounds__(128, 2) prefill_quest_topk_kernel(const Prefil
     }
   }
 
-  const int k_tot = sink_g + k_far;
-  if (tid < sink_g) out_cid[tid] = tid;
-  else if (tid < k_tot) out_cid[tid] = s_sel_i[tid - sink_g];
+  const int k_tot = sink_g + n_pin_ev + k_far_act;
+  if (tid < sink_g) {
+    out_cid[tid] = tid;
+  } else if (tid < sink_g + n_pin_ev) {
+    const int slot = np.seg_slot[it.x];
+    const int n_pin_raw = min(np.pin_cnt[slot], kMaxPinChunks);
+    const int* slot_pins = np.pin_cid + (size_t)slot * kMaxPinChunks;
+    int pin_lo = 0;
+    while (pin_lo < n_pin_raw && slot_pins[pin_lo] < sink_g) ++pin_lo;
+    out_cid[tid] = slot_pins[pin_lo + (tid - sink_g)];
+  } else if (tid < k_tot) {
+    out_cid[tid] = s_sel_i[tid - sink_g - n_pin_ev];
+  }
   if (tid == 0) np.pf_sel_cnt[tg_idx] = k_tot;
 }
 
