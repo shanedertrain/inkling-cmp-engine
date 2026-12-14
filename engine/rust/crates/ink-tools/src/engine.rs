@@ -75,6 +75,9 @@ pub struct EngineArgs {
     /// NSA Paged-KV: active `1,024`-token exact Quest/host pages retained before eviction into Tier-2 gist (`0` = immediate eviction when `--nsa-gist-budget > 0`).
     #[arg(long, default_value_t = 0)]
     pub nsa_active_pages: u32,
+    /// NSA Paged-KV: non-recycled logical `1,024`-token host pages pinned per slot under Bounded AsymKV (`0..=4`).
+    #[arg(long, default_value_t = 0)]
+    pub nsa_dsa_pin_pages: u32,
 }
 
 impl EngineArgs {
@@ -163,6 +166,7 @@ impl EngineArgs {
                 coarse_fallback: !self.nsa_no_coarse_fallback,
                 gist_budget: self.nsa_gist_budget,
                 active_pages: self.nsa_active_pages,
+                pin_pages: self.nsa_dsa_pin_pages,
             })
         } else {
             None

@@ -67,6 +67,12 @@ pub struct Slots {
     logical_pages: Vec<usize>,
     /// Optional PHOTON-DSA v2 sorted disjoint exact-resolution token intervals per slot (`None` = full 3-branch).
     dsa_exact_spans: Vec<Option<DsaSpans>>,
+    /// Optional PHOTON-DSA v2 sorted logical host pages (`>= 1`) pinned against Bounded AsymKV eviction per slot.
+    dsa_pin_pages: Vec<Option<Arc<[u32]>>>,
+    /// Optional PHOTON-DSA v2 sorted exact chunk IDs pinned against Bounded AsymKV eviction per slot.
+    dsa_pin_chunks: Vec<Option<Arc<[i32]>>>,
+    /// Monotonic generation incremented whenever any slot's pinned chunk list changes.
+    pin_gen: u64,
 }
 
 impl Slots {
@@ -87,6 +93,9 @@ impl Slots {
             logical_num_pages: num_pages,
             logical_pages: vec![0; max_slots],
             dsa_exact_spans: vec![None; max_slots],
+            dsa_pin_pages: vec![None; max_slots],
+            dsa_pin_chunks: vec![None; max_slots],
+            pin_gen: 0,
         }
     }
 
@@ -107,6 +116,9 @@ impl Slots {
             logical_num_pages: num_pages,
             logical_pages: vec![0; max_slots],
             dsa_exact_spans: vec![None; max_slots],
+            dsa_pin_pages: vec![None; max_slots],
+            dsa_pin_chunks: vec![None; max_slots],
+            pin_gen: 0,
         }
     }
 
@@ -140,6 +152,9 @@ impl Slots {
             logical_num_pages,
             logical_pages: vec![0; max_slots],
             dsa_exact_spans: vec![None; max_slots],
+            dsa_pin_pages: vec![None; max_slots],
+            dsa_pin_chunks: vec![None; max_slots],
+            pin_gen: 0,
         }
     }
 
@@ -154,6 +169,45 @@ impl Slots {
     #[must_use]
     pub fn dsa_exact_spans(&self, slot: usize) -> Option<&[(u32, u32)]> {
         self.dsa_exact_spans.get(slot).and_then(|s| s.as_deref())
+    }
+
+    /// Sets PHOTON-DSA v2 pinned logical host pages (`>= 1`) and exact chunk IDs for `slot`.
+    pub fn set_dsa_pin_plan(&mut self, slot: usize, pages: Option<Arc<[u32]>>, chunks: Option<Arc<[i32]>>) {
+        if slot >= self.dsa_pin_pages.len() {
+            return;
+        }
+        if self.dsa_pin_pages[slot] != pages {
+            self.dsa_pin_pages[slot] = pages;
+            self.page_gen += 1;
+        }
+        if self.dsa_pin_chunks[slot] != chunks {
+            self.dsa_pin_chunks[slot] = chunks;
+            self.pin_gen += 1;
+        }
+    }
+
+    /// Active PHOTON-DSA v2 pinned logical host pages for `slot`.
+    #[must_use]
+    pub fn dsa_pin_pages(&self, slot: usize) -> &[u32] {
+        self.dsa_pin_pages
+            .get(slot)
+            .and_then(|p| p.as_deref())
+            .unwrap_or(&[])
+    }
+
+    /// Active PHOTON-DSA v2 pinned exact chunk IDs for `slot`.
+    #[must_use]
+    pub fn dsa_pin_chunks(&self, slot: usize) -> &[i32] {
+        self.dsa_pin_chunks
+            .get(slot)
+            .and_then(|c| c.as_deref())
+            .unwrap_or(&[])
+    }
+
+    /// Monotonic generation of the pinned chunk lists across all slots.
+    #[must_use]
+    pub fn pin_gen(&self) -> u64 {
+        self.pin_gen
     }
 
     /// Target-PHOTON spec if active.
@@ -261,6 +315,12 @@ impl Slots {
         self.length[slot] = 0;
         self.logical_pages[slot] = 0;
         self.dsa_exact_spans[slot] = None;
+        if self.dsa_pin_pages[slot].take().is_some() {
+            self.page_gen += 1;
+        }
+        if self.dsa_pin_chunks[slot].take().is_some() {
+            self.pin_gen += 1;
+        }
     }
 
     /// Shortens `slot` to `len` committed tokens (at most its length): the pages past `ceil(len / PAGE)` go back to the
@@ -288,7 +348,16 @@ impl Slots {
                 return Ok(());
             }
         }
-        let keep = len.div_ceil(PAGE).min(self.pages[slot].len());
+        let keep_logical = len.div_ceil(PAGE);
+        let keep = if let Some(spec) = self.nsa
+            && spec.gist_enabled()
+            && spec.pin_pages > 0
+            && keep_logical > 1
+        {
+            (keep_logical + spec.pin_pages).min(self.pages[slot].len())
+        } else {
+            keep_logical.min(self.pages[slot].len())
+        };
         let extra = self.pages[slot].split_off(keep);
         if !extra.is_empty() {
             self.page_gen += 1;
@@ -681,7 +750,12 @@ pub fn build_call(slots: &mut Slots, segs: &[SegReq], lim: &Limits) -> Result<Ca
         let need = if let Some(spec) = nsa
             && spec.gist_enabled()
         {
-            logical_need.min(spec.host_pages_per_slot())
+            let extra = if spec.pin_pages > 0 && logical_need > 1 {
+                spec.pin_pages
+            } else {
+                0
+            };
+            (logical_need + extra).min(spec.host_pages_per_slot())
         } else {
             logical_need
         };
@@ -871,15 +945,21 @@ pub fn build_call(slots: &mut Slots, segs: &[SegReq], lim: &Limits) -> Result<Ca
         m.len.push(s.m as i32);
         m.tph_seg_pos0.push(len0 as i32);
         m.tph_seg_end.push((if c.dec() { len0 } else { len0 + s.m }) as i32);
+        let logical_need = (len0 + s.m).div_ceil(PAGE);
         let need_host = if let Some(spec) = nsa
             && spec.gist_enabled()
         {
-            (len0 + s.m).div_ceil(PAGE).min(spec.host_pages_per_slot())
+            let extra = if spec.pin_pages > 0 && logical_need > 1 {
+                spec.pin_pages
+            } else {
+                0
+            };
+            (logical_need + extra).min(spec.host_pages_per_slot())
         } else {
-            (len0 + s.m).div_ceil(PAGE)
+            logical_need
         };
         slots.reserve(s.slot, need_host)?;
-        slots.logical_pages[s.slot] = slots.logical_pages[s.slot].max((len0 + s.m).div_ceil(PAGE));
+        slots.logical_pages[s.slot] = slots.logical_pages[s.slot].max(logical_need);
         if let Some(spec) = tph {
             slots.reserve_crs(s.slot, spec.coarse_count(len0 + s.m).div_ceil(PAGE))?;
         } else if let Some(spec) = nsa {
@@ -919,17 +999,24 @@ pub fn build_call(slots: &mut Slots, segs: &[SegReq], lim: &Limits) -> Result<Ca
     for (s, c) in m.call.iter().enumerate() {
         let pages = slots.pages(c.slot);
         let crs_pages = slots.crs_pages(c.slot);
+        let pin_pages = slots.dsa_pin_pages(c.slot);
         let mut fill = |r: usize| {
             if let Some(spec) = nsa
                 && spec.gist_enabled()
             {
                 let hring = spec.host_ring_len();
+                let npin = spec.pin_pages;
+                let active_pins = &pin_pages[..pin_pages.len().min(npin)];
                 if let Some(&p0) = pages.first() {
                     m.pt_g[r * KPT] = p0;
                 }
                 if pages.len() > 1 {
                     for j in 1..KPT {
-                        let idx = 1 + ((j - 1) % hring);
+                        let idx = if let Some(k) = active_pins.iter().position(|&p| p as usize == j) {
+                            1 + k
+                        } else {
+                            1 + npin + ((j - 1) % hring)
+                        };
                         if idx < pages.len() {
                             m.pt_g[r * KPT + j] = pages[idx];
                         }
@@ -2165,5 +2252,64 @@ mod tests {
         // Clearing or resetting restores all tiles to sink_only=0.
         s.reset(0);
         assert!(s.dsa_exact_spans(0).is_none());
+    }
+
+    #[test]
+    fn nsa_dsa_pin_pages_never_collide_with_host_ring_up_to_1m() {
+        let spec = NsaKvSpec::try_new_with_gist_pin(16, 64, 64, 512, true, 512, 16, 4).expect("valid pinned spec");
+        assert_eq!(spec.host_pages_per_slot(), 1 + 4 + (16 + 6)); // 27 physical pages/slot
+        let phys_pages = 2 * spec.host_pages_per_slot();
+        let logical_pages = 1024;
+        let mut s = Slots::new_with_nsa_logical(2, phys_pages, logical_pages, spec, 2 * spec.crs_ring_len());
+        let lim4 = Limits {
+            max_chunk: 4096,
+            t_max: 4224,
+            swa_scratch_pages: 8,
+            pa_items_cap: 16_384,
+            pa_partials_cap: 16_384,
+            pa_tiles_cap: 512,
+            ..lim()
+        };
+        let pinned_logical = [3u32, 19, 64, 511];
+        s.set_dsa_pin_plan(0, Some(Arc::from(pinned_logical)), Some(Arc::from([192i32, 1216, 4096, 32704])));
+        // Advance past ring wrap (64K tokens -> 64 logical pages > 22-page ring).
+        s.advance(0, 64 * 1024);
+        let m = build_call(
+            &mut s,
+            &[SegReq {
+                slot: 0,
+                m: 1,
+                logits: 1,
+            }],
+            &lim4,
+        )
+        .expect("decode at 64K");
+        assert_eq!(s.pages(0).len(), spec.host_pages_per_slot());
+        let sink_phys = m.pt_g[0];
+        let pin_phys: Vec<i32> = pinned_logical.iter().map(|&j| m.pt_g[j as usize]).collect();
+        // Every pinned logical page maps to a distinct physical page, disjoint from sink page 0.
+        for (i, &pp) in pin_phys.iter().enumerate() {
+            assert_ne!(pp, sink_phys, "pinned page {i} collided with sink page 0");
+            for (k, &pp2) in pin_phys.iter().enumerate() {
+                if i != k {
+                    assert_ne!(pp, pp2, "pinned pages {i} and {k} collided");
+                }
+            }
+        }
+        // Check EVERY non-pinned logical page across the full 1M context [1..KPT): zero collisions with sink or pins.
+        for j in 1..KPT {
+            if pinned_logical.contains(&(j as u32)) {
+                continue;
+            }
+            let p = m.pt_g[j];
+            assert_ne!(p, sink_phys, "logical page {j} collided with sink page 0");
+            assert!(!pin_phys.contains(&p), "logical page {j} collided with a pinned page");
+        }
+        // Resetting clears pins and frees all physical pages.
+        s.reset(0);
+        assert!(s.dsa_pin_pages(0).is_empty());
+        assert!(s.dsa_pin_chunks(0).is_empty());
+        assert_eq!(s.phys_free_pages(), phys_pages);
+        assert_eq!(s.free_pages(), logical_pages);
     }
 }

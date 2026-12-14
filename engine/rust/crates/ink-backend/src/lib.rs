@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use mock::{Ending, Generator, MockBackend, Script};
-pub use photon_dsa::PhotonDsaConfig;
+pub use photon_dsa::{DsaPinPlan, PhotonDsaConfig};
 pub use think::{AdaptiveThink, ThinkControl};
 
 /// Sampling controls of one request.

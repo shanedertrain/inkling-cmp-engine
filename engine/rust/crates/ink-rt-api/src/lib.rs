@@ -97,6 +97,9 @@ pub struct NsaKvConfig {
     /// Active `1,024`-token exact Quest/host pages retained before eviction into the Tier-2 gist bank (`0` = all far
     /// chunks evicted immediately when `gist_budget > 0`, or unbounded when `gist_budget == 0`).
     pub active_pages: u32,
+    /// Dedicated non-recycled `1,024`-token host pages per slot for PHOTON-DSA eviction pinning (`0` = disabled,
+    /// `1..=4` when `gist_budget > 0`).
+    pub pin_pages: u32,
 }
 
 impl Default for NsaKvConfig {
@@ -109,6 +112,7 @@ impl Default for NsaKvConfig {
             coarse_fallback: true,
             gist_budget: 0,
             active_pages: 0,
+            pin_pages: 0,
         }
     }
 }
@@ -937,6 +941,9 @@ pub trait Runtime {
     /// Supplies sorted, disjoint exact-resolution token intervals `[lo, hi)` for PHOTON-DSA selective prefill on
     /// `slot` (`None` restores full 3-branch exact prefill). Default implementation is a no-op.
     fn set_dsa_exact_spans(&mut self, _slot: usize, _spans: Option<Arc<[(u32, u32)]>>) {}
+    /// Supplies PHOTON-DSA non-recycled logical host pages (`>= 1`) and pinned chunk IDs (`[sink_g .. evict_g)`)
+    /// for Bounded AsymKV eviction protection on `slot` (`None` clears pinning). Default implementation is a no-op.
+    fn set_dsa_pin_plan(&mut self, _slot: usize, _pages: Option<Arc<[u32]>>, _chunks: Option<Arc<[i32]>>) {}
     /// Runs one forward call over `segs` and returns the number of logit rows produced.
     ///
     /// # Errors

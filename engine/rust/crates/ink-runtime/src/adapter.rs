@@ -347,6 +347,8 @@ impl RuntimeAdapter {
                     None
                 },
             );
+            self.rt
+                .set_dsa_pin_plan(i, g.dsa_pin_pages.clone(), g.dsa_pin_chunks.clone());
         }
         Ok(())
     }

@@ -253,6 +253,14 @@ struct Cli {
     /// Engine back end: PHOTON-DSA v2 exact middle-tile budget (`48`-token tiles upgraded to full 3-branch; `default: 48`).
     #[arg(long, default_value_t = ink_backend::photon_dsa::DEFAULT_BUDGET_TILES as u32)]
     nsa_dsa_budget: u32,
+    /// Engine back end: enable PHOTON-DSA v2 exact-page eviction pinning under Bounded AsymKV (`--nsa-gist-budget > 0`;
+    /// shorthand for `--nsa-dsa-pin-pages 4`; also via `INK_NSA_DSA_PIN=1`).
+    #[arg(long)]
+    nsa_dsa_pin: bool,
+    /// Engine back end: non-recycled logical `1,024`-token host pages pinned per slot under Bounded AsymKV (`0..=4`;
+    /// overrides `--nsa-dsa-pin` when `> 0`).
+    #[arg(long, default_value_t = 0)]
+    nsa_dsa_pin_pages: u32,
     /// Engine back end: device memory the captured CUDA graphs may hold, MiB; the engine refuses to
     /// start when the KV pages and the drafter leave less than this (plus a fixed headroom) free.
     #[arg(long, default_value_t = ink_rt_api::DEFAULT_GRAPH_MEM >> 20)]
@@ -532,14 +540,25 @@ fn sched_config(cli: &Cli) -> Config {
     cfg.pool_tokens = pool;
     cfg.mask_ms_hard = cli.mask_ms_hard;
     cfg.mask_budget_min_masks = cli.mask_budget_min_masks;
+    let dsa_cfg = ink_backend::PhotonDsaConfig {
+        front_exact: cli.nsa_dsa_front_exact as usize,
+        min_tail: cli.nsa_dsa_min_tail as usize,
+        budget_tiles: cli.nsa_dsa_budget as usize,
+        ..ink_backend::PhotonDsaConfig::default()
+    };
     let dsa_on = cli.nsa_dsa_prefill
         || std::env::var("INK_NSA_DSA_PREFILL").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     if dsa_on {
-        cfg.nsa_dsa = Some(ink_backend::PhotonDsaConfig {
-            front_exact: cli.nsa_dsa_front_exact as usize,
-            min_tail: cli.nsa_dsa_min_tail as usize,
-            budget_tiles: cli.nsa_dsa_budget as usize,
-            ..ink_backend::PhotonDsaConfig::default()
+        cfg.nsa_dsa = Some(dsa_cfg);
+    }
+    let dsa_pin_pages = resolve_nsa_dsa_pin_pages(cli);
+    if dsa_pin_pages > 0 && cli.nsa_gist_budget > 0 {
+        cfg.nsa_dsa_pin = Some(ink_sched::NsaDsaPinConfig {
+            chunk_size: cli.nsa_chunk as usize,
+            active_pages: cli.nsa_active_pages as usize,
+            pin_pages: dsa_pin_pages as usize,
+            pin_chunks: ink_backend::photon_dsa::MAX_PIN_CHUNKS,
+            dsa: dsa_cfg,
         });
     }
     cfg.mask_ms_mean = cli.mask_ms_mean;
@@ -553,6 +572,19 @@ fn sched_config(cli: &Cli) -> Config {
         "scheduler limits"
     );
     cfg
+}
+
+/// Effective non-recycled host pin pages for PHOTON-DSA Bounded AsymKV eviction pinning (`0..=4`).
+fn resolve_nsa_dsa_pin_pages(cli: &Cli) -> u32 {
+    if cli.nsa_dsa_pin_pages > 0 {
+        cli.nsa_dsa_pin_pages
+    } else if cli.nsa_dsa_pin
+        || std::env::var("INK_NSA_DSA_PIN").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        ink_backend::photon_dsa::MAX_PIN_PAGES as u32
+    } else {
+        0
+    }
 }
 
 /// The session length the engine's memory plan is sized for: the scheduler's effective cap, bounded by the runtime's
@@ -633,6 +665,15 @@ fn engine_backend(cli: &Cli) -> Result<(EngineBackend, Source)> {
                 "NSA PHOTON-DSA v2 selective prefill armed"
             );
         }
+        let pin_pages = resolve_nsa_dsa_pin_pages(cli);
+        if let Some(pin) = &sched_cfg.nsa_dsa_pin {
+            tracing::info!(
+                pin_pages = pin.pin_pages,
+                pin_chunks = pin.pin_chunks,
+                active_pages = pin.active_pages,
+                "NSA PHOTON-DSA v2 Bounded AsymKV eviction pinning armed"
+            );
+        }
         Some(ink_rt_api::NsaKvConfig {
             chunk_size: cli.nsa_chunk,
             topk: cli.nsa_topk,
@@ -641,6 +682,7 @@ fn engine_backend(cli: &Cli) -> Result<(EngineBackend, Source)> {
             coarse_fallback: !cli.nsa_no_coarse_fallback,
             gist_budget: cli.nsa_gist_budget,
             active_pages: cli.nsa_active_pages,
+            pin_pages,
         })
     } else {
         None

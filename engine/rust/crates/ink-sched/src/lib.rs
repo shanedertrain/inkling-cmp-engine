@@ -21,7 +21,7 @@ mod runtime;
 mod scheduler;
 mod think;
 
-pub use config::{Config, PrefillOrder, PrefixReuse, WidthHook};
+pub use config::{Config, NsaDsaPinConfig, PrefillOrder, PrefixReuse, WidthHook};
 pub use engine_backend::{EngineBackend, SpawnError};
 pub use fake::{FakeCost, FakeRuntime};
 pub use plan::{Finish, MaskStats, SegKind, SegResult, Segment, SeqEvent, StepPlan, Stop};

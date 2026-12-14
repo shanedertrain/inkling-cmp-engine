@@ -369,6 +369,8 @@ fn seg(seq: u64, slot: u32, kind: SegKind, pos0: u32, tokens: Vec<i32>, samples:
         take_checkpoint: kind == SegKind::Prefill && samples,
         allowed: None,
         dsa_exact_spans: None,
+        dsa_pin_pages: None,
+        dsa_pin_chunks: None,
     }
 }
 

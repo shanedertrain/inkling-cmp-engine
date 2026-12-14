@@ -596,6 +596,23 @@ pub fn select_exact_spans(tokens: &[i32], cached_prefix: usize, cfg: &PhotonDsaC
     Some(Arc::from(spans))
 }
 
+/// Maximum non-recycled logical `1,024`-token host pages pinned by PHOTON-DSA per slot in Bounded AsymKV.
+pub const MAX_PIN_PAGES: usize = 4;
+/// Maximum exact chunk IDs pinned by PHOTON-DSA per slot in Bounded AsymKV (`48 x 16 = 768` tok at `C=16`).
+pub const MAX_PIN_CHUNKS: usize = 48;
+
+/// Sorted non-recycled logical host pages (`>= 1`) and exact chunk IDs (`[sink_g .. evict_g)`)
+/// selected by PHOTON-DSA v2 to survive Bounded AsymKV Tier-2 gist eviction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DsaPinPlan {
+    /// Sorted unique logical `1,024`-token page indices (`>= 1`, `len <= MAX_PIN_PAGES`) that must
+    /// stay mapped to dedicated non-recycled physical host pages (page `0` is always non-recycled).
+    pub pages: Arc<[u32]>,
+    /// Sorted unique chunk IDs (`[sink_g .. evict_g)`, `len <= MAX_PIN_CHUNKS`) exempt from gist
+    /// eviction and kept exact in Branch B attention alongside sink chunks.
+    pub chunks: Arc<[i32]>,
+}
+
 /// Returns `true` iff half-open token interval `[lo, hi)` overlaps any sorted disjoint span in
 /// `spans` (`O(log K)` binary search).
 #[must_use]
@@ -605,6 +622,325 @@ pub fn span_overlaps(spans: &[(u32, u32)], lo: u32, hi: u32) -> bool {
     }
     let idx = spans.partition_point(|&(_, end)| end <= lo);
     idx < spans.len() && spans[idx].0 < hi
+}
+
+/// Selects up to `max_pin_chunks` (`<= MAX_PIN_CHUNKS`) exact chunks across at most `max_pin_pages`
+/// (`<= MAX_PIN_PAGES`) non-recycled logical `1,024`-token host pages inside `[sink_tokens .. evict_end_tok)`
+/// so query-relevant needles, turns, and system-prompt rules survive Bounded AsymKV gist eviction.
+///
+/// Each chosen hot chunk `c` automatically expands by `[c - 1 ..= c + 2]` (staying inside
+/// `[sink_g .. evict_g)`) so values/numbers immediately following a matched query keyphrase are
+/// preserved verbatim even when the answer tokens themselves do not appear in the query.
+#[must_use]
+pub fn select_pin_plan(
+    tokens: &[i32],
+    evict_end_tok: usize,
+    sink_tokens: usize,
+    chunk_size: usize,
+    max_pin_pages: usize,
+    max_pin_chunks: usize,
+    cfg: &PhotonDsaConfig,
+) -> Option<DsaPinPlan> {
+    if chunk_size == 0 || max_pin_pages == 0 || max_pin_chunks == 0 || evict_end_tok > tokens.len() {
+        return None;
+    }
+    let sink_g = sink_tokens / chunk_size;
+    let evict_g = evict_end_tok / chunk_size;
+    if evict_g <= sink_g {
+        return None;
+    }
+    let query_tokens = &tokens[evict_end_tok..];
+    if query_tokens.is_empty() {
+        return None;
+    }
+
+    let n_pre = (evict_g - sink_g) * chunk_size;
+    let comp_start = sink_g * chunk_size;
+    let max_seg_tiles = cfg.max_seg_tiles.max(8);
+    let (segs, boundary) = build_segments_inner(tokens, comp_start, n_pre, max_seg_tiles, cfg.special_id_min);
+
+    // 1. Isolate active query tail (up to 1536 tokens, snapped to last initiating turn boundary).
+    let q_len = query_tokens.len();
+    let mut q_start = q_len.saturating_sub(1536);
+    const MIN_TURN_TOKS: usize = 64;
+    match boundary {
+        TurnBoundary::SingleToken(init_tok) => {
+            for i in (q_start..q_len.saturating_sub(1)).rev() {
+                if query_tokens[i] == init_tok && q_len - i >= MIN_TURN_TOKS {
+                    q_start = i;
+                    break;
+                }
+            }
+        }
+        TurnBoundary::DelimRole {
+            delim,
+            role: Some(role),
+        } => {
+            for i in (q_start..q_len.saturating_sub(3)).rev() {
+                if query_tokens[i] == delim && query_tokens[i + 1] == role {
+                    let is_spec_sub =
+                        query_tokens[i + 2] >= cfg.special_id_min || query_tokens[i + 3] >= cfg.special_id_min;
+                    if !is_spec_sub && q_len - i >= MIN_TURN_TOKS {
+                        q_start = i;
+                        break;
+                    }
+                }
+            }
+        }
+        TurnBoundary::DelimRole { role: None, .. } | TurnBoundary::Unstructured => {
+            for i in (q_start..q_len.saturating_sub(1)).rev() {
+                if query_tokens[i] == INKLING_MSG_USER && q_len - i >= MIN_TURN_TOKS {
+                    q_start = i;
+                    break;
+                }
+            }
+        }
+    }
+
+    let q_slice = &query_tokens[q_start..];
+    let q_win = q_slice.len();
+    let tail_sal_start = q_win.saturating_sub(128);
+
+    let mut u_idx: HashMap<i32, usize> = HashMap::with_capacity(q_win * 2);
+    let mut b_idx: HashMap<u64, usize> = HashMap::with_capacity(q_win * 2);
+    let mut u_in_intent: Vec<bool> = Vec::with_capacity(q_win);
+    let mut b_in_intent: Vec<bool> = Vec::with_capacity(q_win);
+
+    for (i, &tok) in q_slice.iter().enumerate() {
+        let in_sal = i >= tail_sal_start;
+        match u_idx.get(&tok) {
+            Some(&id) => {
+                if in_sal {
+                    u_in_intent[id] = true;
+                }
+            }
+            None => {
+                let id = u_in_intent.len();
+                u_idx.insert(tok, id);
+                u_in_intent.push(in_sal);
+            }
+        }
+        if i + 1 < q_win {
+            let bk = pack_bigram(tok, q_slice[i + 1]);
+            match b_idx.get(&bk) {
+                Some(&id) => {
+                    if in_sal {
+                        b_in_intent[id] = true;
+                    }
+                }
+                None => {
+                    let id = b_in_intent.len();
+                    b_idx.insert(bk, id);
+                    b_in_intent.push(in_sal);
+                }
+            }
+        }
+    }
+    let qu = u_in_intent.len();
+    let qb = b_in_intent.len();
+    if qu == 0 {
+        return None;
+    }
+
+    // 2. Compute document frequencies at segment granularity (or 1,024-tok blocks if segs empty)
+    // so repeated mentions within one relevant turn stay rare while global boilerplate is dropped.
+    let n_docs = segs.len().max((evict_g - sink_g).div_ceil(1024 / chunk_size)).max(1);
+    let mut df_u = vec![0usize; qu];
+    let mut seen_u = vec![usize::MAX; qu];
+    let mut df_b = vec![0usize; qb];
+    let mut seen_b = vec![usize::MAX; qb];
+
+    if !segs.is_empty() {
+        for (s, seg) in segs.iter().enumerate() {
+            let p0 = comp_start + seg.t_lo * TILE_TOKENS;
+            let p1 = (comp_start + seg.t_hi * TILE_TOKENS).min(evict_end_tok);
+            for p in p0..p1 {
+                if let Some(&qi) = u_idx.get(&tokens[p])
+                    && seen_u[qi] != s
+                {
+                    seen_u[qi] = s;
+                    df_u[qi] += 1;
+                }
+                if p + 1 < p1
+                    && let Some(&qi) = b_idx.get(&pack_bigram(tokens[p], tokens[p + 1]))
+                    && seen_b[qi] != s
+                {
+                    seen_b[qi] = s;
+                    df_b[qi] += 1;
+                }
+            }
+        }
+    } else {
+        for (doc, pos0) in (comp_start..evict_end_tok).step_by(1024).enumerate() {
+            let pos1 = (pos0 + 1024).min(evict_end_tok);
+            for p in pos0..pos1 {
+                if let Some(&qi) = u_idx.get(&tokens[p])
+                    && seen_u[qi] != doc
+                {
+                    seen_u[qi] = doc;
+                    df_u[qi] += 1;
+                }
+                if p + 1 < pos1
+                    && let Some(&qi) = b_idx.get(&pack_bigram(tokens[p], tokens[p + 1]))
+                    && seen_b[qi] != doc
+                {
+                    seen_b[qi] = doc;
+                    df_b[qi] += 1;
+                }
+            }
+        }
+    }
+
+    let mut w_u = vec![0.0f32; qu];
+    let mut w_b = vec![0.0f32; qb];
+    let s1 = n_docs as f32 + 1.0;
+    let max_df_keep = ((0.85 * n_docs as f32) as usize).max(1);
+    let mut total_q_w = 0.0f64;
+
+    for i in 0..qu {
+        if df_u[i] > 0 && df_u[i] <= max_df_keep {
+            let idf = (s1 / (df_u[i] as f32 + 0.5)).ln();
+            let hdr_m = if u_in_intent[i] { cfg.intent_boost } else { 1.0 };
+            let needle = if u_in_intent[i] && df_u[i] <= 2 { 4.0 } else { 1.0 };
+            let w = idf * idf * hdr_m * needle;
+            w_u[i] = w;
+            total_q_w += f64::from(w);
+        }
+    }
+    for i in 0..qb {
+        if df_b[i] > 0 && df_b[i] <= max_df_keep {
+            let idf = (s1 / (df_b[i] as f32 + 0.5)).ln();
+            let hdr_m = if b_in_intent[i] { cfg.intent_boost } else { 1.0 };
+            let needle = if b_in_intent[i] && df_b[i] <= 2 { 4.0 } else { 1.0 };
+            let w = 2.5 * idf * idf * hdr_m * needle;
+            w_b[i] = w;
+            total_q_w += f64::from(w);
+        }
+    }
+    if total_q_w <= 1e-6 {
+        return None;
+    }
+
+    // 3. Build sparse per-chunk postings for chunks with at least one weighted query feature.
+    let n_chunks = evict_g - sink_g;
+    let mut cand_chunks: Vec<(usize, Vec<usize>, Vec<usize>)> = Vec::new();
+    let mut c_seen_u = vec![usize::MAX; qu];
+    let mut c_seen_b = vec![usize::MAX; qb];
+
+    for rel_c in 0..n_chunks {
+        let cid = sink_g + rel_c;
+        let p0 = cid * chunk_size;
+        let p1 = (p0 + chunk_size).min(evict_end_tok);
+        let mut cu = Vec::new();
+        let mut cb = Vec::new();
+        for p in p0..p1 {
+            if let Some(&qi) = u_idx.get(&tokens[p])
+                && w_u[qi] > 0.0
+                && c_seen_u[qi] != cid
+            {
+                c_seen_u[qi] = cid;
+                cu.push(qi);
+            }
+            if p + 1 < evict_end_tok
+                && let Some(&qi) = b_idx.get(&pack_bigram(tokens[p], tokens[p + 1]))
+                && w_b[qi] > 0.0
+                && c_seen_b[qi] != cid
+            {
+                c_seen_b[qi] = cid;
+                cb.push(qi);
+            }
+        }
+        if !cu.is_empty() || !cb.is_empty() {
+            cand_chunks.push((cid, cu, cb));
+        }
+    }
+    if cand_chunks.is_empty() {
+        return None;
+    }
+
+    // 4. Submodular greedy chunk selection with [c-1 ..= c+2] context halo, bounded by
+    // `max_pin_pages` distinct logical pages >= 1 (page 0 is already non-recycled sink page)
+    // and `max_pin_chunks` total pinned chunk IDs.
+    let cap_pages = max_pin_pages.min(MAX_PIN_PAGES);
+    let cap_chunks = max_pin_chunks.min(MAX_PIN_CHUNKS);
+    let mut rem_u = w_u;
+    let mut rem_b = w_b;
+    let mut picked_chunk = vec![false; n_chunks];
+    let mut cand_done = vec![false; cand_chunks.len()];
+    let mut pin_pages: Vec<u32> = Vec::with_capacity(cap_pages);
+    let mut pin_chunks: Vec<i32> = Vec::with_capacity(cap_chunks);
+
+    let page_of = |cid: usize| ((cid * chunk_size) / 1024) as u32;
+    let can_use_page = |pg: u32, pages: &[u32]| pg == 0 || pages.contains(&pg) || pages.len() < cap_pages;
+
+    while pin_chunks.len() < cap_chunks {
+        let mut best_idx: Option<usize> = None;
+        let mut best_gain = 0.0f64;
+
+        for (idx, &(cid, ref cu, ref cb)) in cand_chunks.iter().enumerate() {
+            if cand_done[idx] || picked_chunk[cid - sink_g] {
+                continue;
+            }
+            if !can_use_page(page_of(cid), &pin_pages) {
+                continue;
+            }
+            let mut gain = 0.0f64;
+            for &qi in cu {
+                gain += f64::from(rem_u[qi]);
+            }
+            for &qi in cb {
+                gain += f64::from(rem_b[qi]);
+            }
+            if gain > best_gain {
+                best_gain = gain;
+                best_idx = Some(idx);
+            }
+        }
+        let Some(idx) = best_idx else {
+            break;
+        };
+        if !pin_chunks.is_empty() && (best_gain / total_q_w) < 0.008 {
+            break;
+        }
+        cand_done[idx] = true;
+        let (center_cid, ref cu, ref cb) = cand_chunks[idx];
+        let back = (16 / chunk_size).max(1);
+        let fwd = (32 / chunk_size).max(2);
+        let lo = center_cid.saturating_sub(back).max(sink_g);
+        let hi = (center_cid + fwd + 1).min(evict_g);
+        for cid in lo..hi {
+            if pin_chunks.len() >= cap_chunks {
+                break;
+            }
+            let pg = page_of(cid);
+            if !can_use_page(pg, &pin_pages) {
+                continue;
+            }
+            if !picked_chunk[cid - sink_g] {
+                picked_chunk[cid - sink_g] = true;
+                if pg != 0 && !pin_pages.contains(&pg) {
+                    pin_pages.push(pg);
+                }
+                pin_chunks.push(cid as i32);
+            }
+        }
+        for &qi in cu {
+            rem_u[qi] *= cfg.gamma_decay;
+        }
+        for &qi in cb {
+            rem_b[qi] *= cfg.gamma_decay;
+        }
+    }
+
+    if pin_chunks.is_empty() {
+        return None;
+    }
+    pin_pages.sort_unstable();
+    pin_chunks.sort_unstable();
+    Some(DsaPinPlan {
+        pages: Arc::from(pin_pages),
+        chunks: Arc::from(pin_chunks),
+    })
 }
 
 #[cfg(test)]
@@ -720,5 +1056,35 @@ mod tests {
         assert!(!span_overlaps(&spans, 300, 500));
         assert!(!span_overlaps(&spans, 600, 700));
         assert!(!span_overlaps(&spans, 50, 50));
+    }
+
+    #[test]
+    fn select_pin_plan_captures_needle_and_following_answer_chunk() {
+        // 64K prompt with active_pages=16 -> evict_end_tok ~= 48,128.
+        // Plant keyphrase at chunk boundary (pos 6,396..6,400) and answer code right after (6,401..6,408).
+        let n = 65_536usize;
+        let evict_end = 48_128usize;
+        let mut tokens: Vec<i32> = (0..n).map(|i| 100 + (i % 50) as i32).collect();
+        // Keyphrase in chunk 399 (6384..6400), answer tokens in chunk 400 (6400..6416).
+        tokens[6395..6400].copy_from_slice(&[71_001, 71_002, 71_003, 71_004, 71_005]);
+        tokens[6401..6406].copy_from_slice(&[90_001, 90_002, 90_003, 90_004, 90_005]); // NOT in query!
+        // Second needle far away at chunk 1800 (pos 28,800).
+        tokens[28_802..28_806].copy_from_slice(&[72_001, 72_002, 72_003, 72_004]);
+        // Query at tail asks about both keyphrases (never containing answer tokens 90_001..).
+        tokens[n - 30..n - 25].copy_from_slice(&[71_001, 71_002, 71_003, 71_004, 71_005]);
+        tokens[n - 20..n - 16].copy_from_slice(&[72_001, 72_002, 72_003, 72_004]);
+
+        let cfg = PhotonDsaConfig::default();
+        let plan = select_pin_plan(&tokens, evict_end, 64, 16, 4, 48, &cfg).expect("must produce pin plan");
+        assert!(plan.chunks.contains(&399), "keyphrase chunk 399 must be pinned: {plan:?}");
+        assert!(
+            plan.chunks.contains(&400),
+            "following answer chunk 400 must be pinned by +2 halo: {plan:?}"
+        );
+        assert!(plan.chunks.contains(&1800), "second needle chunk 1800 must be pinned: {plan:?}");
+        assert!(plan.pages.contains(&6), "logical page 6 must be pinned: {plan:?}");
+        assert!(plan.pages.contains(&28), "logical page 28 must be pinned: {plan:?}");
+        assert!(plan.pages.len() <= 4);
+        assert!(plan.chunks.len() <= 48);
     }
 }

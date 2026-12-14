@@ -399,6 +399,10 @@ pub struct NsaGistBuffers<A: Alloc> {
     /// Prefill gist split work items (`[pa_tiles_cap]` int4 pairs).
     pub pa_gist_items: A::Buf<u8>,
     pub pa_gist_items2: A::Buf<u8>,
+    /// PHOTON-DSA pinned chunk IDs per slot (`[max_slots][MAX_PIN_CHUNKS]`, sorted ascending).
+    pub pin_cid: A::Buf<i32>,
+    /// PHOTON-DSA pinned chunk count per slot (`[max_slots]`, `0` when disabled/unused).
+    pub pin_cnt: A::Buf<i32>,
 }
 
 /// Device buffers allocated only when opt-in 3-branch NSA Paged-KV is enabled (`0` arena bytes when disabled).
@@ -849,6 +853,8 @@ impl<A: Alloc> Activations<A> {
                 let evict_done_g = ar.take::<u32>(2 * s, "nsa evict_done_g")?;
                 let pa_gist_items = ar.take::<u8>(pa_tiles_cap * INT4_BYTES, "nsa pa gist items")?;
                 let pa_gist_items2 = ar.take::<u8>(pa_tiles_cap * INT4_BYTES, "nsa pa gist items2")?;
+                let pin_cid = ar.take::<i32>(s * crate::nsa_kv::MAX_PIN_CHUNKS, "nsa dsa pin cid")?;
+                let pin_cnt = ar.take::<i32>(s, "nsa dsa pin cnt")?;
                 Some(NsaGistBuffers {
                     gist_k,
                     gist_v,
@@ -858,6 +864,8 @@ impl<A: Alloc> Activations<A> {
                     evict_done_g,
                     pa_gist_items,
                     pa_gist_items2,
+                    pin_cid,
+                    pin_cnt,
                 })
             } else {
                 None
