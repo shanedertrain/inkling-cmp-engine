@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod mock;
+pub mod photon_dsa;
 mod think;
 
 use std::fmt;
@@ -14,6 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use mock::{Ending, Generator, MockBackend, Script};
+pub use photon_dsa::PhotonDsaConfig;
 pub use think::{AdaptiveThink, ThinkControl};
 
 /// Sampling controls of one request.

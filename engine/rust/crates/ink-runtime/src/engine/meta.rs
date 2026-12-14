@@ -5,6 +5,7 @@
 //! prefill-attention work items with their key splits. No device access: everything here is tested without a GPU.
 
 use std::fmt;
+use std::sync::Arc;
 
 /// Segments of at most this many rows use decode attention, longer ones prefill attention.
 pub use ink_model::dims::MAX_DEC_ROWS;
@@ -39,6 +40,9 @@ fn require(ok: bool, what: &str) -> Result<(), MetaError> {
     if ok { Ok(()) } else { Err(MetaError(what.to_owned())) }
 }
 
+/// Sorted, disjoint half-open exact-resolution token intervals `[lo, hi)` for PHOTON-DSA prefill.
+type DsaSpans = Arc<[(u32, u32)]>;
+
 /// Sessions with state on the card and the global KV page pool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Slots {
@@ -61,6 +65,8 @@ pub struct Slots {
     /// AsymKV, where physical host pages are ring-capped below `logical_num_pages`.
     logical_num_pages: usize,
     logical_pages: Vec<usize>,
+    /// Optional PHOTON-DSA v2 sorted disjoint exact-resolution token intervals per slot (`None` = full 3-branch).
+    dsa_exact_spans: Vec<Option<DsaSpans>>,
 }
 
 impl Slots {
@@ -80,6 +86,7 @@ impl Slots {
             nsa_evict_g: Vec::new(),
             logical_num_pages: num_pages,
             logical_pages: vec![0; max_slots],
+            dsa_exact_spans: vec![None; max_slots],
         }
     }
 
@@ -99,6 +106,7 @@ impl Slots {
             nsa_evict_g: Vec::new(),
             logical_num_pages: num_pages,
             logical_pages: vec![0; max_slots],
+            dsa_exact_spans: vec![None; max_slots],
         }
     }
 
@@ -131,7 +139,21 @@ impl Slots {
             nsa_evict_g: vec![spec.sink_g() as u32; max_slots],
             logical_num_pages,
             logical_pages: vec![0; max_slots],
+            dsa_exact_spans: vec![None; max_slots],
         }
+    }
+
+    /// Sets PHOTON-DSA v2 exact-resolution token intervals for `slot` (`None` restores full 3-branch NSA prefill).
+    pub fn set_dsa_exact_spans(&mut self, slot: usize, spans: Option<Arc<[(u32, u32)]>>) {
+        if slot < self.dsa_exact_spans.len() {
+            self.dsa_exact_spans[slot] = spans;
+        }
+    }
+
+    /// Active PHOTON-DSA v2 exact-resolution token intervals for `slot`, if any.
+    #[must_use]
+    pub fn dsa_exact_spans(&self, slot: usize) -> Option<&[(u32, u32)]> {
+        self.dsa_exact_spans.get(slot).and_then(|s| s.as_deref())
     }
 
     /// Target-PHOTON spec if active.
@@ -238,6 +260,7 @@ impl Slots {
         }
         self.length[slot] = 0;
         self.logical_pages[slot] = 0;
+        self.dsa_exact_spans[slot] = None;
     }
 
     /// Shortens `slot` to `len` committed tokens (at most its length): the pages past `ceil(len / PAGE)` go back to the
@@ -715,7 +738,7 @@ pub fn build_call(slots: &mut Slots, segs: &[SegReq], lim: &Limits) -> Result<Ca
         let (a, b, nc) = pa_tph_items(&call, spec, lim)?;
         (a, b, nc, Vec::new(), Vec::new(), Vec::new(), Vec::new())
     } else if let Some(spec) = nsa {
-        pa_nsa_items(&call, spec, lim)?
+        pa_nsa_items(&call, slots, spec, lim)?
     } else {
         (
             Vec::new(),
@@ -1184,7 +1207,7 @@ type NsaItems = (
     Vec<[i32; 4]>,
     Vec<[i32; 4]>,
 );
-fn pa_nsa_items(call: &[CallSeg], spec: NsaKvSpec, lim: &Limits) -> Result<NsaItems, MetaError> {
+fn pa_nsa_items(call: &[CallSeg], slots: &Slots, spec: NsaKvSpec, lim: &Limits) -> Result<NsaItems, MetaError> {
     struct It {
         a: [i32; 4],
         b: [i32; 4],
@@ -1236,8 +1259,14 @@ fn pa_nsa_items(call: &[CallSeg], spec: NsaKvSpec, lim: &Limits) -> Result<NsaIt
         let n_sp = usize::from(has_sparse);
         let n_g = usize::from(has_gist);
         let mut r0 = 0;
+        let dsa_spans = slots.dsa_exact_spans(c.slot);
         while r0 < 3 * c.m {
+            let q_lo = c.pos0 + r0 / 3;
             let qmax = c.pos0 + (r0 + 127).min(3 * c.m - 1) / 3;
+            let q_hi = qmax + 1;
+            let dsa_sink_only = has_coarse
+                && dsa_spans
+                    .is_some_and(|spans| !ink_backend::photon_dsa::span_overlaps(spans, q_lo as u32, q_hi as u32));
             let lb0 = loc_lo / 64;
             let lb1 = qmax / 64 + 1;
             let loc_cuts = split_range(lb0, lb1);
@@ -1252,7 +1281,7 @@ fn pa_nsa_items(call: &[CallSeg], spec: NsaKvSpec, lim: &Limits) -> Result<NsaIt
                 });
             }
             if has_sparse {
-                sp_a.push([s as i32, r0 as i32, 0, 0]);
+                sp_a.push([s as i32, r0 as i32, i32::from(dsa_sink_only), 0]);
                 sp_b.push([n_crs as i32, n_tot as i32, parts as i32, tile as i32]);
             }
             if has_gist {
@@ -2065,5 +2094,76 @@ mod tests {
         assert_eq!(s.nsa_evict_g()[0], spec.sink_g() as u32);
         assert_eq!(s.phys_free_pages(), phys_pages);
         assert_eq!(s.free_pages(), logical_pages);
+    }
+
+    #[test]
+    fn nsa_dsa_exact_spans_mark_only_off_task_coarse_tiles_sink_only() {
+        let spec = NsaKvSpec::try_new(8, 120, 64, 512, true).expect("valid nsa spec");
+        let mut s = Slots::new_with_nsa(2, 64, spec, 16);
+        let lim4 = Limits {
+            max_chunk: 4096,
+            t_max: 4224,
+            swa_scratch_pages: 8,
+            pa_items_cap: 16_384,
+            pa_partials_cap: 16_384,
+            pa_tiles_cap: 512,
+            ..lim()
+        };
+        // Advance slot 0 to pos0 = 8,192 so `has_coarse` is true (`n_far = 888 > k_far = 120`).
+        let m0 = build_call(
+            &mut s,
+            &[SegReq {
+                slot: 0,
+                m: 4096,
+                logits: 1,
+            }],
+            &lim4,
+        )
+        .expect("chunk 0");
+        assert!(m0.pa_nsa_sparse_items.iter().all(|it| it[2] == 0));
+        s.advance(0, 4096);
+        let _ = build_call(
+            &mut s,
+            &[SegReq {
+                slot: 0,
+                m: 4096,
+                logits: 1,
+            }],
+            &lim4,
+        )
+        .expect("chunk 1");
+        s.advance(0, 4096);
+
+        // Exact spans cover front [0, 4096), one middle needle [9000, 9200), and tail [12000, 16384).
+        s.set_dsa_exact_spans(0, Some(Arc::from([(0, 4096), (9000, 9200), (12_000, 16_384)])));
+        let m2 = build_call(
+            &mut s,
+            &[SegReq {
+                slot: 0,
+                m: 4096,
+                logits: 1,
+            }],
+            &lim4,
+        )
+        .expect("chunk 2");
+        assert!(!m2.pa_nsa_sparse_items.is_empty());
+        let exact_cnt = m2.pa_nsa_sparse_items.iter().filter(|it| it[2] == 0).count();
+        let fast_cnt = m2.pa_nsa_sparse_items.iter().filter(|it| it[2] == 1).count();
+        assert!(
+            exact_cnt > 0,
+            "needle [9000, 9200) and tail [12000, 12288) must stay exact"
+        );
+        assert!(fast_cnt > exact_cnt, "off-task middle tiles must be marked sink_only=1");
+        for it in &m2.pa_nsa_sparse_items {
+            let r0 = it[1] as usize;
+            let q_lo = 8192 + r0 / 3;
+            let q_hi = 8192 + (r0 + 127).min(3 * 4096 - 1) / 3 + 1;
+            let overlaps = (q_lo < 9200 && q_hi > 9000) || q_hi > 12_000;
+            assert_eq!(it[2] == 0, overlaps, "mismatch at tile [{q_lo}, {q_hi})");
+        }
+
+        // Clearing or resetting restores all tiles to sink_only=0.
+        s.reset(0);
+        assert!(s.dsa_exact_spans(0).is_none());
     }
 }

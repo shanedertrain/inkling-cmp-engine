@@ -8,7 +8,7 @@ use ink_cuda::{Bf16, DevPtr, KernelArgs, LaunchCfg, Result, Stream};
 use crate::{CubinInfo, F16, KernelInfo, Kernels, Ptr, push_ptr};
 
 /// Id of the kernel pack this file was generated from (`manifest.json` `kpack_id`).
-pub const KPACK_ID: &str = "7fffa02bc192596ddcea6ecd2099155ff4459777ff1a2ad1bce8d23c01ac02e1";
+pub const KPACK_ID: &str = "bc23ee1c1d037aa6fa568365873d759cda0afa30a9e72110180b09693aabf8cc";
 
 /// FNV-1a 64 of the generator's sources (`xtask/src/kernels/`), checked by `check_fresh.py`: a gen.rs written
 /// by another generator version is stale even when the pack is not.
@@ -19,16 +19,16 @@ pub const CUBINS: [CubinInfo; 2] = [
     CubinInfo {
         tu: "engine",
         file: "pack_engine.cubin",
-        bytes: 37091616,
-        sha256: "3ec87a608ae520c96fb77dff837758e85b4078adbcbaa1e8073fbeb3a2564982",
-        fnv1a64: 0x1e5974e94f1f1fca,
+        bytes: 37031968,
+        sha256: "10dac682bd246d0649f7f086776ff50457fe227b840894fc9fde527cae0c57a3",
+        fnv1a64: 0x433a230dc46bff59,
     },
     CubinInfo {
         tu: "drafter",
         file: "pack_drafter.cubin",
-        bytes: 17371952,
-        sha256: "3acf0f28554db8db7aaade108adee94d65990521d4609905603c7325824737ad",
-        fnv1a64: 0x9404f1113958ab96,
+        bytes: 17366992,
+        sha256: "7c4442c4d2b498f207ba3b64aa861e17f1a38824d2aa8dfba51985eacc4f62ff",
+        fnv1a64: 0x29c65e511e1f78ef,
     },
 ];
 

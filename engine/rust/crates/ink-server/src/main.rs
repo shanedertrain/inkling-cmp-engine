@@ -239,6 +239,20 @@ struct Cli {
     /// Engine back end: active `1,024`-token exact Quest/host pages retained before eviction into Tier-2 gist (`0` = immediate eviction when `--nsa-gist-budget > 0`).
     #[arg(long, default_value_t = 0)]
     nsa_active_pages: u32,
+    /// Engine back end: enable PHOTON-DSA v2 selective exact-tile cold prefill on `--nsa-paged-kv` (off-task middle
+    /// tiles run fast 2-branch coarse+sink prefill while front anchor, DSA-selected turns, tail, and all decode stay
+    /// full 3-branch exact; also via `INK_NSA_DSA_PREFILL=1`).
+    #[arg(long)]
+    nsa_dsa_prefill: bool,
+    /// Engine back end: PHOTON-DSA v2 leading exact-resolution anchor tokens (`default: 4096`).
+    #[arg(long, default_value_t = ink_backend::photon_dsa::DEFAULT_FRONT_EXACT as u32)]
+    nsa_dsa_front_exact: u32,
+    /// Engine back end: PHOTON-DSA v2 trailing exact-resolution query/tail tokens (`default: 4096`).
+    #[arg(long, default_value_t = ink_backend::photon_dsa::DEFAULT_MIN_TAIL as u32)]
+    nsa_dsa_min_tail: u32,
+    /// Engine back end: PHOTON-DSA v2 exact middle-tile budget (`48`-token tiles upgraded to full 3-branch; `default: 48`).
+    #[arg(long, default_value_t = ink_backend::photon_dsa::DEFAULT_BUDGET_TILES as u32)]
+    nsa_dsa_budget: u32,
     /// Engine back end: device memory the captured CUDA graphs may hold, MiB; the engine refuses to
     /// start when the KV pages and the drafter leave less than this (plus a fixed headroom) free.
     #[arg(long, default_value_t = ink_rt_api::DEFAULT_GRAPH_MEM >> 20)]
@@ -518,6 +532,16 @@ fn sched_config(cli: &Cli) -> Config {
     cfg.pool_tokens = pool;
     cfg.mask_ms_hard = cli.mask_ms_hard;
     cfg.mask_budget_min_masks = cli.mask_budget_min_masks;
+    let dsa_on = cli.nsa_dsa_prefill
+        || std::env::var("INK_NSA_DSA_PREFILL").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if dsa_on {
+        cfg.nsa_dsa = Some(ink_backend::PhotonDsaConfig {
+            front_exact: cli.nsa_dsa_front_exact as usize,
+            min_tail: cli.nsa_dsa_min_tail as usize,
+            budget_tiles: cli.nsa_dsa_budget as usize,
+            ..ink_backend::PhotonDsaConfig::default()
+        });
+    }
     cfg.mask_ms_mean = cli.mask_ms_mean;
     tracing::info!(
         max_running = cfg.max_running,
@@ -599,6 +623,15 @@ fn engine_backend(cli: &Cli) -> Result<(EngineBackend, Source)> {
     let nsa_kv = if nsa_on {
         if target_photon.is_some() {
             anyhow::bail!("--nsa-paged-kv cannot be combined with --target-photon");
+        }
+        if let Some(dsa) = &sched_cfg.nsa_dsa {
+            tracing::info!(
+                min_prompt = dsa.min_prompt_tokens,
+                front_exact = dsa.front_exact,
+                min_tail = dsa.min_tail,
+                budget_tiles = dsa.budget_tiles,
+                "NSA PHOTON-DSA v2 selective prefill armed"
+            );
         }
         Some(ink_rt_api::NsaKvConfig {
             chunk_size: cli.nsa_chunk,

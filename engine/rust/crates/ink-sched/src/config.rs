@@ -128,6 +128,8 @@ pub struct Config {
     /// Cap on the step's global prefill-attention partials (the engine's workspace), as the runtime reported it.
     /// `None`: the scheduler falls back to the [`crate::pa_partials_cap_fallback`] formula.
     pub pa_partials_cap: Option<usize>,
+    /// Optional PHOTON-DSA v2 selective exact-tile prefill config for `--nsa-paged-kv` (`None` = disabled).
+    pub nsa_dsa: Option<ink_backend::PhotonDsaConfig>,
 }
 
 impl Default for Config {
@@ -169,6 +171,7 @@ impl Default for Config {
             mask_budget_min_masks: 32,
             mask_ms_mean: 2.0,
             pa_partials_cap: None,
+            nsa_dsa: None,
         }
     }
 }

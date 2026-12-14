@@ -215,6 +215,8 @@ struct Seq {
     /// Whether this sequence's post-decode KV is clean enough to adopt directly on a later turn (`0081`).
     /// Cleared when forced warn/wrap/loop injection fired or the turn ended on length truncation.
     keep_decoded: bool,
+    /// Optional PHOTON-DSA v2 exact-resolution token spans for initial cold `--nsa-paged-kv` prefill.
+    dsa_exact_spans: Option<Arc<[(u32, u32)]>>,
 }
 
 impl Seq {
@@ -227,6 +229,7 @@ impl Seq {
         self.num_computed = 0;
         self.cached = 0;
         self.reset_slot_pending = true;
+        self.dsa_exact_spans = None;
         self.st = St::Waiting;
     }
 }
@@ -648,6 +651,7 @@ impl Scheduler {
             mask_max_micros: 0,
             think: r.think.filter(ThinkControl::is_active).map(ThinkState::new),
             keep_decoded: true,
+            dsa_exact_spans: None,
         };
         self.seqs.insert(s.id, s);
         Ok(())
@@ -939,6 +943,10 @@ impl Scheduler {
             self.ctr.prefix_hits += s.cached as u64;
             self.ctr.prompt_tokens += s.prompt_len as u64;
         }
+        if let Some(dsa) = &self.cfg.nsa_dsa {
+            s.dsa_exact_spans =
+                ink_backend::photon_dsa::select_exact_spans(&s.tokens[..s.prompt_len], s.num_computed, dsa);
+        }
         s.admitted_once = true;
         s.st = St::Running;
         s.last_use_ms = now_ms;
@@ -1017,6 +1025,11 @@ impl Scheduler {
                 s.constraint
                     .as_ref()
                     .map(|c| RowMasks(Arc::from(c.boxed_clone()), mask_budget))
+            } else {
+                None
+            },
+            dsa_exact_spans: if kind == SegKind::Prefill && s.generated == 0 {
+                s.dsa_exact_spans.clone()
             } else {
                 None
             },

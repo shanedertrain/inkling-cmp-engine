@@ -1,7 +1,7 @@
 {
  "format": "ink-kpack-manifest/1",
- "kpack_id": "7fffa02bc192596ddcea6ecd2099155ff4459777ff1a2ad1bce8d23c01ac02e1",
- "nvcc": "Cuda compilation tools, release 13.5, V13.5.37",
+ "kpack_id": "bc23ee1c1d037aa6fa568365873d759cda0afa30a9e72110180b09693aabf8cc",
+ "nvcc": "Cuda compilation tools, release 13.3, V13.3.73",
  "flags": "-O3 -lineinfo -Xptxas -warn-spills -O3 -DNDEBUG -std=c++20 -gencode arch=compute_80,code=sm_80",
  "layout_sha256": "4f4b040250fab6a8bdd0a7efe85baf0938ac868042a52147fc290ce0626776ce",
  "inputs": [
@@ -67,7 +67,7 @@
   },
   {
    "path": "engine/kernels/glue/nsa_paged_kernels.cuh",
-   "sha256": "33c2786ed6dd97ffde5a707906f5ba67b096fd037dce62b5d1b4967d8e069e7a"
+   "sha256": "4bbed9318cea5a7eeaa1d770fd9c6a584d8a2cb7e3f6aab670b2fe1c43a9761e"
   },
   {
    "path": "engine/kernels/glue/prefill_glue.cuh",
@@ -122,15 +122,15 @@
   {
    "tu": "engine",
    "file": "pack_engine.cubin",
-   "bytes": 37091616,
-   "sha256": "3ec87a608ae520c96fb77dff837758e85b4078adbcbaa1e8073fbeb3a2564982",
+   "bytes": 37031968,
+   "sha256": "10dac682bd246d0649f7f086776ff50457fe227b840894fc9fde527cae0c57a3",
    "keys": 245
   },
   {
    "tu": "drafter",
    "file": "pack_drafter.cubin",
-   "bytes": 17371952,
-   "sha256": "3acf0f28554db8db7aaade108adee94d65990521d4609905603c7325824737ad",
+   "bytes": 17366992,
+   "sha256": "7c4442c4d2b498f207ba3b64aa861e17f1a38824d2aa8dfba51985eacc4f62ff",
    "keys": 226
   }
  ]

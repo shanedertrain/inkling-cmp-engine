@@ -2,6 +2,7 @@
 #![deny(unsafe_code)]
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ink_record::Source;
 
@@ -933,6 +934,9 @@ pub trait Runtime {
     ///
     /// Returns [`RuntimeError`] when the count cannot be read.
     fn free_pages(&self) -> Result<usize, RuntimeError>;
+    /// Supplies sorted, disjoint exact-resolution token intervals `[lo, hi)` for PHOTON-DSA selective prefill on
+    /// `slot` (`None` restores full 3-branch exact prefill). Default implementation is a no-op.
+    fn set_dsa_exact_spans(&mut self, _slot: usize, _spans: Option<Arc<[(u32, u32)]>>) {}
     /// Runs one forward call over `segs` and returns the number of logit rows produced.
     ///
     /// # Errors

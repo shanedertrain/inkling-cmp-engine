@@ -1081,6 +1081,10 @@ impl Runtime for Engine {
         Ok(self.slots.borrow().free_pages())
     }
 
+    fn set_dsa_exact_spans(&mut self, slot: usize, spans: Option<std::sync::Arc<[(u32, u32)]>>) {
+        self.slots.borrow_mut().set_dsa_exact_spans(slot, spans);
+    }
+
     fn forward(&mut self, segs: &[SegIn<'_>]) -> Res<usize> {
         // a call that fails leaves nothing to commit, sample or accept (not the call before it)
         self.last = None;

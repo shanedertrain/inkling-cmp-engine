@@ -3291,6 +3291,15 @@ __global__ void __launch_bounds__(128, 2) prefill_quest_topk_kernel(const Prefil
   const int k_far = min(np.pf_topk, kPrefillTopK - sink_g);
   int* out_cid = np.pf_sel_cid + tg_idx * kPrefillTopK;
 
+  if (it.z != 0) {
+    // PHOTON-DSA fast coarse+sink prefill tile: keep exact BF16 sink [0..min(end_g, sink_g)) only,
+    // skipping O(n_far) Quest scan and host-RAM sparse far gathers while coarse_masked covers all far chunks.
+    const int k_tot = min(end_g, sink_g);
+    if (tid < k_tot) out_cid[tid] = tid;
+    if (tid == 0) np.pf_sel_cnt[tg_idx] = k_tot;
+    return;
+  }
+
   if (n_far <= k_far) {
     // Fast path: exact BF16 sink [0..min(end_g, sink_g)) + all active far [evict_g..end_g), already sorted ascending.
     const int k_tot = (end_g <= sink_g) ? end_g : (sink_g + n_far);
